@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="description" content="根据你提供的条款，核对价格、续费和取消条件。">
+  <title>明白订阅</title>
+  <link rel="stylesheet" href="/styles.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="frame masthead-inner">
+      <div class="brand"><span class="brand-mark" aria-hidden="true">明</span>明白订阅</div>
+      <span class="local-label">本机原型</span>
+    </div>
+  </header>
+  <main class="frame">
+    <div class="intro">
+      <h1>订阅前，先看清条件</h1>
+      <p>根据你提供的条款，核对费用、续费和退出条件。</p>
+    </div>
+    <div class="workspace">
+      <section class="panel input-panel" aria-labelledby="input-title">
+        <h2 id="input-title">订阅材料</h2>
+        <div id="examples" class="examples" role="group" aria-label="填入模拟材料" hidden>
+          <span class="muted">试试样例</span>
+        </div>
+        <form id="analysis-form" autocomplete="off">
+          <div class="duration-field">
+            <label for="months">计划用多久</label>
+            <div class="duration-control">
+              <input id="months" type="number" min="1" max="24" step="1" inputmode="numeric" value="1" required>
+              <span>个月</span>
+            </div>
+          </div>
+          <div class="field">
+            <label for="offer">开通页面原文</label>
+            <textarea id="offer" rows="5" maxlength="8000" required spellcheck="false"
+              placeholder="粘贴首期优惠、付款周期等订阅信息"></textarea>
+          </div>
+          <div class="field">
+            <label for="terms">补充条款 <span class="muted">选填</span></label>
+            <textarea id="terms" rows="4" maxlength="8000" spellcheck="false"
+              placeholder="粘贴续费协议或取消说明"></textarea>
+          </div>
+          <div class="form-footer">
+            <button id="analyze" class="primary" type="submit">核对订阅条件 <span aria-hidden="true">→</span></button>
+            <p id="input-note" class="muted">条款仅在本机分析。</p>
+          </div>
+          <p id="form-error" class="error" role="alert" hidden></p>
+        </form>
+      </section>
+      <section class="panel result-panel" aria-labelledby="result-title">
+        <h2 id="result-title">核对结果</h2>
+        <p id="progress" class="sr-only" role="status"></p>
+        <div id="result">
+          <div class="empty">
+            <div class="empty-mark" aria-hidden="true"><i></i><i></i><i></i></div>
+            <p>提交材料后查看测算和原文依据。</p>
+          </div>
+        </div>
+      </section>
+    </div>
+  </main>
+</body>
+</html>

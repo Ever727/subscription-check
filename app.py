@@ -1,0 +1,101 @@
+"""Run the local prototype with Python's standard library."""
+
+import argparse
+import json
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
+
+from subscription import analyze
+
+
+WEB = Path(__file__).resolve().parent / "web"
+ASSETS = {
+    "/": ("index.html", "text/html; charset=utf-8"),
+    "/app.js": ("app.js", "text/javascript; charset=utf-8"),
+    "/styles.css": ("styles.css", "text/css; charset=utf-8"),
+    "/examples.json": ("examples.json", "application/json; charset=utf-8"),
+}
+MAX_BODY = 120_000
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, *args):
+        # The local prototype needs no access log.
+        pass
+
+    def send_content(self, status, content_type, body):
+        self.send_response(status)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header(
+            "Content-Security-Policy",
+            "default-src 'self'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'",
+        )
+        self.end_headers()
+        self.wfile.write(body)
+
+    def send_json(self, status, data):
+        self.send_content(status, "application/json; charset=utf-8", json.dumps(data).encode())
+
+    def do_GET(self):
+        asset = ASSETS.get(self.path.partition("?")[0])
+        if asset is None:
+            self.send_json(404, {"error": "页面不存在。"})
+            return
+        name, content_type = asset
+        self.send_content(200, content_type, (WEB / name).read_bytes())
+
+    def do_POST(self):
+        if self.path != "/api/analyze":
+            self.send_json(404, {"error": "页面不存在。"})
+            return
+        port = self.server.server_port
+        hosts = {f"localhost:{port}", f"127.0.0.1:{port}"}
+        host = self.headers.get("Host")
+        origin = self.headers.get("Origin")
+        if host not in hosts or (origin is not None and origin != f"http://{host}"):
+            self.send_json(403, {"error": "请在本机打开分析页面。"})
+            return
+        if self.headers.get_content_type() != "application/json":
+            self.send_json(415, {"error": "请通过页面提交条款。"})
+            return
+        try:
+            length = int(self.headers.get("Content-Length", "0"))
+        except ValueError:
+            self.send_json(400, {"error": "无法读取请求长度。"})
+            return
+        if not 0 < length <= MAX_BODY:
+            self.send_json(413, {"error": "请输入有效条款，开通页面和补充条款各限 8000 字。"})
+            return
+        try:
+            data = json.loads(self.rfile.read(length))
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError):
+            self.send_json(400, {"error": "无法读取请求内容。"})
+            return
+        if not isinstance(data, dict):
+            self.send_json(400, {"error": "请通过页面提交条款。"})
+            return
+        try:
+            result = analyze(data.get("offer"), data.get("terms", ""), data.get("months"))
+        except ValueError as error:
+            self.send_json(400, {"error": str(error)})
+            return
+        self.send_json(200, result)
+
+
+def main():
+    parser = argparse.ArgumentParser(description="在本机运行明白订阅。")
+    parser.add_argument("--port", type=int, default=8765)
+    args = parser.parse_args()
+    with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
+        print(f"明白订阅 http://127.0.0.1:{server.server_port}", flush=True)
+        try:
+            server.serve_forever()
+        except KeyboardInterrupt:
+            pass
+
+
+if __name__ == "__main__":
+    main()

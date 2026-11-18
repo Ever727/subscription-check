@@ -86,11 +86,11 @@ class Handler(BaseHTTPRequestHandler):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="在本机运行明白订阅。")
+    parser = argparse.ArgumentParser(description="在本机运行订阅有数。")
     parser.add_argument("--port", type=int, default=8765)
     args = parser.parse_args()
     with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
-        print(f"明白订阅 http://127.0.0.1:{server.server_port}", flush=True)
+        print(f"订阅有数 http://127.0.0.1:{server.server_port}", flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:

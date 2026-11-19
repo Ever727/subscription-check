@@ -18,7 +18,7 @@
   <main class="frame">
     <div class="intro">
       <h1>订阅前，先看清条件</h1>
-      <p>根据你提供的条款，核对费用、续费和退出条件。</p>
+      <p>添加订阅页面、截图或协议，核对费用、续费和退出条件。</p>
     </div>
     <div class="workspace">
       <section class="panel input-panel" aria-labelledby="input-title">
@@ -35,18 +35,49 @@
             </div>
           </div>
           <div class="field">
-            <label for="offer">开通页面原文</label>
-            <textarea id="offer" rows="5" maxlength="8000" required spellcheck="false"
+            <label for="offer">开通页面原文 <span class="muted">可直接粘贴</span></label>
+            <textarea id="offer" rows="4" maxlength="8000" spellcheck="false"
               placeholder="粘贴首期优惠、付款周期等订阅信息"></textarea>
           </div>
           <div class="field">
             <label for="terms">补充条款 <span class="muted">选填</span></label>
-            <textarea id="terms" rows="4" maxlength="8000" spellcheck="false"
+            <textarea id="terms" rows="3" maxlength="8000" spellcheck="false"
               placeholder="粘贴续费协议或取消说明"></textarea>
           </div>
+          <div class="attachments" id="drop-area">
+            <button type="button" class="secondary" id="attach-button">添加图片或文件</button>
+            <input type="file" id="files" multiple accept=".png,.jpg,.jpeg,.webp,.pdf,.docx,.txt,.md" hidden>
+            <p class="muted">也可拖入文件或粘贴截图。支持 PNG、JPG、WebP、PDF、DOCX、TXT、MD。</p>
+            <ul id="attachments" class="attachment-list" hidden aria-label="已添加的附件"></ul>
+          </div>
+          <fieldset class="analysis-tools">
+            <legend>分析方式</legend>
+            <div class="tool-options">
+              <label><input type="radio" name="mode" id="use-local" value="local" checked>本地规则</label>
+              <label><input type="radio" name="mode" id="use-model" value="model">模型分析</label>
+              <label><input type="checkbox" id="use-search">联网搜索</label>
+            </div>
+            <p id="model-state" class="muted" hidden></p>
+            <div id="search-settings" class="search-settings" hidden>
+              <div class="field">
+                <label for="service">服务公开名称</label>
+                <input type="text" id="service" maxlength="64" placeholder="例如 哔哩哔哩大会员">
+              </div>
+              <div class="field">
+                <label for="channel">购买渠道</label>
+                <select id="channel">
+                  <option>不确定</option>
+                </select>
+              </div>
+            </div>
+            <div id="provider-consent" class="consent" hidden>
+              <p id="provider-note" class="muted"></p>
+              <label><input type="checkbox" id="allow-provider">我同意本次发送</label>
+            </div>
+          </fieldset>
           <div class="form-footer">
-            <button id="analyze" class="primary" type="submit">核对订阅条件 <span aria-hidden="true">→</span></button>
-            <p id="input-note" class="muted">条款仅在本机分析。</p>
+            <button id="analyze" class="primary" type="submit">核对订阅条件</button>
+            <p id="input-note" class="muted">当前仅在本机分析文字。</p>
           </div>
           <p id="form-error" class="error" role="alert" hidden></p>
         </form>

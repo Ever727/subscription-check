@@ -73,15 +73,21 @@ EXTRA_COST = re.compile(r"(?:提前取消|提前解约).{0,24}(?:违约金|手�
 TIERED_PRICING = re.compile(r"前\s*[2-9二两三四五六七八九十]\s*(?:个)?月|第\s*(?:[3-9]|[1-9]\d+|[三四五六七八九十])\s*(?:个)?月起")
 
 
-def read_clauses(offer, terms):
-    for source, material in (("开通页面", offer), ("补充条款", terms)):
+def read_clauses(materials):
+    for source, material in materials:
         for clause in re.split(r"[。；;！？!?\n]+", material):
             if clause.strip():
                 yield source, clause.strip()
 
 
+def add_evidence(candidates, value, evidence):
+    sources = candidates.setdefault(value, [])
+    if evidence not in sources:
+        sources.append(evidence)
+
+
 def extract(field, clauses):
-    label, question, format_value, patterns = FIELDS[field]
+    patterns = FIELDS[field][3]
     candidates = {}
     for source, clause in clauses:
         if field in ("first_price", "renewal_price") and PRICE_QUALIFIER.search(clause):
@@ -91,16 +97,19 @@ def extract(field, clauses):
                 value = decode(match) if callable(decode) else decode
                 # Keep the surrounding sentence, including any nearby qualifications.
                 quote = clause if len(clause) <= 160 else match.group().strip()
-                matches = candidates.setdefault(value, [])
-                evidence = {"source": source, "quote": quote}
-                if evidence not in matches and len(matches) < 3:
-                    matches.append(evidence)
+                add_evidence(candidates, value, {"source": source, "quote": quote})
+    return candidates
 
-    values = [{"text": format_value(value), "sources": sources} for value, sources in candidates.items()]
+
+def summarize(field, candidates):
+    label, question, format_value, _ = FIELDS[field]
+    values = [{"text": format_value(value), "sources": sources[:5]} for value, sources in candidates.items()]
     if len(candidates) == 1:
-        return {"label": label, "status": "found", "values": values}, next(iter(candidates))
+        value, sources = next(iter(candidates.items()))
+        status = "review" if all(source.get("requires_review") for source in sources) else "found"
+        return {"label": label, "status": status, "values": values}, value
     if values:
-        question = f"两处或多处材料中的{label}有差异。请核对适用的套餐、购买渠道和条款版本。"
+        question = f"读到的{label}有差异。请核对原文、适用套餐、购买渠道和条款版本。"
     return {
         "label": label,
         "status": "conflict" if values else "missing",
@@ -138,16 +147,27 @@ def estimate(months, values, questions):
     }
 
 
-def analyze(offer, terms, months):
+def validate_months(months):
     if type(months) is not int or not 1 <= months <= 24:
         raise ValueError("计划使用时长应为 1 到 24 个月的整数。")
+
+
+def analyze(offer, terms, months):
+    validate_months(months)
     if not isinstance(offer, str) or not offer.strip():
         raise ValueError("请粘贴开通页面的订阅价格和条款。")
     if not isinstance(terms, str) or len(offer) > MAX_TEXT or len(terms) > MAX_TEXT:
         raise ValueError("开通页面和补充条款各限 8000 字。")
+    return check_conditions((("开通页面", offer), ("补充条款", terms)), months)
 
-    clauses = list(read_clauses(offer, terms))
-    readings = {field: extract(field, clauses) for field in FIELDS}
+
+def check_conditions(text_materials, months, extracted=(), cautions=()):
+    """Compare rule and model candidates, preserving differences across sources."""
+    clauses = list(read_clauses(text_materials))
+    candidates = {field: extract(field, clauses) for field in FIELDS}
+    for field, value, source in extracted:
+        add_evidence(candidates[field], value, source)
+    readings = {field: summarize(field, entries) for field, entries in candidates.items()}
     values = {field: value for field, (_, value) in readings.items()}
     optional = set()
     if values["auto_renewal"] is False:
@@ -157,7 +177,7 @@ def analyze(offer, terms, months):
 
     questions = []
     for field, (result, _) in readings.items():
-        if result["status"] == "found":
+        if result["status"] in ("found", "review"):
             continue
         if field in optional and result["status"] == "missing":
             result["status"] = "not_applicable"
@@ -172,6 +192,8 @@ def analyze(offer, terms, months):
         questions.append("材料中提到了额外费用，请核对适用条件和金额后再判断总费用。")
     if any(TIERED_PRICING.search(clause) for _, clause in clauses):
         questions.append("材料中有多期优惠或分阶段价格，请核对各期的实际扣费。")
+    questions.extend(caution["message"] for caution in cautions)
+    questions = list(dict.fromkeys(questions))
 
     return {
         "months": months,

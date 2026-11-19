@@ -6,27 +6,7 @@ from unittest.mock import patch
 from agent import confirm_estimate
 from chat_agent import analyze_chat
 from model_api import ModelError
-from test_agent import OFFER, PNG, TERMS, client_with, extracted, finding, upload
-
-
-def turn(*findings, **plan):
-    response = extracted(*findings)
-    part = response["output"][0]["content"][0]
-    body = json.loads(part["text"])
-    body["plan"] = {"allow_web": True, "same_subscription": False, **plan}
-    part["text"] = json.dumps(body, ensure_ascii=False)
-    return response
-
-
-COMPLETE_TERMS = (
-    finding("first_price", "100", "首月 1 元"),
-    finding("renewal_price", "2500", "次月起每月 25 元"),
-    finding("cycle", "按月", "连续包月"),
-    finding("auto_renewal", "true", "连续包月"),
-    finding("minimum", "0", "无最低订阅期限"),
-    finding("cutoff", "24", "下次扣费前至少 24 小时关闭自动续费"),
-    finding("after_cancel", "false", "关闭后下一期不再扣费"),
-)
+from test_agent import COMPLETE_TERMS, OFFER, PNG, TERMS, client_with, extracted, finding, turn, upload
 
 
 def cited_excerpt(quote, url):
@@ -70,14 +50,14 @@ class ChatTest(unittest.TestCase):
         self.assertEqual(confirm_estimate({"confirmed": True, "token": result["review_token"]})["estimate"]["amount"], "1.00 元")
 
     def test_pasted_link_calls_tool_and_connects_excerpt_to_its_url(self):
-        url = "https://example.org/terms"
+        url = "https://example.org/terms?plan=monthly"
         quote = "订阅首月 9 元。"
         client = client_with(
             turn(),
             cited_excerpt(quote, url),
             extracted(finding("first_price", "900", quote, "W1")),
         )
-        result = submit(client, url + "?tracking=sample#billing")
+        result = submit(client, url + "&tracking=sample#billing")
         messages = [call.kwargs for call in client.create.call_args_list]
         self.assertNotIn("tools", messages[0])
         self.assertEqual(json.loads(messages[1]["input"])["网页链接"], [url])
@@ -124,12 +104,32 @@ class ChatTest(unittest.TestCase):
         self.assertEqual(confirm_estimate({"confirmed": True, "token": result["review_token"]})["estimate"]["amount"], "51.00 元")
 
     def test_separate_subscription_does_not_reuse_prior_price(self):
-        client = client_with(turn(*COMPLETE_TERMS), turn(service="另一个应用", same_subscription=False))
-        initial = submit(client, OFFER + TERMS)
+        client = client_with(turn(*COMPLETE_TERMS, service="示例音乐"), turn(service="另一个应用", same_subscription=True))
+        initial = submit(client, "示例音乐\n" + OFFER + TERMS)
         result = submit(client, "换个订阅。我想看另一个应用。", context=initial["context"])
         self.assertEqual(result["service"], "另一个应用")
         self.assertIsNone(result["estimate"])
         self.assertEqual(result["facts"], [])
+
+    def test_search_without_target_requests_only_the_name_or_link(self):
+        client = client_with(turn(search_requested=True, service="跟商家说"))
+        result = submit(client, "可以帮我联网查一下吗？")
+        client.create.assert_called_once()
+        self.assertEqual(result["search"]["status"], "needs_query")
+        self.assertEqual(result["questions"], [])
+
+    def test_duration_cannot_be_inferred_without_a_quote_from_the_message(self):
+        client = client_with(turn(*COMPLETE_TERMS, months=3, duration_quote="想用三个月"))
+        result = submit(client, OFFER + TERMS)
+        self.assertFalse(result["duration_explicit"])
+        self.assertEqual(result["estimate"]["amount"], "1.00 元")
+
+    def test_cancellation_question_does_not_ask_for_unrelated_pricing_details(self):
+        client = client_with(turn(COMPLETE_TERMS[3], *COMPLETE_TERMS[5:], focus="cancel"))
+        result = submit(client, "连续包月。" + TERMS + "\n我只想知道取消条件。")
+        self.assertEqual(result["facts"][0]["label"], "取消截止时间")
+        self.assertIsNone(result["estimate"])
+        self.assertEqual(result["questions"], [])
 
     def test_web_failure_preserves_the_material_check(self):
         client = client_with(turn(*COMPLETE_TERMS), ModelError("网页工具暂时不可用。"))

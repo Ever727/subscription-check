@@ -204,6 +204,7 @@ function webBlock(result) {
   const block = element("section", "", "web");
   if (result.status === "complete") {
     block.append(element("h3", "查到的公开资料"));
+    if (result.queried_at) block.append(element("p", "查询于 " + new Date(result.queried_at).toLocaleString("zh-CN"), "hint"));
     block.append(...result.results.map(citedText));
     if (result.note) block.append(element("p", result.note, "hint"));
   } else {

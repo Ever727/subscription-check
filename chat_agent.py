@@ -2,7 +2,7 @@
 
 import re
 
-from agent import CHANNELS, review_extraction, seal, sign_estimate, unseal
+from agent import review_extraction, seal, sign_estimate, unseal
 from materials import prepare_turn
 from model_api import ModelError, ResponsesClient, extract_with_model, plan_turn, search_public_terms
 from subscription import FIELDS, check_conditions
@@ -11,6 +11,7 @@ from web_evidence import public_links, web_materials
 
 CONTEXT_LIMIT = 400_000
 CONTEXT_SECONDS = 2 * 60 * 60
+CHANNELS = ("官网", "App Store", "安卓应用内", "微信", "支付宝")
 FOCUS = {
     "overview": "价格、续费和退出条件",
     "cost": "订阅费用和计费周期",
@@ -24,14 +25,14 @@ FOCUS_FIELDS = {
 OFFLINE_REQUEST = re.compile(r"(?:^|[\n。！？；，,])\s*(?:请)?(?:不要联网|别联网|不要搜索|只看我发的材料)")
 
 
-def public_service(name, message, previous):
+def public_service(name, message):
     if isinstance(name, str):
         name = name.strip()
         if (re.fullmatch(r"[\w .+&·（）()\-]{1,48}", name)
                 and any(char.isalpha() for char in name)
-                and (name in message or name == previous)):
+                and name in message):
             return name
-    return previous
+    return ""
 
 
 def goal_months(plan, message, previous):
@@ -48,8 +49,6 @@ def look_up(client, links, service, channel, focus, turn):
         return {"status": "error", "message": str(error)}, [], []
     if links and result["status"] != "complete":
         result["message"] = "这次没读到可引用的公开条款。可以直接发页面文字、截图或协议。"
-    if result["status"] == "complete":
-        result["requested_links"] = links
     materials = web_materials(result, turn)
     if not materials:
         return result, [], []
@@ -107,8 +106,7 @@ def prioritize(result, focus):
     if priority:
         grouped = sorted(result["facts"], key=lambda fact: priority.index(fact["label"]) if fact["label"] in priority else len(priority))
         result["facts"] = grouped
-        first_questions = [fact["question"] for fact in grouped if fact["label"] in priority and fact.get("question")]
-        result["questions"] = list(dict.fromkeys(first_questions + result["questions"]))
+        result["questions"] = [fact["question"] for fact in grouped if fact["label"] in priority and fact.get("question")]
 
 
 def analyze_chat(data, client_factory=ResponsesClient):
@@ -120,11 +118,16 @@ def analyze_chat(data, client_factory=ResponsesClient):
     client = client_factory()
     intake = plan_turn(client, materials, previous_for_model(previous))
     plan = intake["plan"]
-    continuing = bool(previous) and plan.get("same_subscription") is True
+    named_service = public_service(plan.get("service"), message)
+    named_channel = plan.get("channel")
+    if named_channel not in CHANNELS:
+        named_channel = ""
+    changes_service = named_service and previous.get("service") and named_service.casefold() != previous["service"].casefold()
+    changes_channel = named_channel and previous.get("channel") and named_channel != previous["channel"]
+    continuing = bool(previous) and plan.get("same_subscription") is True and not (changes_service or changes_channel)
     active = previous if continuing else {}
-    service = public_service(plan.get("service"), message, active.get("service", ""))
-    channel = plan.get("channel")
-    channel = channel if channel in CHANNELS and channel != "不确定" else active.get("channel", "")
+    service = named_service or active.get("service", "")
+    channel = named_channel or active.get("channel", "")
     months = goal_months(plan, message, active.get("months"))
     focus = plan.get("focus")
     focus = focus if isinstance(focus, str) and focus in FOCUS else "overview"
@@ -133,7 +136,7 @@ def analyze_chat(data, client_factory=ResponsesClient):
     findings = active.get("findings", []) + findings
     cautions = active.get("cautions", []) + cautions
     links, saw_link = public_links(message)
-    search_requested = plan.get("search_requested") is True
+    search_requested = bool(message.strip()) and plan.get("search_requested") is True
     should_browse = plan.get("allow_web") is not False and not OFFLINE_REQUEST.search(message)
     search = None
     if should_browse and (links or (search_requested and service)):
@@ -151,7 +154,6 @@ def analyze_chat(data, client_factory=ResponsesClient):
     result.update({
         "turn": turn,
         "duration_explicit": months is not None,
-        "focus": focus,
         "service": service,
         "cautions": cautions,
         "context": remember(findings, cautions, turn, months, service, channel),

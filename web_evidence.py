@@ -1,7 +1,7 @@
 """Bound public browsing to the user's links and cite returned excerpts."""
 
 import re
-from urllib.parse import urlsplit, urlunsplit
+from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from materials import Material
 
@@ -10,6 +10,18 @@ URL_PATTERN = re.compile(r"""(?:https?://|www\.)[^\s<>"'，。；！？、）】
 PUBLIC_DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{1,62}$")
 EXCERPT = re.compile(r"「([^」\n]{2,500})」")
 PRIVATE_SUFFIXES = (".localhost", ".local", ".internal", ".test", ".invalid", ".onion")
+PUBLIC_QUERY_KEYS = {"plan", "product", "sku", "tier", "locale", "region", "lang"}
+
+
+def public_query(query):
+    try:
+        pairs = parse_qsl(query, max_num_fields=40)
+    except ValueError:
+        return ""
+    return urlencode([
+        (key, value) for key, value in pairs
+        if key.lower() in PUBLIC_QUERY_KEYS and re.fullmatch(r"[\w.-]{1,48}", value)
+    ])
 
 
 def public_links(message):
@@ -31,8 +43,7 @@ def public_links(message):
         if (parsed.username is not None or port not in (None, 80, 443)
                 or not PUBLIC_DOMAIN.fullmatch(host) or host.endswith(PRIVATE_SUFFIXES)):
             continue
-        # The tool receives the public page address without query/fragment credentials.
-        link = urlunsplit((parsed.scheme.lower(), host, parsed.path or "/", "", ""))
+        link = urlunsplit((parsed.scheme.lower(), host, parsed.path or "/", public_query(parsed.query), ""))
         if link not in links:
             links.append(link)
         if len(links) == 3:

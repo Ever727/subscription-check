@@ -1,4 +1,4 @@
-"""Validate evidence, request optional tools, and hand calculations to the rules."""
+"""Validate model evidence and sign the state used in the local conversation."""
 
 import base64
 import hmac
@@ -9,12 +9,11 @@ import time
 import unicodedata
 from decimal import Decimal
 
-from materials import FILE_TYPES, MAX_FILES, MAX_FILE_SIZE, MAX_MESSAGE_CHARS, MAX_TOTAL_SIZE, prepare_materials
-from model_api import CAUTIONS, ModelError, ResponsesClient, extract_with_model, model_configured, model_name, search_public_terms
-from subscription import FIELDS, PRICE_QUALIFIER, check_conditions, extract, validate_months
+from materials import FILE_TYPES, MAX_FILES, MAX_FILE_SIZE, MAX_MESSAGE_CHARS, MAX_TOTAL_SIZE
+from model_api import CAUTIONS, model_configured, model_name
+from subscription import FIELDS, PRICE_QUALIFIER, extract
 
 
-CHANNELS = ("不确定", "官网", "App Store", "安卓应用内", "微信", "支付宝")
 PRICE_TOKEN = r"(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,7})(?:\.[0-9]{1,2})?"
 PRICE_EVIDENCE = re.compile(rf"(?:¥|人民币)\s*({PRICE_TOKEN})(?![0-9.,])|(?<![0-9.,+\-])({PRICE_TOKEN})\s*(?:人民币)?元")
 PRICE_RANGE = re.compile(r"[0-9](?:\s*元)?\s*[-–—~至到]\s*(?:¥|人民币)?\s*[0-9]")
@@ -32,7 +31,6 @@ def capabilities():
         "max_file_bytes": MAX_FILE_SIZE,
         "max_total_bytes": MAX_TOTAL_SIZE,
         "max_message_chars": MAX_MESSAGE_CHARS,
-        "channels": CHANNELS,
     }
 
 
@@ -151,56 +149,3 @@ def confirm_estimate(data):
     if estimate is None:
         raise ValueError("本次确认已失效，请重新核对材料。")
     return {"estimate": estimate}
-
-
-def search_context(data):
-    service, channel = data.get("service"), data.get("channel", CHANNELS[0])
-    if not isinstance(service, str) or not re.fullmatch(r"[\w .+&·（）()\-]{1,64}", service.strip()):
-        raise ValueError("联网搜索需要一个公开服务名称，最多 64 个字符。")
-    if channel not in CHANNELS:
-        raise ValueError("请选择一个购买渠道。")
-    return service.strip(), channel
-
-
-def analyze_submission(data, client_factory=ResponsesClient):
-    months = data.get("months")
-    validate_months(months)
-    mode = data.get("mode", "local")
-    search = data.get("search", False)
-    if mode not in ("local", "model") or type(search) is not bool:
-        raise ValueError("请选择有效的分析方式。")
-    requested_search = search_context(data) if search else None
-    materials = prepare_materials(data)
-    if not materials and not search:
-        raise ValueError("请粘贴条款、添加附件，或选择联网搜索。")
-    if mode == "local" and any(item.kind != "text" for item in materials):
-        raise ValueError("图片、PDF 和 DOCX 需要使用模型分析。")
-
-    use_model = mode == "model" and bool(materials)
-    if (use_model or search) and data.get("consent") is not True:
-        raise ValueError("请先确认本次发送给模型服务的内容。")
-    client = client_factory() if use_model or search else None
-
-    findings, cautions = [], []
-    if use_model:
-        findings, cautions = review_extraction(extract_with_model(client, materials), materials)
-
-    if materials:
-        text_sources = [(item.label, item.content) for item in materials if item.kind == "text"]
-        result = check_conditions(text_sources, months, findings, cautions)
-        result["mode"] = "model" if use_model else "local"
-        result["cautions"] = cautions
-        if result["estimate"] and any(fact["status"] == "review" for fact in result["facts"]):
-            result["review_token"] = sign_estimate(result["estimate"])
-            result["estimate"] = None
-    else:
-        result = {
-            "months": months, "mode": "search", "facts": [], "cautions": [],
-            "questions": ["找到适用条款后，可以补入材料继续核对费用。"], "estimate": None,
-        }
-    if requested_search:
-        try:
-            result["search"] = search_public_terms(client, *requested_search)
-        except ModelError as error:
-            result["search"] = {"status": "error", "message": str(error)}
-    return result

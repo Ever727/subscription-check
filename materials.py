@@ -8,9 +8,6 @@ import zipfile
 from dataclasses import dataclass, replace
 from pathlib import PurePath
 
-from subscription import MAX_TEXT
-
-
 MAX_FILES = 5
 MAX_FILE_SIZE = 8 * 1024 * 1024
 MAX_TOTAL_SIZE = 20 * 1024 * 1024
@@ -112,17 +109,6 @@ def read_attachments(attachments):
         remaining_bytes -= size
         materials.append(material)
     return materials
-
-
-def prepare_materials(data):
-    materials = []
-    for field, source_id, label in (("offer", "T1", "开通页面"), ("terms", "T2", "补充条款")):
-        text = data.get(field, "")
-        if not isinstance(text, str) or len(text) > MAX_TEXT:
-            raise ValueError("开通页面和补充条款各限 8000 字。")
-        if text.strip():
-            materials.append(Material(source_id, label, "text", text))
-    return materials + read_attachments(data.get("attachments", []))
 
 
 def prepare_turn(data, turn):

@@ -9,9 +9,9 @@ import time
 import unicodedata
 from decimal import Decimal
 
-from materials import FILE_TYPES, MAX_FILES, MAX_FILE_SIZE, MAX_TOTAL_SIZE, prepare_materials
+from materials import FILE_TYPES, MAX_FILES, MAX_FILE_SIZE, MAX_MESSAGE_CHARS, MAX_TOTAL_SIZE, prepare_materials
 from model_api import CAUTIONS, ModelError, ResponsesClient, extract_with_model, model_configured, model_name, search_public_terms
-from subscription import FIELDS, PRICE_QUALIFIER, check_conditions, validate_months
+from subscription import FIELDS, PRICE_QUALIFIER, check_conditions, extract, validate_months
 
 
 CHANNELS = ("不确定", "官网", "App Store", "安卓应用内", "微信", "支付宝")
@@ -31,6 +31,7 @@ def capabilities():
         "max_files": MAX_FILES,
         "max_file_bytes": MAX_FILE_SIZE,
         "max_total_bytes": MAX_TOTAL_SIZE,
+        "max_message_chars": MAX_MESSAGE_CHARS,
         "channels": CHANNELS,
     }
 
@@ -43,16 +44,18 @@ def evidence_for(entry, sources):
     if material is None or not isinstance(quote, str) or not 0 < len(quote.strip()) <= 500:
         return None
     quote = quote.strip()
-    if material.kind == "text" and quote not in material.content:
+    if material.kind in ("text", "web") and quote not in material.content:
         return None
     location = entry.get("location")
     return {
         "source": material.label,
         "source_id": material.id,
         "quote": quote,
-        "location": location[:80].strip() if isinstance(location, str) and material.kind != "text" else "",
+        "location": location[:80].strip() if isinstance(location, str) and material.kind in ("image", "file") else "",
         "requires_review": True,
-        "method": {"text": "模型提取", "image": "模型读图", "file": "模型读文档"}[material.kind],
+        "method": {"text": "模型提取", "image": "模型读图", "file": "模型读文档", "web": "公开网页摘录"}[material.kind],
+        **({"turn": material.turn} if material.turn else {}),
+        **({"url": material.url} if material.url else {}),
     }
 
 
@@ -90,7 +93,7 @@ def read_model_value(field, raw, quote):
     return None
 
 
-def review_extraction(extracted, materials):
+def review_extraction(extracted, materials, *, corroborate=False):
     sources = {material.id: material for material in materials}
     findings = []
     cautions = []
@@ -103,6 +106,9 @@ def review_extraction(extracted, materials):
             continue
         value = read_model_value(field, entry.get("value"), evidence["quote"])
         if value is not None:
+            if corroborate and sources[entry["source_id"]].kind == "text":
+                matching = extract(field, [(evidence["source"], evidence["quote"])])
+                evidence["requires_review"] = set(matching) != {value}
             findings.append((field, value, evidence))
     for entry in extracted["cautions"]:
         evidence = evidence_for(entry, sources)
@@ -114,27 +120,37 @@ def review_extraction(extracted, materials):
     return findings, cautions
 
 
-def sign_estimate(estimate):
-    payload = json.dumps({"estimate": estimate, "expires": int(time.time()) + REVIEW_SECONDS}).encode("utf-8")
+def seal(purpose, value, seconds):
+    payload = json.dumps({"value": value, "purpose": purpose, "expires": int(time.time()) + seconds}, separators=(",", ":")).encode()
     data = base64.urlsafe_b64encode(payload).decode("ascii")
     signature = hmac.digest(REVIEW_KEY, data.encode("ascii"), "sha256").hex()
     return f"{data}.{signature}"
 
 
-def confirm_estimate(data):
-    if data.get("confirmed") is not True:
-        raise ValueError("请先对照原材料，确认模型提取的条款。")
-    token = data.get("token")
-    if not isinstance(token, str) or not token.isascii() or len(token) > 8192 or token.count(".") != 1:
-        raise ValueError("本次确认已失效，请重新核对材料。")
+def unseal(token, purpose, max_length):
+    if not isinstance(token, str) or not token.isascii() or len(token) > max_length or token.count(".") != 1:
+        return None
     payload, signature = token.split(".")
     expected = hmac.digest(REVIEW_KEY, payload.encode("ascii"), "sha256").hex()
     if not hmac.compare_digest(signature, expected):
+        return None
+    state = json.loads(base64.urlsafe_b64decode(payload))
+    if state["purpose"] != purpose or state["expires"] <= time.time():
+        return None
+    return state["value"]
+
+
+def sign_estimate(estimate):
+    return seal("estimate", estimate, REVIEW_SECONDS)
+
+
+def confirm_estimate(data):
+    if data.get("confirmed") is not True:
+        raise ValueError("请先对照原材料，确认模型提取的条款。")
+    estimate = unseal(data.get("token"), "estimate", 8192)
+    if estimate is None:
         raise ValueError("本次确认已失效，请重新核对材料。")
-    review = json.loads(base64.urlsafe_b64decode(payload))
-    if review["expires"] <= time.time():
-        raise ValueError("本次确认已失效，请重新核对材料。")
-    return {"estimate": review["estimate"]}
+    return {"estimate": estimate}
 
 
 def search_context(data):

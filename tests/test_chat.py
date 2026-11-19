@@ -1,0 +1,147 @@
+import json
+import os
+import unittest
+from unittest.mock import patch
+
+from agent import confirm_estimate
+from chat_agent import analyze_chat
+from model_api import ModelError
+from test_agent import OFFER, PNG, TERMS, client_with, extracted, finding, upload
+
+
+def turn(*findings, **plan):
+    response = extracted(*findings)
+    part = response["output"][0]["content"][0]
+    body = json.loads(part["text"])
+    body["plan"] = {"allow_web": True, "same_subscription": False, **plan}
+    part["text"] = json.dumps(body, ensure_ascii=False)
+    return response
+
+
+COMPLETE_TERMS = (
+    finding("first_price", "100", "首月 1 元"),
+    finding("renewal_price", "2500", "次月起每月 25 元"),
+    finding("cycle", "按月", "连续包月"),
+    finding("auto_renewal", "true", "连续包月"),
+    finding("minimum", "0", "无最低订阅期限"),
+    finding("cutoff", "24", "下次扣费前至少 24 小时关闭自动续费"),
+    finding("after_cancel", "false", "关闭后下一期不再扣费"),
+)
+
+
+def cited_excerpt(quote, url):
+    text = f"「{quote}」 [官方说明]({url})"
+    return {
+        "output": [
+            {"type": "web_search_call", "status": "completed", "action": {"type": "open_page", "url": url}},
+            {"type": "message", "content": [{
+                "type": "output_text", "text": text,
+                "annotations": [{
+                    "type": "url_citation", "url": url, "title": "官方说明",
+                    "start_index": text.index("["), "end_index": len(text),
+                }],
+            }]},
+        ],
+    }
+
+
+def submit(client, message="", **kwargs):
+    return analyze_chat({"message": message, "consent": True, **kwargs}, lambda: client)
+
+
+class ChatTest(unittest.TestCase):
+    def test_pasted_text_needs_no_context_or_web_request(self):
+        client = client_with(turn(*COMPLETE_TERMS))
+        result = submit(client, OFFER + TERMS)
+        client.create.assert_called_once()
+        self.assertNotIn("tools", client.create.call_args.kwargs)
+        self.assertNotIn("search", result)
+        self.assertFalse(result["duration_explicit"])
+        self.assertEqual(result["estimate"]["amount"], "1.00 元")
+
+    def test_attachment_only_can_be_analyzed_and_reviewed(self):
+        entries = [{**entry, "source_id": "F1"} for entry in COMPLETE_TERMS]
+        client = client_with(turn(*entries))
+        result = submit(client, attachments=[upload("条款截图.png", PNG)])
+        first_request = client.create.call_args.kwargs["input"][0]["content"]
+        self.assertIn("input_image", [part["type"] for part in first_request])
+        self.assertIsNone(result["estimate"])
+        self.assertEqual(result["facts"][0]["values"][0]["sources"][0]["turn"], 1)
+        self.assertEqual(confirm_estimate({"confirmed": True, "token": result["review_token"]})["estimate"]["amount"], "1.00 元")
+
+    def test_pasted_link_calls_tool_and_connects_excerpt_to_its_url(self):
+        url = "https://example.org/terms"
+        quote = "订阅首月 9 元。"
+        client = client_with(
+            turn(),
+            cited_excerpt(quote, url),
+            extracted(finding("first_price", "900", quote, "W1")),
+        )
+        result = submit(client, url + "?tracking=sample#billing")
+        messages = [call.kwargs for call in client.create.call_args_list]
+        self.assertNotIn("tools", messages[0])
+        self.assertEqual(json.loads(messages[1]["input"])["网页链接"], [url])
+        self.assertNotIn("tracking", messages[1]["input"])
+        self.assertNotIn("tools", messages[2])
+        first_price = result["facts"][0]
+        self.assertEqual(first_price["status"], "review")
+        self.assertEqual(first_price["values"][0]["sources"][0]["url"], url)
+
+    def test_search_intent_sends_only_public_service_channel_and_focus(self):
+        client = client_with(
+            turn(search_requested=True, service="示例音乐", channel="App Store", focus="cancel"),
+            {"output": [{"type": "web_search_call", "status": "completed"}]},
+        )
+        result = submit(client, "帮我查示例音乐在 App Store 的取消方式，我的备注是只在此对话使用。")
+        lookup = json.loads(client.create.call_args.kwargs["input"])
+        self.assertEqual(lookup, {
+            "服务公开名称": "示例音乐", "购买渠道": "App Store", "优先查找": "取消步骤、截止时间和扣费后果",
+        })
+        self.assertEqual(result["search"]["status"], "no_sources")
+
+    def test_clear_do_not_browse_instruction_prevents_tool_use(self):
+        client = client_with(turn(search_requested=True, service="示例音乐"))
+        result = submit(client, "不要联网。参考 https://example.org/terms，示例音乐首月多少？")
+        client.create.assert_called_once()
+        self.assertNotIn("search", result)
+
+    def test_link_that_is_not_public_is_not_sent_to_web_tool(self):
+        client = client_with(turn())
+        result = submit(client, "https://localhost/terms")
+        client.create.assert_called_once()
+        self.assertEqual(result["search"]["status"], "no_sources")
+
+    def test_follow_up_recalculates_using_prior_evidence_without_resending_file(self):
+        entries = [{**entry, "source_id": "F1"} for entry in COMPLETE_TERMS]
+        client = client_with(turn(*entries), turn(same_subscription=True, months=3, duration_quote="按三个月算", focus="cost"))
+        initial = submit(client, attachments=[upload("条款截图.png", PNG)])
+        result = submit(client, "按三个月算", context=initial["context"])
+        follow_up = client.create.call_args.kwargs
+        self.assertFalse(any(part["type"] == "input_image" for part in follow_up["input"][0]["content"]))
+        self.assertTrue(result["duration_explicit"])
+        self.assertEqual(result["months"], 3)
+        self.assertEqual(result["turn"], 2)
+        self.assertEqual(confirm_estimate({"confirmed": True, "token": result["review_token"]})["estimate"]["amount"], "51.00 元")
+
+    def test_separate_subscription_does_not_reuse_prior_price(self):
+        client = client_with(turn(*COMPLETE_TERMS), turn(service="另一个应用", same_subscription=False))
+        initial = submit(client, OFFER + TERMS)
+        result = submit(client, "换个订阅。我想看另一个应用。", context=initial["context"])
+        self.assertEqual(result["service"], "另一个应用")
+        self.assertIsNone(result["estimate"])
+        self.assertEqual(result["facts"], [])
+
+    def test_web_failure_preserves_the_material_check(self):
+        client = client_with(turn(*COMPLETE_TERMS), ModelError("网页工具暂时不可用。"))
+        result = submit(client, OFFER + TERMS + "\nhttps://example.org/terms")
+        self.assertEqual(result["estimate"]["amount"], "1.00 元")
+        self.assertEqual(result["search"]["status"], "error")
+
+    def test_model_is_required_at_the_chat_entry(self):
+        with patch.dict(os.environ, {"OPENAI_API_KEY": ""}), self.assertRaises(ModelError) as raised:
+            analyze_chat({"message": OFFER, "consent": True})
+        self.assertEqual(raised.exception.status, 503)
+
+
+if __name__ == "__main__":
+    unittest.main()

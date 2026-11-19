@@ -8,6 +8,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from agent import analyze_submission, capabilities, confirm_estimate
+from chat_agent import CONTEXT_LIMIT, analyze_chat
 from materials import MAX_TOTAL_SIZE
 from model_api import ModelError, model_configured
 
@@ -19,8 +20,8 @@ ASSETS = {
     "/styles.css": ("styles.css", "text/css; charset=utf-8"),
     "/examples.json": ("examples.json", "application/json; charset=utf-8"),
 }
-MAX_BODY = 4 * ((MAX_TOTAL_SIZE + 2) // 3) + 160_000
-POST_HANDLERS = {"/api/analyze": analyze_submission, "/api/confirm": confirm_estimate}
+MAX_BODY = 4 * ((MAX_TOTAL_SIZE + 2) // 3) + CONTEXT_LIMIT + 180_000
+POST_HANDLERS = {"/api/analyze": analyze_submission, "/api/chat": analyze_chat, "/api/confirm": confirm_estimate}
 
 
 class Handler(BaseHTTPRequestHandler):
@@ -82,7 +83,7 @@ class Handler(BaseHTTPRequestHandler):
         except ValueError:
             self.send_json(400, {"error": "无法读取请求长度。"})
             return
-        limit = MAX_BODY if self.path == "/api/analyze" else 10_000
+        limit = 10_000 if self.path == "/api/confirm" else MAX_BODY
         if not 0 < length <= limit:
             self.send_json(413, {"error": "提交内容过大或为空。附件总大小最多 20 MB。"})
             return

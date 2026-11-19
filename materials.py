@@ -5,7 +5,7 @@ import binascii
 import io
 import re
 import zipfile
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import PurePath
 
 from subscription import MAX_TEXT
@@ -15,6 +15,7 @@ MAX_FILES = 5
 MAX_FILE_SIZE = 8 * 1024 * 1024
 MAX_TOTAL_SIZE = 20 * 1024 * 1024
 MAX_TEXT_FILE_CHARS = 20_000
+MAX_MESSAGE_CHARS = 24_000
 FILE_TYPES = {
     ".png": ("image", "image/png"),
     ".jpg": ("image", "image/jpeg"),
@@ -35,6 +36,8 @@ class Material:
     content: str
     suffix: str = ""
     media_type: str = ""
+    url: str = ""
+    turn: int = 0
 
 
 def read_text_file(raw):
@@ -99,6 +102,18 @@ def read_attachment(value, index, available_bytes):
     return Material(f"F{index}", label, kind, content, suffix, media_type), len(raw)
 
 
+def read_attachments(attachments):
+    if not isinstance(attachments, list) or len(attachments) > MAX_FILES:
+        raise ValueError(f"最多可以添加 {MAX_FILES} 个附件。")
+    materials = []
+    remaining_bytes = MAX_TOTAL_SIZE
+    for index, value in enumerate(attachments, start=1):
+        material, size = read_attachment(value, index, remaining_bytes)
+        remaining_bytes -= size
+        materials.append(material)
+    return materials
+
+
 def prepare_materials(data):
     materials = []
     for field, source_id, label in (("offer", "T1", "开通页面"), ("terms", "T2", "补充条款")):
@@ -107,12 +122,18 @@ def prepare_materials(data):
             raise ValueError("开通页面和补充条款各限 8000 字。")
         if text.strip():
             materials.append(Material(source_id, label, "text", text))
-    attachments = data.get("attachments", [])
-    if not isinstance(attachments, list) or len(attachments) > MAX_FILES:
-        raise ValueError(f"最多可以添加 {MAX_FILES} 个附件。")
-    remaining_bytes = MAX_TOTAL_SIZE
-    for index, value in enumerate(attachments, start=1):
-        material, size = read_attachment(value, index, remaining_bytes)
-        remaining_bytes -= size
-        materials.append(material)
-    return materials
+    return materials + read_attachments(data.get("attachments", []))
+
+
+def prepare_turn(data, turn):
+    message = data.get("message", "")
+    if not isinstance(message, str) or len(message) > MAX_MESSAGE_CHARS:
+        raise ValueError("每条消息最多 24,000 字，可以把较长条款作为文件添加。")
+    materials = []
+    if message.strip():
+        materials.append(Material("T1", f"第 {turn} 条消息", "text", message, turn=turn))
+    files = read_attachments(data.get("attachments", []))
+    materials.extend(replace(item, turn=turn) for item in files)
+    if not materials:
+        raise ValueError("请发送一句话、订阅链接或附件。")
+    return message, materials

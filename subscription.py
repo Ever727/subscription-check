@@ -118,7 +118,7 @@ def summarize(field, candidates):
     }, None
 
 
-def estimate(months, values, questions):
+def estimate(months, values, questions, *, example=False):
     if questions:
         return None
 
@@ -130,7 +130,8 @@ def estimate(months, values, questions):
     if values["renewal_price"] is not None:
         notes[0] = f"按月计费。首月 {money(first)}，之后每月 {money(renewal)}，假设价格在测算期内不变。"
     if billed_months > months:
-        notes.append(f"计划使用 {months} 个月，条款写明至少订阅 {billed_months} 个月。")
+        duration = f"计划使用 {months} 个月，" if not example else ""
+        notes.append(f"{duration}条款写明至少订阅 {billed_months} 个月。")
 
     extra_period = None
     if values["auto_renewal"]:
@@ -161,10 +162,10 @@ def analyze(offer, terms, months):
     return check_conditions((("开通页面", offer), ("补充条款", terms)), months)
 
 
-def check_conditions(text_materials, months, extracted=(), cautions=()):
+def check_conditions(text_materials, months, extracted=(), cautions=(), *, example=False, extract_rules=True):
     """Compare rule and model candidates, preserving differences across sources."""
     clauses = list(read_clauses(text_materials))
-    candidates = {field: extract(field, clauses) for field in FIELDS}
+    candidates = {field: extract(field, clauses) if extract_rules else {} for field in FIELDS}
     for field, value, source in extracted:
         add_evidence(candidates[field], value, source)
     readings = {field: summarize(field, entries) for field, entries in candidates.items()}
@@ -199,5 +200,5 @@ def check_conditions(text_materials, months, extracted=(), cautions=()):
         "months": months,
         "facts": [result for result, _ in readings.values()],
         "questions": questions,
-        "estimate": estimate(months, values, questions),
+        "estimate": estimate(months, values, questions, example=example),
     }

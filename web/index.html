@@ -3,96 +3,45 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="根据你提供的条款，核对价格、续费和取消条件。">
+  <meta name="description" content="发来订阅链接、截图或协议，核对价格、续费和取消条件。">
   <title>订阅有数</title>
   <link rel="stylesheet" href="/styles.css">
   <script src="/app.js" defer></script>
 </head>
 <body>
   <header class="masthead">
-    <div class="frame masthead-inner">
+    <div class="masthead-inner">
       <div class="brand"><span class="brand-mark" aria-hidden="true">数</span>订阅有数</div>
-      <span class="local-label">本机原型</span>
+      <button id="new-chat" type="button" class="secondary">新对话</button>
     </div>
   </header>
-  <main class="frame">
-    <div class="intro">
+  <main class="chat-width">
+    <section id="welcome" class="welcome">
       <h1>订阅前，先看清条件</h1>
-      <p>添加订阅页面、截图或协议，核对费用、续费和退出条件。</p>
-    </div>
-    <div class="workspace">
-      <section class="panel input-panel" aria-labelledby="input-title">
-        <h2 id="input-title">订阅材料</h2>
-        <div id="examples" class="examples" role="group" aria-label="填入模拟材料" hidden>
-          <span class="muted">试试样例</span>
-        </div>
-        <form id="analysis-form" autocomplete="off">
-          <div class="duration-field">
-            <label for="months">计划用多久</label>
-            <div class="duration-control">
-              <input id="months" type="number" min="1" max="24" step="1" inputmode="numeric" value="1" required>
-              <span>个月</span>
-            </div>
-          </div>
-          <div class="field">
-            <label for="offer">开通页面原文 <span class="muted">可直接粘贴</span></label>
-            <textarea id="offer" rows="4" maxlength="8000" spellcheck="false"
-              placeholder="粘贴首期优惠、付款周期等订阅信息"></textarea>
-          </div>
-          <div class="field">
-            <label for="terms">补充条款 <span class="muted">选填</span></label>
-            <textarea id="terms" rows="3" maxlength="8000" spellcheck="false"
-              placeholder="粘贴续费协议或取消说明"></textarea>
-          </div>
-          <div class="attachments" id="drop-area">
-            <button type="button" class="secondary" id="attach-button">添加图片或文件</button>
-            <input type="file" id="files" multiple accept=".png,.jpg,.jpeg,.webp,.pdf,.docx,.txt,.md" hidden>
-            <p class="muted">也可拖入文件或粘贴截图。支持 PNG、JPG、WebP、PDF、DOCX、TXT、MD。</p>
-            <ul id="attachments" class="attachment-list" hidden aria-label="已添加的附件"></ul>
-          </div>
-          <fieldset class="analysis-tools">
-            <legend>分析方式</legend>
-            <div class="tool-options">
-              <label><input type="radio" name="mode" id="use-local" value="local" checked>本地规则</label>
-              <label><input type="radio" name="mode" id="use-model" value="model">模型分析</label>
-              <label><input type="checkbox" id="use-search">联网搜索</label>
-            </div>
-            <p id="model-state" class="muted" hidden></p>
-            <div id="search-settings" class="search-settings" hidden>
-              <div class="field">
-                <label for="service">服务公开名称</label>
-                <input type="text" id="service" maxlength="64" placeholder="例如 哔哩哔哩大会员">
-              </div>
-              <div class="field">
-                <label for="channel">购买渠道</label>
-                <select id="channel">
-                  <option>不确定</option>
-                </select>
-              </div>
-            </div>
-            <div id="provider-consent" class="consent" hidden>
-              <p id="provider-note" class="muted"></p>
-              <label><input type="checkbox" id="allow-provider">我同意本次发送</label>
-            </div>
-          </fieldset>
-          <div class="form-footer">
-            <button id="analyze" class="primary" type="submit">核对订阅条件</button>
-            <p id="input-note" class="muted">当前仅在本机分析文字。</p>
-          </div>
-          <p id="form-error" class="error" role="alert" hidden></p>
-        </form>
-      </section>
-      <section class="panel result-panel" aria-labelledby="result-title">
-        <h2 id="result-title">核对结果</h2>
-        <p id="progress" class="sr-only" role="status"></p>
-        <div id="result">
-          <div class="empty">
-            <div class="empty-mark" aria-hidden="true"><i></i><i></i><i></i></div>
-            <p>提交材料后查看测算和原文依据。</p>
-          </div>
-        </div>
-      </section>
-    </div>
+      <p>贴条款或链接，发截图或文件，也可以直接问我一项订阅。</p>
+      <div id="examples" class="examples" aria-label="可试用的问题"></div>
+    </section>
+    <section id="thread" aria-label="订阅核对对话" aria-live="polite"></section>
   </main>
+  <footer class="composer-wrap">
+    <div class="chat-width">
+      <form id="composer" class="composer" autocomplete="off">
+        <ul id="draft-files" class="draft-files" aria-label="准备发送的附件" hidden></ul>
+        <label for="message" class="sr-only">输入订阅材料或问题</label>
+        <textarea id="message" rows="3" maxlength="24000" spellcheck="false"
+          placeholder="粘贴条款或链接，或者说「帮我查这个会员怎么续费」"></textarea>
+        <div class="composer-actions">
+          <div class="attach-actions">
+            <button id="attach" type="button" class="secondary">添加附件</button>
+            <span class="hint" id="file-hint">可拖入文件或粘贴截图</span>
+          </div>
+          <input id="files" type="file" multiple accept=".png,.jpg,.jpeg,.webp,.pdf,.docx,.txt,.md" hidden>
+          <button id="send" type="submit" class="primary" aria-label="发送并分析" disabled>发送</button>
+        </div>
+        <p id="form-error" class="error" role="alert" hidden></p>
+      </form>
+      <p class="privacy">发送即交给 OpenAI 分析。公开链接和查询请求会触发网页工具。</p>
+    </div>
+  </footer>
 </body>
 </html>

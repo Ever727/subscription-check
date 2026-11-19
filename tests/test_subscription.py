@@ -5,7 +5,7 @@ from pathlib import Path
 from subscription import analyze
 
 
-EXAMPLES = json.loads((Path(__file__).resolve().parents[1] / "web/examples.json").read_text(encoding="utf-8"))
+EXAMPLES = json.loads((Path(__file__).resolve().parent / "fixtures/pricing_cases.json").read_text(encoding="utf-8"))
 
 
 def check_example(index):

@@ -7,7 +7,7 @@ from getpass import getpass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
-from agent import analyze_submission, capabilities, confirm_estimate
+from agent import capabilities, confirm_estimate
 from chat_agent import CONTEXT_LIMIT, analyze_chat
 from materials import MAX_TOTAL_SIZE
 from model_api import ModelError, model_configured
@@ -21,7 +21,7 @@ ASSETS = {
     "/examples.json": ("examples.json", "application/json; charset=utf-8"),
 }
 MAX_BODY = 4 * ((MAX_TOTAL_SIZE + 2) // 3) + CONTEXT_LIMIT + 180_000
-POST_HANDLERS = {"/api/analyze": analyze_submission, "/api/chat": analyze_chat, "/api/confirm": confirm_estimate}
+POST_HANDLERS = {"/api/chat": analyze_chat, "/api/confirm": confirm_estimate}
 
 
 class Handler(BaseHTTPRequestHandler):

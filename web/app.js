@@ -1,270 +1,215 @@
-const form = document.querySelector("#analysis-form");
-const result = document.querySelector("#result");
-const progress = document.querySelector("#progress");
-const errorText = document.querySelector("#form-error");
-const analyzeButton = document.querySelector("#analyze");
-const examples = document.querySelector("#examples");
-const note = document.querySelector("#input-note");
-const months = document.querySelector("#months");
-const offer = document.querySelector("#offer");
-const terms = document.querySelector("#terms");
+const form = document.querySelector("#composer");
+const message = document.querySelector("#message");
 const fileInput = document.querySelector("#files");
-const dropArea = document.querySelector("#drop-area");
-const attachmentList = document.querySelector("#attachments");
-const useLocal = document.querySelector("#use-local");
-const useModel = document.querySelector("#use-model");
-const useSearch = document.querySelector("#use-search");
-const modelState = document.querySelector("#model-state");
-const service = document.querySelector("#service");
-const channel = document.querySelector("#channel");
-const providerConsent = document.querySelector("#provider-consent");
-const allowProvider = document.querySelector("#allow-provider");
-const emptyResult = result.firstElementChild.cloneNode(true);
-const attachments = [];
+const attach = document.querySelector("#attach");
+const send = document.querySelector("#send");
+const draftList = document.querySelector("#draft-files");
+const welcome = document.querySelector("#welcome");
+const thread = document.querySelector("#thread");
+const errorText = document.querySelector("#form-error");
+
+const draft = [];
+const filesByTurn = new Map();
 let config;
-let isSample = false;
-let revision = 0;
+let context = "";
 let request;
 
-function element(tag, content, className) {
+function element(tag, text = "", className = "") {
   const node = document.createElement(tag);
-  node.textContent = content;
+  node.textContent = text;
   if (className) node.className = className;
   return node;
 }
 
-function resetResult(status) {
-  revision += 1;
-  if (request) {
-    request.abort();
-    request = null;
-    setBusy(false);
-  }
-  result.replaceChildren(emptyResult.cloneNode(true));
-  errorText.hidden = true;
-  progress.textContent = status;
+function errorMessage(text) {
+  errorText.textContent = text;
+  errorText.hidden = !text;
 }
 
-function showError(message) {
-  errorText.textContent = message;
-  errorText.hidden = false;
+function updateComposer() {
+  send.disabled = Boolean(request) || (!message.value.trim() && !draft.length);
+  send.textContent = request ? "分析中…" : "发送";
+  attach.disabled = Boolean(request);
+  message.readOnly = Boolean(request);
 }
 
-function setBusy(busy) {
-  analyzeButton.disabled = busy;
-  analyzeButton.textContent = busy ? "核对中…" : "核对订阅条件";
-  result.setAttribute("aria-busy", String(busy));
-}
-
-function updateControls() {
-  const remote = useModel.checked || useSearch.checked;
-  document.querySelector("#search-settings").hidden = !useSearch.checked;
-  service.required = useSearch.checked;
-  providerConsent.hidden = !remote;
-  const scopes = [];
-  if (useModel.checked) scopes.push("模型分析会把本次文字和附件发给 OpenAI。请先遮盖账号、订单号和二维码。");
-  if (useSearch.checked) scopes.push("联网搜索只发送服务公开名称和购买渠道。");
-  document.querySelector("#provider-note").textContent = scopes.join(" ");
-  modelState.hidden = !remote || Boolean(config?.model_configured);
-  modelState.textContent = "此实例尚未配置模型。请在启动服务时设置 OpenAI API Key。";
-  note.textContent = (isSample ? "已填入模拟材料。" : "") + (remote ? "" : "文字仅在本机分析。");
-}
-
-function materialsChanged() {
-  resetResult("材料已修改，可以重新核对。");
-  allowProvider.checked = false;
-  isSample = false;
-  updateControls();
-}
-
-form.addEventListener("input", (event) => {
-  if (event.target !== fileInput && event.target !== allowProvider) materialsChanged();
-});
-
-async function loadConfig() {
-  try {
-    const response = await fetch("/api/config");
-    if (!response.ok) return;
-    config = await response.json();
-    fileInput.accept = Object.keys(config.file_types).join(",");
-    channel.replaceChildren(...config.channels.map((value) => element("option", value)));
-  } catch {
-    // The text form can still be filled before the service becomes available.
-  }
-  updateControls();
-}
-
-function fileLink(attachment, label) {
-  const link = element("a", label, "file-link");
-  link.href = attachment.url;
+function externalLink(label, href) {
+  const link = element("a", label);
+  link.href = href;
   link.target = "_blank";
   link.rel = "noopener noreferrer";
-  if (attachment.suffix === ".docx") link.download = attachment.file.name;
   return link;
 }
 
-function renderAttachments() {
-  attachmentList.hidden = attachments.length === 0;
-  attachmentList.replaceChildren(...attachments.map((attachment, index) => {
-    const row = element("li", "", "attachment");
-    if (attachment.kind === "image") {
-      const image = element("img", "", "attachment-thumb");
-      image.src = attachment.url;
-      image.alt = "";
-      row.append(image);
-    }
-    const label = element("span", attachment.file.name, "attachment-name");
+function attachmentLink(item) {
+  const link = externalLink("", item.url);
+  if (item.suffix === ".docx") link.download = item.file.name;
+  if (item.kind === "image") {
+    const image = element("img");
+    image.src = item.url;
+    image.alt = "";
+    link.append(image);
+  }
+  link.append(element("span", item.file.name, "attachment-name"));
+  return link;
+}
+
+function attachmentTile(item) {
+  const tile = element("li", "", "attachment");
+  tile.append(attachmentLink(item));
+  return tile;
+}
+
+function renderDraft() {
+  draftList.hidden = !draft.length;
+  draftList.replaceChildren(...draft.map((item, index) => {
+    const tile = attachmentTile(item);
     const remove = element("button", "移除", "quiet");
     remove.type = "button";
-    remove.setAttribute("aria-label", "移除 " + attachment.file.name);
+    remove.disabled = Boolean(request);
+    remove.setAttribute("aria-label", "移除 " + item.file.name);
     remove.addEventListener("click", () => {
-      URL.revokeObjectURL(attachment.url);
-      attachments.splice(index, 1);
-      materialsChanged();
-      renderAttachments();
-      document.querySelector("#attach-button").focus();
+      URL.revokeObjectURL(item.url);
+      draft.splice(index, 1);
+      renderDraft();
+      updateComposer();
+      message.focus();
     });
-    row.append(label, fileLink(attachment, "查看"), remove);
-    return row;
+    tile.append(remove);
+    return tile;
   }));
 }
 
 function addFiles(files) {
+  if (request) return;
   if (!config) {
-    showError("暂时无法读取文件设置，请刷新页面后重试。");
+    errorMessage("暂时无法读取附件设置，请刷新页面后重试。");
     return;
   }
-  let error;
-  let added = false;
-  let total = attachments.reduce((sum, attachment) => sum + attachment.file.size, 0);
+  let issue = "";
+  let bytes = draft.reduce((total, item) => total + item.file.size, 0);
   for (const file of files) {
     const suffix = file.name.match(/\.[^.]+$/)?.[0].toLowerCase() || "";
     const format = config.file_types[suffix];
     if (!format) {
-      error ??= "请选择页面列出的文件格式。";
-    } else if (attachments.length >= config.max_files) {
-      error ??= `最多可添加 ${config.max_files} 个附件。`;
-    } else if (!file.size || file.size > config.max_file_bytes || total + file.size > config.max_total_bytes) {
-      error ??= "请添加有效附件。每个文件最多 8 MB，合计最多 20 MB。";
+      issue ||= "支持 PNG、JPG、WebP、PDF、DOCX、TXT 和 Markdown。";
+    } else if (draft.length >= config.max_files) {
+      issue ||= "每条消息最多可加 " + config.max_files + " 个附件。";
+    } else if (!file.size || file.size > config.max_file_bytes || bytes + file.size > config.max_total_bytes) {
+      issue ||= "请添加有效文件。单个文件最多 8 MB，合计最多 20 MB。";
     } else {
-      // Use the chosen format for the preview rather than a user-provided MIME type.
-      const preview = new Blob([file], { type: format.mime });
-      attachments.push({ file, suffix, kind: format.kind, url: URL.createObjectURL(preview) });
-      if (format.kind !== "text") useModel.checked = true;
-      total += file.size;
-      added = true;
+      const blob = new Blob([file], { type: format.mime });
+      draft.push({ file, suffix, kind: format.kind, url: URL.createObjectURL(blob) });
+      bytes += file.size;
     }
   }
-  if (added) {
-    materialsChanged();
-    renderAttachments();
-  }
-  if (error) showError(error);
+  errorMessage(issue);
+  renderDraft();
+  updateComposer();
 }
 
-document.querySelector("#attach-button").addEventListener("click", () => fileInput.click());
-fileInput.addEventListener("change", () => {
-  addFiles(fileInput.files);
-  fileInput.value = "";
-});
-dropArea.addEventListener("dragover", (event) => {
-  if (event.dataTransfer.types.includes("Files")) {
-    event.preventDefault();
-    dropArea.classList.add("dragging");
-  }
-});
-dropArea.addEventListener("dragleave", () => dropArea.classList.remove("dragging"));
-dropArea.addEventListener("drop", (event) => {
-  event.preventDefault();
-  dropArea.classList.remove("dragging");
-  addFiles(event.dataTransfer.files);
-});
-form.addEventListener("paste", (event) => {
-  const files = event.clipboardData?.files;
-  if (files?.length) {
-    event.preventDefault();
-    addFiles(files);
-  }
-});
-
-function encodeAttachment(attachment) {
+function encodeAttachment(item) {
   return new Promise((resolve, reject) => {
     const reader = new FileReader();
-    reader.onload = () => resolve({ name: attachment.file.name, data: reader.result.split(",")[1] });
-    reader.onerror = () => reject(new Error("无法读取附件，请重新选择。"));
-    reader.readAsDataURL(attachment.file);
+    reader.onload = () => resolve({ name: item.file.name, data: reader.result.split(",")[1] });
+    reader.onerror = () => reject(new Error("这个附件无法读取，请重新选择。"));
+    reader.readAsDataURL(item.file);
   });
 }
 
-async function loadExamples() {
-  try {
-    const response = await fetch("/examples.json");
-    if (!response.ok) return;
-    for (const sample of await response.json()) {
-      const button = element("button", sample.name, "sample");
+async function loadSetup() {
+  const [settings, examples] = await Promise.allSettled([
+    fetch("/api/config").then((response) => response.json()),
+    fetch("/examples.json").then((response) => response.json()),
+  ]);
+  if (settings.status === "fulfilled" && settings.value.file_types) {
+    config = settings.value;
+    fileInput.accept = Object.keys(config.file_types).join(",");
+    message.maxLength = config.max_message_chars;
+  }
+  if (examples.status === "fulfilled" && Array.isArray(examples.value)) {
+    for (const example of examples.value) {
+      const button = element("button", example.label, "example");
       button.type = "button";
       button.addEventListener("click", () => {
-        resetResult("已填入模拟材料。");
-        attachments.splice(0).forEach((attachment) => URL.revokeObjectURL(attachment.url));
-        renderAttachments();
-        months.value = sample.months;
-        offer.value = sample.offer;
-        terms.value = sample.terms;
-        useLocal.checked = true;
-        useSearch.checked = false;
-        allowProvider.checked = false;
-        isSample = true;
-        updateControls();
-        analyzeButton.focus();
+        message.value = example.message;
+        errorMessage("");
+        updateComposer();
+        message.focus();
       });
-      examples.append(button);
+      document.querySelector("#examples").append(button);
     }
-    examples.hidden = false;
-  } catch {
-    // Manual entry remains available when samples cannot be loaded.
   }
 }
 
-const statusLabels = {
-  found: "原文支持",
-  missing: "待补充",
-  conflict: "有差异",
-  not_applicable: "本次无需",
-  review: "待对照原文",
-  confirmed: "已人工核对",
-};
-
-function renderQuote(source) {
-  const quote = element("blockquote", "", "quote");
+function quoteBlock(source) {
+  const block = element("blockquote");
   const byline = element("div", "", "source");
   byline.append(element("span", [source.source, source.method, source.location].filter(Boolean).join(" · ")));
+  if (source.url) byline.append(externalLink("打开网页", source.url));
   const index = /^F\d+$/.test(source.source_id || "") ? Number(source.source_id.slice(1)) - 1 : -1;
-  if (attachments[index]) byline.append(fileLink(attachments[index], "查看附件"));
-  quote.append(byline, element("p", source.quote));
-  return quote;
+  const item = filesByTurn.get(source.turn)?.[index];
+  if (item) byline.append(externalLink("查看附件", item.url));
+  block.append(byline, element("p", source.quote));
+  return block;
 }
 
-function renderFacts(facts) {
+function factsList(facts) {
   const list = element("div", "", "facts");
   for (const fact of facts) {
-    const row = element("div", "", "fact");
-    const heading = element("div", "", "fact-heading");
-    heading.append(element("h3", fact.label), element("span", statusLabels[fact.status], "status " + fact.status));
-    row.append(heading);
-    if (fact.values.length > 0) {
-      const details = element("details", "", "evidence");
-      details.open = fact.status === "conflict" || fact.status === "review";
-      details.append(element("summary", fact.values.map((value) => value.text).join(" / ")));
-      for (const value of fact.values) {
-        for (const source of value.sources) {
-          details.append(renderQuote(source));
-        }
-      }
-      row.append(details);
-    }
-    list.append(row);
+    if (!fact.values.length) continue;
+    const details = element("details", "", "fact");
+    details.open = fact.status === "conflict" || fact.status === "review";
+    const summary = element("summary");
+    summary.append(element("span", fact.label, "fact-label"));
+    if (fact.status === "conflict") summary.append(element("span", "有差异", "flag"));
+    if (fact.status === "review") summary.append(element("span", "待核对", "flag"));
+    summary.append(element("span", fact.values.map((item) => item.text).join(" / "), "fact-value"));
+    details.append(summary);
+    for (const value of fact.values) for (const source of value.sources) details.append(quoteBlock(source));
+    list.append(details);
   }
   return list;
+}
+
+function citedText(part) {
+  const paragraph = element("p", "", "web-text");
+  const chars = Array.from(part.text);
+  const citations = [...part.citations].sort((a, b) => (a.start ?? Infinity) - (b.start ?? Infinity));
+  let offset = 0;
+  const trailing = [];
+  function link(citation) {
+    const node = externalLink(citation.title, citation.url);
+    node.className = "citation";
+    return node;
+  }
+  for (const citation of citations) {
+    const { start, end } = citation;
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < offset || end <= start || end > chars.length) {
+      trailing.push(citation);
+      continue;
+    }
+    const cited = chars.slice(start, end).join("");
+    paragraph.append(chars.slice(offset, start).join(""));
+    if (!cited.includes("://")) paragraph.append(cited);
+    paragraph.append(" ", link(citation));
+    offset = end;
+  }
+  paragraph.append(chars.slice(offset).join(""));
+  for (const citation of trailing) paragraph.append(" ", link(citation));
+  return paragraph;
+}
+
+function webBlock(result) {
+  const block = element("section", "", "web");
+  if (result.status === "complete") {
+    block.append(element("h3", "查到的公开资料"));
+    block.append(...result.results.map(citedText));
+    if (result.note) block.append(element("p", result.note, "hint"));
+  } else {
+    block.append(element("p", result.message || "这次没找到可引用的公开条款。可以贴原文、页面截图或协议。"));
+  }
+  return block;
 }
 
 async function post(path, payload, signal) {
@@ -279,199 +224,206 @@ async function post(path, payload, signal) {
     });
     data = await response.json();
   } catch {
-    throw new Error("暂时无法连接本地服务，请确认服务已运行后重试。");
+    throw new Error("暂时无法连接本地服务，请重试。");
   }
   if (!response.ok) throw new Error(data.error || "这次请求未完成，请重试。");
   return data;
 }
 
-function renderReview(data) {
-  const card = element("div", "", "decision needs-review");
-  const checkbox = document.createElement("input");
+function reviewBlock(data, body) {
+  const block = element("div", "", "notice");
+  const checkbox = element("input");
   checkbox.type = "checkbox";
-  const label = element("label", "", "review-label");
-  label.append(checkbox, "我已对照下方原文，核实模型提取的条款");
-  const confirm = element("button", "确认并查看测算", "primary");
+  const label = element("label");
+  label.append(checkbox, "我已对照原文，核实下面标记的条款");
+  const confirm = element("button", "确认并查看费用", "primary");
   confirm.type = "button";
   confirm.disabled = true;
-  const error = element("p", "", "error");
-  error.setAttribute("role", "alert");
+  const status = element("p", "", "error");
+  status.setAttribute("role", "alert");
   checkbox.addEventListener("change", () => { confirm.disabled = !checkbox.checked; });
   confirm.addEventListener("click", async () => {
-    const current = revision;
-    checkbox.disabled = true;
     confirm.disabled = true;
-    error.textContent = "";
+    checkbox.disabled = true;
+    status.textContent = "";
     try {
-      const accepted = await post("/api/confirm", { token: data.review_token, confirmed: checkbox.checked });
-      if (current !== revision) return;
-      data.estimate = accepted.estimate;
+      const response = await post("/api/confirm", { token: data.review_token, confirmed: checkbox.checked });
+      data.estimate = response.estimate;
       data.review_token = undefined;
       for (const fact of data.facts) {
         if (fact.status === "review") fact.status = "confirmed";
       }
-      render(data);
-      document.querySelector(".decision")?.focus();
-    } catch (exception) {
-      error.textContent = exception.message;
+      renderAnswer(body, data);
+    } catch (error) {
+      status.textContent = error.message;
     } finally {
       checkbox.disabled = false;
       confirm.disabled = !checkbox.checked;
     }
   });
-  card.append(element("h3", "对照原文后查看费用"), label, confirm, error);
-  return card;
+  block.append(element("h3", "对照原文后查看费用"), label, confirm, status);
+  return block;
 }
 
-function renderDecision(data) {
-  if (data.review_token) return renderReview(data);
+function estimateBlock(data) {
   const estimate = data.estimate;
-  const decision = element("div", "", estimate ? "decision" : "decision needs-review");
-  decision.tabIndex = -1;
-  if (estimate) {
-    decision.append(
-      element("p", `按条款测算 · 计划使用 ${data.months} 个月`, "decision-label"),
-      element("p", estimate.amount, "amount")
-    );
-    if (estimate.months > 1) {
-      decision.append(element("p", `${estimate.formula} · 计费 ${estimate.months} 个月`, "formula"));
-    }
-    for (const line of estimate.notes) decision.append(element("p", line, "condition"));
-    if (estimate.extra_period) {
-      decision.append(element("p", "如果多扣一期，累计 " + estimate.extra_period + "。", "condition"));
-    }
-  } else {
-    decision.append(element("h3", "费用待核实"));
-    const list = element("ul", "", "questions");
-    for (const question of data.questions) list.append(element("li", question));
-    decision.append(list);
-    const button = element("button", "补充或修订条款", "jump");
-    button.type = "button";
-    button.addEventListener("click", () => terms.focus());
-    decision.append(button);
-  }
-  return decision;
+  const block = element("div", "", "estimate");
+  let title = "以首个计费月为例";
+  if (data.duration_explicit) title = "计划使用 " + data.months + " 个月 · 费用测算";
+  else if (estimate.months > 1) title = "按最低订阅期限测算";
+  block.append(element("h3", title), element("p", estimate.amount, "amount"));
+  if (estimate.months > 1) block.append(element("p", estimate.formula + " · 计费 " + estimate.months + " 个月", "hint"));
+  for (const note of estimate.notes) block.append(element("p", note));
+  if (estimate.extra_period) block.append(element("p", "如果多扣一期，累计 " + estimate.extra_period + "。"));
+  return block;
 }
 
-function citationLink(citation) {
-  const link = element("a", citation.title, "citation");
-  link.href = citation.url;
-  link.target = "_blank";
-  link.rel = "noopener noreferrer";
-  return link;
+function questionsBlock(data) {
+  const block = element("div", "", "guidance");
+  if (!data.facts.length) {
+    block.append(element("p", data.questions[0]));
+    return block;
+  }
+  block.append(element("p", "还有条件待核实。"));
+  const list = element("ul");
+  for (const text of data.questions.slice(0, 2)) list.append(element("li", text));
+  block.append(list);
+  if (data.questions.length > 2) {
+    const rest = element("details", "", "remaining");
+    rest.append(element("summary", "查看其余待核实条件"));
+    const more = element("ul");
+    for (const text of data.questions.slice(2)) more.append(element("li", text));
+    rest.append(more);
+    block.append(rest);
+  }
+  return block;
 }
 
-function renderCitedText(part) {
-  const paragraph = element("p", "", "search-text");
-  const chars = Array.from(part.text);
-  let offset = 0;
-  const trailing = [];
-  const citations = [...part.citations].sort((a, b) => (a.start ?? Infinity) - (b.start ?? Infinity));
-  for (const citation of citations) {
-    const { start, end } = citation;
-    if (!Number.isInteger(start) || !Number.isInteger(end) || start < offset || end <= start || end > chars.length) {
-      trailing.push(citation);
-      continue;
-    }
-    const cited = chars.slice(start, end).join("");
-    paragraph.append(chars.slice(offset, start).join(""));
-    if (!cited.includes("https://") && !cited.includes("http://")) paragraph.append(cited);
-    paragraph.append(" ", citationLink(citation));
-    offset = end;
-  }
-  paragraph.append(chars.slice(offset).join(""));
-  for (const citation of trailing) paragraph.append(" ", citationLink(citation));
-  return paragraph;
-}
-
-function renderSearch(search) {
-  const section = element("section", "", "search-result");
-  section.append(element("h3", "联网搜索 · 公开资料"));
-  if (search.status === "complete") {
-    const queried = new Date(search.queried_at);
-    section.append(
-      element("p", "查询于 " + queried.toLocaleString("zh-CN") + "。请核对适用地区、套餐和渠道。", "muted"),
-      ...search.results.map(renderCitedText)
-    );
-  } else {
-    section.append(element("p", search.message || "本次没找到可引用的公开资料。可换用更具体的服务名称或购买渠道重试。"));
-  }
-  return section;
-}
-
-function render(data) {
-  const decision = renderDecision(data);
-  const blocks = [decision];
-  if (data.search) {
-    if (data.mode === "search") {
-      blocks.unshift(renderSearch(data.search));
-    } else {
-      blocks.push(renderSearch(data.search));
-    }
-  }
+function renderAnswer(body, data) {
+  const nodes = [];
+  if (data.service) nodes.push(element("p", data.service, "hint"));
+  if (data.estimate) nodes.push(estimateBlock(data));
+  else if (data.review_token) nodes.push(reviewBlock(data, body));
+  if (data.search) nodes.push(webBlock(data.search));
+  const facts = factsList(data.facts);
+  if (facts.children.length) nodes.push(facts);
+  if (data.questions.length) nodes.push(questionsBlock(data));
   for (const caution of data.cautions || []) {
-    const details = element("details", "", "evidence caution");
-    details.append(element("summary", caution.message), renderQuote(caution.evidence));
-    blocks.push(details);
+    const details = element("details", "", "caution");
+    details.append(element("summary", caution.message), quoteBlock(caution.evidence));
+    nodes.push(details);
   }
-  if (data.facts.length) blocks.push(renderFacts(data.facts));
-  result.replaceChildren(...blocks);
-  progress.textContent = data.estimate ? "核对完成，已显示费用测算。" :
-    data.review_token ? "核对完成，请对照原文确认。" : "核对完成，请查看结果。";
+  body.replaceChildren(...nodes);
+}
+
+function appendTurn(text, files) {
+  const user = element("article", "", "message user");
+  const assistant = element("article", "", "message assistant");
+  const body = element("div", "", "assistant-body");
+  if (text.trim()) user.append(element("p", text, "user-text"));
+  if (files.length) {
+    const list = element("ul", "", "sent-files");
+    list.append(...files.map(attachmentTile));
+    user.append(list);
+  }
+  assistant.append(element("p", "订阅有数", "assistant-name"), body);
+  const pending = element("p", "正在读取材料，必要时会查找公开条款…");
+  pending.dataset.pending = "";
+  body.append(pending);
+  welcome.hidden = true;
+  thread.append(user, assistant);
+  assistant.scrollIntoView({ block: "nearest" });
+  return { user, assistant, body };
 }
 
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
-  resetResult("正在核对材料。");
-  const hasMaterials = offer.value.trim() || terms.value.trim() || attachments.length;
-  if (!hasMaterials && !useSearch.checked) {
-    showError("请粘贴条款、添加附件，或选择联网搜索。");
+  if (request || (!message.value.trim() && !draft.length)) return;
+  if (!config?.model_configured) {
+    errorMessage(config ? "模型还没连接。请用 python3 app.py --ask-api-key 启动，再刷新页面。" : "暂时无法连接本地服务，请刷新页面。");
     return;
   }
-  if (!useModel.checked && attachments.some((attachment) => attachment.kind !== "text")) {
-    showError("图片、PDF 和 DOCX 需要使用模型分析。");
-    return;
-  }
-  const remote = (Boolean(hasMaterials) && useModel.checked) || useSearch.checked;
-  if (remote && !config?.model_configured) {
-    showError("请在启动服务时配置 OpenAI API Key，刷新后再使用模型分析或联网搜索。");
-    return;
-  }
-  if (remote && !allowProvider.checked) {
-    showError("请先确认本次发送给模型服务的内容。");
-    allowProvider.focus();
-    return;
-  }
-
-  const current = revision;
+  errorMessage("");
   const controller = new AbortController();
   request = controller;
-  const payload = {
-    months: months.valueAsNumber, offer: offer.value, terms: terms.value,
-    mode: useModel.checked ? "model" : "local",
-    search: useSearch.checked, service: service.value.trim(), channel: channel.value,
-    consent: allowProvider.checked,
-  };
-  setBusy(true);
-  result.replaceChildren(element("div", "正在核对材料…", "empty"));
+  const text = message.value;
+  const files = [...draft];
+  const turn = appendTurn(text, files);
+  updateComposer();
+  renderDraft();
   try {
-    payload.attachments = await Promise.all(attachments.map(encodeAttachment));
-    if (current !== revision) return;
-    const data = await post("/api/analyze", payload, controller.signal);
-    if (current !== revision) return;
-    render(data);
-    if (matchMedia("(max-width: 730px)").matches) result.scrollIntoView({ block: "start" });
+    const attachments = await Promise.all(files.map(encodeAttachment));
+    if (request !== controller) return;
+    const data = await post("/api/chat", { message: text, attachments, consent: true, context }, controller.signal);
+    if (request !== controller) return;
+    filesByTurn.set(data.turn, files);
+    context = data.context;
+    draft.length = 0;
+    message.value = "";
+    renderAnswer(turn.body, data);
+    turn.assistant.scrollIntoView({ block: "start" });
   } catch (error) {
-    if (current !== revision) return;
-    result.replaceChildren(emptyResult.cloneNode(true));
-    showError(error.message);
+    if (request !== controller) return;
+    turn.user.remove();
+    turn.assistant.remove();
+    welcome.hidden = Boolean(thread.children.length);
+    errorMessage(error.message);
   } finally {
     if (request === controller) {
       request = null;
-      setBusy(false);
+      updateComposer();
+      renderDraft();
     }
   }
 });
 
-loadConfig();
-loadExamples();
+attach.addEventListener("click", () => fileInput.click());
+fileInput.addEventListener("change", () => {
+  addFiles(fileInput.files);
+  fileInput.value = "";
+});
+form.addEventListener("dragover", (event) => {
+  if (event.dataTransfer.types.includes("Files")) {
+    event.preventDefault();
+    form.classList.add("dragging");
+  }
+});
+form.addEventListener("dragleave", () => form.classList.remove("dragging"));
+form.addEventListener("drop", (event) => {
+  event.preventDefault();
+  form.classList.remove("dragging");
+  addFiles(event.dataTransfer.files);
+});
+message.addEventListener("paste", (event) => {
+  if (event.clipboardData?.files.length) {
+    event.preventDefault();
+    addFiles(event.clipboardData.files);
+  }
+});
+message.addEventListener("input", () => {
+  errorMessage("");
+  updateComposer();
+});
+message.addEventListener("keydown", (event) => {
+  if (event.key === "Enter" && !event.shiftKey && !event.isComposing && event.keyCode !== 229) {
+    event.preventDefault();
+    if (!send.disabled) form.requestSubmit();
+  }
+});
+document.querySelector("#new-chat").addEventListener("click", () => {
+  request?.abort();
+  request = null;
+  for (const item of draft.splice(0)) URL.revokeObjectURL(item.url);
+  for (const files of filesByTurn.values()) for (const item of files) URL.revokeObjectURL(item.url);
+  filesByTurn.clear();
+  context = "";
+  thread.replaceChildren();
+  welcome.hidden = false;
+  message.value = "";
+  errorMessage("");
+  renderDraft();
+  updateComposer();
+  message.focus();
+});
+
+loadSetup();

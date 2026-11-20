@@ -1,11 +1,6 @@
-"""Validate model evidence and sign the state used in the local conversation."""
+"""Validate model evidence against subscription materials."""
 
-import base64
-import hmac
-import json
 import re
-import secrets
-import time
 import unicodedata
 from decimal import Decimal
 
@@ -18,8 +13,6 @@ PRICE_TOKEN = r"(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]{1,7})(?:\.[0-9]{1,2})?"
 PRICE_EVIDENCE = re.compile(rf"(?:¥|人民币)\s*({PRICE_TOKEN})(?![0-9.,])|(?<![0-9.,+\-])({PRICE_TOKEN})\s*(?:人民币)?元")
 PRICE_RANGE = re.compile(r"[0-9](?:\s*元)?\s*[-–—~至到]\s*(?:¥|人民币)?\s*[0-9]")
 INTEGER = re.compile(r"0|[1-9][0-9]{0,8}")
-REVIEW_KEY = secrets.token_bytes(32)
-REVIEW_SECONDS = 15 * 60
 
 
 def capabilities():
@@ -114,36 +107,3 @@ def review_extraction(extracted, materials, *, corroborate=False):
         if isinstance(kind, str) and kind in CAUTIONS:
             cautions.append({"message": CAUTIONS[kind], "evidence": evidence})
     return findings, cautions
-
-
-def seal(purpose, value, seconds):
-    payload = json.dumps({"value": value, "purpose": purpose, "expires": int(time.time()) + seconds}, separators=(",", ":")).encode()
-    data = base64.urlsafe_b64encode(payload).decode("ascii")
-    signature = hmac.digest(REVIEW_KEY, data.encode("ascii"), "sha256").hex()
-    return f"{data}.{signature}"
-
-
-def unseal(token, purpose, max_length):
-    if not isinstance(token, str) or not token.isascii() or len(token) > max_length or token.count(".") != 1:
-        return None
-    payload, signature = token.split(".")
-    expected = hmac.digest(REVIEW_KEY, payload.encode("ascii"), "sha256").hex()
-    if not hmac.compare_digest(signature, expected):
-        return None
-    state = json.loads(base64.urlsafe_b64decode(payload))
-    if state["purpose"] != purpose or state["expires"] <= time.time():
-        return None
-    return state["value"]
-
-
-def sign_estimate(estimate):
-    return seal("estimate", estimate, REVIEW_SECONDS)
-
-
-def confirm_estimate(data):
-    if data.get("confirmed") is not True:
-        raise ValueError("请先对照原材料，确认模型提取的条款。")
-    estimate = unseal(data.get("token"), "estimate", 8192)
-    if estimate is None:
-        raise ValueError("本次确认已失效，请重新核对材料。")
-    return {"estimate": estimate}

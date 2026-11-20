@@ -118,7 +118,7 @@ class ProfileTest(unittest.TestCase):
         opener = opener_with({"choices": [{"finish_reason": "stop", "message": {"content": output}}]})
         with patch("model_api.build_opener", return_value=opener):
             result = analyze_chat({"attachments": [upload("条款.docx", document.getvalue())], "consent": True},
-                                  lambda: connect(self.store.resolve(saved["selected_id"])))
+                                  lambda: connect(self.store.resolve(saved["selected_id"]))).answer
         body = json.loads(opener.open.call_args.args[0].data)
         self.assertEqual(body["model"], "specific-model")
         self.assertEqual(body["response_format"]["type"], "json_schema")
@@ -130,7 +130,7 @@ class ProfileTest(unittest.TestCase):
         quote = "关闭后下一期不再扣费。"
         primary = client_with(turn(*COMPLETE_TERMS), extracted(finding("after_cancel", "false", quote, "W1")))
         web = client_with(cited_excerpt(quote, url))
-        result = analyze_chat({"message": OFFER + TERMS + "\n" + url, "consent": True}, lambda: primary, lambda _: web)
+        result = analyze_chat({"message": OFFER + TERMS + "\n" + url, "consent": True}, lambda: primary, lambda _: web).answer
         self.assertEqual(primary.create.call_count, 2)
         self.assertTrue(all("tools" not in call.kwargs for call in primary.create.call_args_list))
         self.assertIn("tools", web.create.call_args.kwargs)

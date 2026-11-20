@@ -3,12 +3,16 @@
 import argparse
 import json
 import os
+import re
+import sqlite3
 from getpass import getpass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import quote
 
-from agent import capabilities, confirm_estimate
-from chat_agent import CONTEXT_LIMIT, analyze_chat
+from agent import capabilities
+from chat_agent import analyze_chat
+from conversations import ID_PATTERN, TURN_PATTERN, ConversationStore, HistoryError, conversation_id, turn_number
 from materials import MAX_TOTAL_SIZE
 from model_api import ModelError, connect, model_configured, test_connection
 from model_profiles import ENV_ID, ProfileStore
@@ -22,8 +26,14 @@ ASSETS = {
     "/styles.css": ("styles.css", "text/css; charset=utf-8"),
     "/examples.json": ("examples.json", "application/json; charset=utf-8"),
 }
-MAX_BODY = 4 * ((MAX_TOTAL_SIZE + 2) // 3) + CONTEXT_LIMIT + 180_000
-PROFILES = ProfileStore(WEB.parent / "private-data" / "model-profiles.json")
+MAX_BODY = 4 * ((MAX_TOTAL_SIZE + 2) // 3) + 180_000
+PRIVATE = WEB.parent / "private-data"
+PROFILES = ProfileStore(PRIVATE / "model-profiles.json")
+HISTORY = ConversationStore(PRIVATE / "conversations.sqlite3")
+HISTORY_PATH = "/api/conversations"
+CHAT_PATH = re.compile(rf"{HISTORY_PATH}/({ID_PATTERN})")
+FILE_PATH = re.compile(rf"{HISTORY_PATH}/({ID_PATTERN})/({TURN_PATTERN})/([1-9][0-9]{{0,2}})")
+HISTORY_FAILURE = "暂时无法读取或保存本机对话，请重试。"
 
 
 def web_client(current):
@@ -35,7 +45,24 @@ def web_client(current):
 
 
 def chat_request(data):
-    return analyze_chat(data, lambda: connect(PROFILES.resolve(data.get("model_id"))), web_client)
+    identifier = conversation_id(data.get("conversation_id"))
+    previous = HISTORY.context(identifier, turn_number(data.get("after_turn"), minimum=0))
+    model_label = ""
+
+    def client_factory():
+        nonlocal model_label
+        connection = PROFILES.resolve(data.get("model_id"))
+        model_label = connection.profile.label
+        return connect(connection)
+
+    turn = analyze_chat(data, client_factory, web_client, previous=previous)
+    return HISTORY.append(identifier, turn, model_label)
+
+
+def confirm_request(data):
+    if data.get("confirmed") is not True:
+        raise ValueError("请先对照原材料，确认模型提取的条款。")
+    return HISTORY.confirm(conversation_id(data.get("conversation_id")), turn_number(data.get("turn")))
 
 
 def model_connection(data, *, require_model=True):
@@ -50,7 +77,7 @@ def discover_models(data):
 
 POST_HANDLERS = {
     "/api/chat": chat_request,
-    "/api/confirm": confirm_estimate,
+    "/api/confirm": confirm_request,
     "/api/models/save": lambda data: PROFILES.save(data),
     "/api/models/test": lambda data: test_connection(model_connection(data)),
     "/api/models/discover": discover_models,
@@ -66,12 +93,15 @@ class Handler(BaseHTTPRequestHandler):
         # The local prototype needs no access log.
         pass
 
-    def send_content(self, status, content_type, body):
+    def send_content(self, status, content_type, body, *, filename=None):
         self.send_response(status)
         self.send_header("Content-Type", content_type)
         self.send_header("Content-Length", str(len(body)))
         self.send_header("Cache-Control", "no-store")
         self.send_header("X-Content-Type-Options", "nosniff")
+        self.send_header("Cross-Origin-Resource-Policy", "same-origin")
+        if filename:
+            self.send_header("Content-Disposition", "inline; filename*=UTF-8''" + quote(filename, safe=""))
         self.send_header(
             "Content-Security-Policy",
             "default-src 'self'; img-src 'self' blob:; object-src 'none'; "
@@ -104,12 +134,36 @@ class Handler(BaseHTTPRequestHandler):
             except ValueError as error:
                 self.send_json(400, {"error": str(error)})
             return
+        if path == HISTORY_PATH or path.startswith(HISTORY_PATH + "/"):
+            self.get_history(path)
+            return
         asset = ASSETS.get(path)
         if asset is None:
             self.send_json(404, {"error": "页面不存在。"})
             return
         name, content_type = asset
         self.send_content(200, content_type, (WEB / name).read_bytes())
+
+    def get_history(self, path):
+        if not self.local_origin():
+            self.send_json(403, {"error": "请在本机打开历史会话。"})
+            return
+        chat = CHAT_PATH.fullmatch(path)
+        attachment = FILE_PATH.fullmatch(path)
+        try:
+            if path == HISTORY_PATH:
+                self.send_json(200, {"conversations": HISTORY.list()})
+            elif chat:
+                self.send_json(200, HISTORY.read(chat[1]))
+            elif attachment:
+                name, content_type, content = HISTORY.attachment(attachment[1], int(attachment[2]), int(attachment[3]))
+                self.send_content(200, content_type, content, filename=name)
+            else:
+                self.send_json(404, {"error": "页面不存在。"})
+        except HistoryError as error:
+            self.send_json(error.status, {"error": str(error)})
+        except sqlite3.Error:
+            self.send_json(500, {"error": HISTORY_FAILURE})
 
     def do_POST(self):
         handler = POST_HANDLERS.get(self.path)
@@ -141,8 +195,11 @@ class Handler(BaseHTTPRequestHandler):
             return
         try:
             result = handler(data)
-        except ModelError as error:
+        except (ModelError, HistoryError) as error:
             self.send_json(error.status, {"error": str(error)})
+            return
+        except sqlite3.Error:
+            self.send_json(500, {"error": HISTORY_FAILURE})
             return
         except ValueError as error:
             self.send_json(400, {"error": str(error)})
@@ -161,6 +218,7 @@ def main():
             parser.error("请输入 OpenAI API Key。")
         os.environ["OPENAI_API_KEY"] = key
     with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
+        HISTORY.initialize()
         print(f"订阅有数 http://127.0.0.1:{server.server_port}", flush=True)
         try:
             server.serve_forever()

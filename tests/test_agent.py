@@ -6,7 +6,6 @@ import unittest
 import zipfile
 from unittest.mock import Mock, patch
 
-from agent import confirm_estimate
 from chat_agent import analyze_chat
 from model_api import RESPONSES_URL
 
@@ -77,7 +76,7 @@ class AgentTest(unittest.TestCase):
             finding("cutoff", "24", "提前 1 天取消续费。", "F1", "底部"),
             finding("after_cancel", "false", "关闭后下一期不再扣费。", "F2", "第 2 页"),
         ))
-        result = analyze_chat({
+        analyzed = analyze_chat({
             "message": OFFER, "consent": True,
             "attachments": [
                 upload("截图.png", PNG),
@@ -86,6 +85,7 @@ class AgentTest(unittest.TestCase):
                 upload("条件.md", "续费说明".encode("gb18030")),
             ],
         }, lambda: client)
+        result = analyzed.answer
         parts = client.create.call_args.kwargs["input"][0]["content"]
         self.assertEqual([part["type"] for part in parts], [
             "input_text", "input_text", "input_image", "input_text", "input_file", "input_text", "input_file", "input_text",
@@ -96,12 +96,8 @@ class AgentTest(unittest.TestCase):
         self.assertEqual(fact(result, "取消截止时间")["status"], "review")
         self.assertEqual(fact(result, "取消后的扣费")["values"][0]["sources"][0]["location"], "第 2 页")
         self.assertIsNone(result["estimate"])
-        token = result["review_token"]
-        with self.assertRaises(ValueError):
-            confirm_estimate({"token": token, "confirmed": False})
-        with self.assertRaises(ValueError):
-            confirm_estimate({"token": token + "a", "confirmed": True})
-        self.assertEqual(confirm_estimate({"token": token, "confirmed": True})["estimate"]["extra_period"], "26.00 元")
+        self.assertTrue(result["needs_review"])
+        self.assertEqual(analyzed.pending_estimate["extra_period"], "26.00 元")
         client.create.assert_called_once()
 
     def test_model_finds_nonstandard_price_only_with_matching_source_and_amount(self):
@@ -112,7 +108,7 @@ class AgentTest(unittest.TestCase):
             finding("renewal_price", "2500", "次月起 25 元。"),
             finding("cycle", "按月", line, "F5"),
         ))
-        result = analyze_chat({"message": line, "consent": True}, lambda: client)
+        result = analyze_chat({"message": line, "consent": True}, lambda: client).answer
         self.assertEqual(fact(result, "首期价格")["values"][0]["text"], "1099.25 元")
         self.assertEqual(fact(result, "续费价格")["status"], "missing")
         self.assertEqual(fact(result, "计费周期")["status"], "missing")
@@ -121,7 +117,7 @@ class AgentTest(unittest.TestCase):
     def test_model_does_not_supply_fixed_price_from_range(self):
         line = "体验期价格 ￥1～￥4。"
         client = client_with(turn(finding("first_price", "100", line)))
-        result = analyze_chat({"message": line, "consent": True}, lambda: client)
+        result = analyze_chat({"message": line, "consent": True}, lambda: client).answer
         self.assertEqual(result["facts"], [])
         self.assertIsNone(result["estimate"])
 
@@ -130,9 +126,9 @@ class AgentTest(unittest.TestCase):
         client = client_with(turn(*COMPLETE_TERMS, finding("renewal_price", "3000", quote, "F1")))
         result = analyze_chat({
             "message": OFFER + TERMS, "consent": True, "attachments": [upload("协议.txt", quote.encode())],
-        }, lambda: client)
+        }, lambda: client).answer
         self.assertIsNone(result["estimate"])
-        self.assertNotIn("review_token", result)
+        self.assertNotIn("needs_review", result)
         self.assertEqual(fact(result, "续费价格")["status"], "conflict")
 
     def test_attachment_warning_keeps_fee_unresolved(self):
@@ -140,7 +136,7 @@ class AgentTest(unittest.TestCase):
         client = client_with(turn(*COMPLETE_TERMS, cautions=[caution]))
         result = analyze_chat({
             "message": OFFER + TERMS, "consent": True, "attachments": [upload("附件.pdf", b"%PDF-1.4\n")],
-        }, lambda: client)
+        }, lambda: client).answer
         self.assertIsNone(result["estimate"])
         self.assertEqual(result["cautions"][0]["evidence"]["source"], "附件.pdf")
 
@@ -160,7 +156,7 @@ class AgentTest(unittest.TestCase):
         opener.open.return_value.__enter__ = Mock(return_value=io.BytesIO(json.dumps(turn(*COMPLETE_TERMS)).encode()))
         opener.open.return_value.__exit__ = Mock(return_value=False)
         with patch.dict(os.environ, {"OPENAI_API_KEY": "unit-test-value", "OPENAI_MODEL": ""}), patch("model_api.build_opener", return_value=opener):
-            result = analyze_chat({"message": OFFER + TERMS, "consent": True})
+            result = analyze_chat({"message": OFFER + TERMS, "consent": True}).answer
         request = opener.open.call_args.args[0]
         request_body = json.loads(request.data)
         self.assertEqual(request.full_url, RESPONSES_URL)

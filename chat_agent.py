@@ -1,16 +1,16 @@
 """Run a conversational subscription check with optional public web tools."""
 
 import re
+from dataclasses import dataclass
+from typing import Optional
 
-from agent import review_extraction, seal, sign_estimate, unseal
-from materials import prepare_turn
+from agent import review_extraction
+from materials import Material, prepare_turn
 from model_api import ModelError, ResponsesClient, extract_with_model, plan_turn, search_public_terms
 from subscription import FIELDS, check_conditions
 from web_evidence import public_links, web_materials
 
 
-CONTEXT_LIMIT = 400_000
-CONTEXT_SECONDS = 2 * 60 * 60
 CHANNELS = ("官网", "App Store", "安卓应用内", "微信", "支付宝")
 FOCUS = {
     "overview": "价格、续费和退出条件",
@@ -23,6 +23,15 @@ FOCUS_FIELDS = {
     "renewal": ("自动续费", "续费价格", "计费周期"),
 }
 OFFLINE_REQUEST = re.compile(r"(?:^|[\n。！？；，,])\s*(?:请)?(?:不要联网|别联网|不要搜索|只看我发的材料)")
+
+
+@dataclass(frozen=True)
+class AnalyzedTurn:
+    message: str
+    attachments: list[tuple[Material, bytes]]
+    answer: dict
+    context: dict
+    pending_estimate: Optional[dict]
 
 
 def public_service(name, message):
@@ -62,27 +71,17 @@ def look_up(client, web_client, links, service, channel, focus, turn):
     return result, findings, cautions
 
 
-def remember(findings, cautions, turn, months, service, channel):
-    # Keep the newest copy of each cited condition. History carries evidence, not uploaded files.
+def conversation_context(findings, cautions, turn, months, service, channel):
+    # Keep the newest copy of each cited condition for the next turn.
     distinct = {}
     for field, value, evidence in reversed(findings):
         key = (field, value, evidence["source"], evidence["quote"], evidence.get("url"))
         distinct.setdefault(key, (field, value, evidence))
-    memory = {
+    return {
         "turn": turn, "months": months, "service": service, "channel": channel,
         "findings": list(reversed(list(distinct.values())[:44])),
         "cautions": cautions[-8:],
     }
-    return seal("conversation", memory, CONTEXT_SECONDS)
-
-
-def get_previous(token):
-    if not token:
-        return {}
-    previous = unseal(token, "conversation", CONTEXT_LIMIT)
-    if previous is None:
-        raise ValueError("这段对话的上下文已过期。请点「新对话」再发送材料。")
-    return previous
 
 
 def previous_for_model(previous):
@@ -109,12 +108,12 @@ def prioritize(result, focus):
         result["questions"] = [fact["question"] for fact in grouped if fact["label"] in priority and fact.get("question")]
 
 
-def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None):
+def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None, *, previous=None):
     if data.get("consent") is not True:
         raise ValueError("请通过对话框发送需要模型分析的订阅材料。")
-    previous = get_previous(data.get("context"))
+    previous = previous or {}
     turn = previous.get("turn", 0) + 1
-    message, materials = prepare_turn(data, turn)
+    message, materials, attachments = prepare_turn(data, turn)
     client = client_factory()
     intake = plan_turn(client, materials, previous_for_model(previous))
     plan = intake["plan"]
@@ -161,14 +160,16 @@ def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None):
         "duration_explicit": months is not None,
         "service": service,
         "cautions": cautions,
-        "context": remember(findings, cautions, turn, months, service, channel),
     })
     if not findings and not cautions:
         result["facts"] = []
         result["questions"] = [] if search else ["贴一段订阅条款、截图或文件，我可以帮你核对费用、续费和取消条件。"]
     if search:
         result["search"] = search
+    pending_estimate = None
     if result["estimate"] and any(fact["status"] == "review" for fact in result["facts"]):
-        result["review_token"] = sign_estimate(result["estimate"])
+        pending_estimate = result["estimate"]
+        result["needs_review"] = True
         result["estimate"] = None
-    return result
+    context = conversation_context(findings, cautions, turn, months, service, channel)
+    return AnalyzedTurn(message, attachments, result, context, pending_estimate)

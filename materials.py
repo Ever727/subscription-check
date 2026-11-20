@@ -1,4 +1,4 @@
-"""Prepare text and attachment inputs without writing user material to disk."""
+"""Validate attachment inputs and prepare materials for analysis."""
 
 import base64
 import binascii
@@ -121,19 +121,19 @@ def read_attachment(value, index, available_bytes):
         if not matches_type(raw, suffix):
             raise ValueError("附件内容与文件扩展名不符，请重新选择。")
         content = encoded
-    return Material(f"F{index}", label, kind, content, suffix, media_type), len(raw)
+    return Material(f"F{index}", label, kind, content, suffix, media_type), raw
 
 
 def read_attachments(attachments):
     if not isinstance(attachments, list) or len(attachments) > MAX_FILES:
         raise ValueError(f"最多可以添加 {MAX_FILES} 个附件。")
-    materials = []
+    files = []
     remaining_bytes = MAX_TOTAL_SIZE
     for index, value in enumerate(attachments, start=1):
-        material, size = read_attachment(value, index, remaining_bytes)
-        remaining_bytes -= size
-        materials.append(material)
-    return materials
+        material, raw = read_attachment(value, index, remaining_bytes)
+        remaining_bytes -= len(raw)
+        files.append((material, raw))
+    return files
 
 
 def prepare_turn(data, turn):
@@ -144,7 +144,7 @@ def prepare_turn(data, turn):
     if message.strip():
         materials.append(Material("T1", f"第 {turn} 条消息", "text", message, turn=turn))
     files = read_attachments(data.get("attachments", []))
-    materials.extend(replace(item, turn=turn) for item in files)
+    materials.extend(replace(item, turn=turn) for item, _ in files)
     if not materials:
         raise ValueError("请发送一句话、订阅链接或附件。")
-    return message, materials
+    return message, materials, files

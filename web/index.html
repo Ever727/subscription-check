@@ -13,17 +13,27 @@
     <div class="masthead-inner">
       <div class="brand"><span class="brand-mark" aria-hidden="true">数</span>订阅有数</div>
       <div class="header-actions">
+        <button id="history-toggle" type="button" class="secondary" aria-controls="history-panel" aria-expanded="false">历史</button>
         <button id="open-model-settings" type="button" class="secondary">模型配置</button>
         <button id="new-chat" type="button" class="secondary">新对话</button>
       </div>
     </div>
   </header>
+  <aside id="history-panel" class="history-panel" aria-labelledby="history-heading">
+    <div class="history-content">
+      <h2 id="history-heading">历史会话</h2>
+      <p class="hint">保存在这台电脑</p>
+      <nav id="history-list" aria-labelledby="history-heading"></nav>
+      <p id="history-status" class="hint" role="status">正在读取历史会话…</p>
+    </div>
+  </aside>
   <main class="chat-width">
     <section id="welcome" class="welcome">
       <h1>订阅前，先看清条件</h1>
       <p>贴条款或链接，发截图或文件，也可以直接问我一项订阅。</p>
       <div id="examples" class="examples" aria-label="可试用的问题"></div>
     </section>
+    <p id="thread-status" class="thread-status hint" role="status" hidden></p>
     <section id="thread" aria-label="订阅核对对话" aria-live="polite"></section>
   </main>
   <footer class="composer-wrap">

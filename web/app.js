@@ -8,13 +8,19 @@ const send = document.querySelector("#send");
 const draftList = document.querySelector("#draft-files");
 const welcome = document.querySelector("#welcome");
 const thread = document.querySelector("#thread");
+const threadStatus = document.querySelector("#thread-status");
 const errorText = document.querySelector("#form-error");
+const historyToggle = document.querySelector("#history-toggle");
+const historyPanel = document.querySelector("#history-panel");
+const historyList = document.querySelector("#history-list");
+const historyStatus = document.querySelector("#history-status");
 
 const draft = [];
 const filesByTurn = new Map();
+const pendingChats = new Set();
+let active = { id: "", turn: 0, load: null };
+let historyVersion = 0;
 let config;
-let context = "";
-let request;
 const modelControls = setupModels(post, () => {
   errorMessage("");
   updateComposer();
@@ -32,12 +38,17 @@ function errorMessage(text) {
   errorText.hidden = !text;
 }
 
+function conversationBusy() {
+  return Boolean(active.load) || pendingChats.has(active.id);
+}
+
 function updateComposer() {
-  send.disabled = Boolean(request) || (!message.value.trim() && !draft.length);
-  send.textContent = request ? "分析中…" : "发送";
-  attach.disabled = Boolean(request);
-  message.readOnly = Boolean(request);
-  modelControls.disable(Boolean(request));
+  const busy = conversationBusy();
+  send.disabled = busy || (!message.value.trim() && !draft.length);
+  send.textContent = pendingChats.has(active.id) ? "分析中…" : "发送";
+  attach.disabled = busy;
+  message.readOnly = busy;
+  modelControls.disable(busy);
 }
 
 function externalLink(label, href) {
@@ -50,14 +61,15 @@ function externalLink(label, href) {
 
 function attachmentLink(item) {
   const link = externalLink("", item.url);
-  if (item.suffix === ".docx") link.download = item.file.name;
+  if (item.suffix === ".docx") link.download = item.name;
   if (item.kind === "image") {
     const image = element("img");
     image.src = item.url;
     image.alt = "";
+    if (!item.file) image.loading = "lazy";
     link.append(image);
   }
-  link.append(element("span", item.file.name, "attachment-name"));
+  link.append(element("span", item.name, "attachment-name"));
   return link;
 }
 
@@ -73,8 +85,8 @@ function renderDraft() {
     const tile = attachmentTile(item);
     const remove = element("button", "移除", "quiet");
     remove.type = "button";
-    remove.disabled = Boolean(request);
-    remove.setAttribute("aria-label", "移除 " + item.file.name);
+    remove.disabled = conversationBusy();
+    remove.setAttribute("aria-label", "移除 " + item.name);
     remove.addEventListener("click", () => {
       URL.revokeObjectURL(item.url);
       draft.splice(index, 1);
@@ -88,7 +100,7 @@ function renderDraft() {
 }
 
 function addFiles(files) {
-  if (request) return;
+  if (conversationBusy()) return;
   if (!config) {
     errorMessage("暂时无法读取附件设置，请刷新页面后重试。");
     return;
@@ -106,7 +118,7 @@ function addFiles(files) {
       issue ||= "请添加有效文件。单个文件最多 8 MB，合计最多 20 MB。";
     } else {
       const blob = new Blob([file], { type: format.mime });
-      draft.push({ file, suffix, kind: format.kind, url: URL.createObjectURL(blob) });
+      draft.push({ file, name: file.name, suffix, kind: format.kind, url: URL.createObjectURL(blob) });
       bytes += file.size;
     }
   }
@@ -122,6 +134,114 @@ function encodeAttachment(item) {
     reader.onerror = () => reject(new Error("这个附件无法读取，请重新选择。"));
     reader.readAsDataURL(item.file);
   });
+}
+
+function clearDraft() {
+  for (const item of draft.splice(0)) URL.revokeObjectURL(item.url);
+  message.value = "";
+  renderDraft();
+}
+
+function conversationURL(id) {
+  return id ? "/?chat=" + id : "/";
+}
+
+function locationConversation() {
+  const id = new URLSearchParams(location.search).get("chat");
+  return /^[0-9a-f]{32}$/.test(id || "") ? id : "";
+}
+
+function expandHistory(expanded) {
+  historyPanel.dataset.open = expanded;
+  historyToggle.setAttribute("aria-expanded", expanded);
+}
+
+function markActiveConversation() {
+  for (const link of historyList.children) {
+    if (link.dataset.id === active.id) link.setAttribute("aria-current", "page");
+    else link.removeAttribute("aria-current");
+  }
+}
+
+async function loadHistory() {
+  const version = ++historyVersion;
+  try {
+    const { conversations } = await jsonRequest("/api/conversations");
+    if (version !== historyVersion) return;
+    historyList.replaceChildren(...conversations.map((chat) => {
+      const link = element("a", chat.title, "history-link");
+      link.href = conversationURL(chat.id);
+      link.dataset.id = chat.id;
+      link.title = chat.title;
+      link.addEventListener("click", (event) => {
+        if (event.button || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+        event.preventDefault();
+        openConversation(chat.id);
+      });
+      return link;
+    }));
+    markActiveConversation();
+    historyStatus.hidden = Boolean(conversations.length);
+    historyStatus.textContent = "还没有历史会话。";
+  } catch (error) {
+    if (version !== historyVersion) return;
+    historyStatus.textContent = error.message;
+    historyStatus.hidden = false;
+  }
+}
+
+function openConversation(id, navigate = true) {
+  expandHistory(false);
+  if (navigate && id && id === active.id) return;
+  if (navigate && id !== locationConversation()) history.pushState(null, "", conversationURL(id));
+  active.load?.abort();
+  active = { id, turn: 0, load: null };
+  clearDraft();
+  filesByTurn.clear();
+  thread.replaceChildren();
+  threadStatus.hidden = true;
+  welcome.hidden = Boolean(id);
+  errorMessage("");
+  markActiveConversation();
+  if (id) {
+    restoreConversation(active);
+  } else {
+    window.scrollTo(0, 0);
+    updateComposer();
+    if (navigate) message.focus();
+  }
+}
+
+async function restoreConversation(view) {
+  view.load?.abort();
+  const controller = new AbortController();
+  view.load = controller;
+  threadStatus.textContent = "正在打开历史会话…";
+  threadStatus.hidden = false;
+  updateComposer();
+  renderDraft();
+  try {
+    const { turns } = await jsonRequest("/api/conversations/" + view.id, { signal: controller.signal });
+    if (active !== view || view.load !== controller) return;
+    filesByTurn.clear();
+    thread.replaceChildren();
+    welcome.hidden = true;
+    let last;
+    for (const saved of turns) last = appendSavedTurn(saved, view.id);
+    view.turn = turns[turns.length - 1].number;
+    last.assistant.scrollIntoView({ block: "start" });
+  } catch (error) {
+    if (active !== view || view.load !== controller) return;
+    welcome.hidden = Boolean(thread.children.length);
+    if (error.status !== 404 || !pendingChats.has(view.id)) errorMessage(error.message);
+  } finally {
+    if (active === view && view.load === controller) {
+      view.load = null;
+      threadStatus.hidden = true;
+      updateComposer();
+      renderDraft();
+    }
+  }
 }
 
 async function loadSetup() {
@@ -223,25 +343,32 @@ function webBlock(result) {
   return block;
 }
 
-async function post(path, payload, signal) {
+async function jsonRequest(path, options) {
   let response;
   let data;
   try {
-    response = await fetch(path, {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify(payload),
-      signal,
-    });
+    response = await fetch(path, options);
     data = await response.json();
   } catch {
     throw new Error("暂时无法连接本地服务，请重试。");
   }
-  if (!response.ok) throw new Error(data.error || "这次请求未完成，请重试。");
+  if (!response.ok) {
+    const error = new Error(data.error || "这次请求未完成，请重试。");
+    error.status = response.status;
+    throw error;
+  }
   return data;
 }
 
-function reviewBlock(data, body) {
+function post(path, payload) {
+  return jsonRequest(path, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
+}
+
+function reviewBlock(body, id, number) {
   const block = element("div", "", "notice");
   const checkbox = element("input");
   checkbox.type = "checkbox";
@@ -258,13 +385,8 @@ function reviewBlock(data, body) {
     checkbox.disabled = true;
     status.textContent = "";
     try {
-      const response = await post("/api/confirm", { token: data.review_token, confirmed: checkbox.checked });
-      data.estimate = response.estimate;
-      data.review_token = undefined;
-      for (const fact of data.facts) {
-        if (fact.status === "review") fact.status = "confirmed";
-      }
-      renderAnswer(body, data);
+      const answer = await post("/api/confirm", { conversation_id: id, turn: number, confirmed: checkbox.checked });
+      if (body.isConnected) renderAnswer(body, answer, id, number);
     } catch (error) {
       status.textContent = error.message;
     } finally {
@@ -310,11 +432,11 @@ function questionsBlock(data) {
   return block;
 }
 
-function renderAnswer(body, data) {
+function renderAnswer(body, data, id, number) {
   const nodes = [];
   if (data.service) nodes.push(element("p", data.service, "hint"));
   if (data.estimate) nodes.push(estimateBlock(data));
-  else if (data.review_token) nodes.push(reviewBlock(data, body));
+  else if (data.needs_review) nodes.push(reviewBlock(body, id, number));
   if (data.search) nodes.push(webBlock(data.search));
   const facts = factsList(data.facts);
   if (facts.children.length) nodes.push(facts);
@@ -327,7 +449,7 @@ function renderAnswer(body, data) {
   body.replaceChildren(...nodes);
 }
 
-function appendTurn(text, files, model) {
+function appendTurn(text, files, modelLabel) {
   const user = element("article", "", "message user");
   const assistant = element("article", "", "message assistant");
   const body = element("div", "", "assistant-body");
@@ -337,19 +459,22 @@ function appendTurn(text, files, model) {
     list.append(...files.map(attachmentTile));
     user.append(list);
   }
-  assistant.append(element("p", "订阅有数 · " + model.label, "assistant-name"), body);
-  const pending = element("p", "正在读取材料，必要时会查找公开条款…");
-  pending.dataset.pending = "";
-  body.append(pending);
+  assistant.append(element("p", "订阅有数 · " + modelLabel, "assistant-name"), body);
   welcome.hidden = true;
   thread.append(user, assistant);
-  assistant.scrollIntoView({ block: "nearest" });
   return { user, assistant, body };
+}
+
+function appendSavedTurn(saved, id) {
+  filesByTurn.set(saved.number, saved.attachments);
+  const turn = appendTurn(saved.message, saved.attachments, saved.model_label);
+  renderAnswer(turn.body, saved.answer, id, saved.number);
+  return turn;
 }
 
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
-  if (request || (!message.value.trim() && !draft.length)) return;
+  if (conversationBusy() || (!message.value.trim() && !draft.length)) return;
   const model = modelControls.selected();
   if (!model?.ready) {
     errorMessage(config ? "请先在模型配置里添加可用模型。" : "暂时无法连接本地服务，请刷新页面。");
@@ -361,33 +486,51 @@ form.addEventListener("submit", async (event) => {
     return;
   }
   errorMessage("");
-  const controller = new AbortController();
-  request = controller;
+  const view = active;
+  if (!view.id) {
+    view.id = crypto.randomUUID().replaceAll("-", "");
+    history.replaceState(null, "", conversationURL(view.id));
+  }
+  const id = view.id;
+  pendingChats.add(id);
   const text = message.value;
   const files = [...draft];
-  const turn = appendTurn(text, files, model);
+  const turn = appendTurn(text, files, model.label);
+  const pending = element("p", "正在读取材料，必要时会查找公开条款…");
+  pending.dataset.pending = "";
+  turn.body.append(pending);
+  turn.assistant.scrollIntoView({ block: "nearest" });
   updateComposer();
   renderDraft();
   try {
     const attachments = await Promise.all(files.map(encodeAttachment));
-    if (request !== controller) return;
-    const data = await post("/api/chat", { message: text, attachments, consent: true, context, model_id: model.id }, controller.signal);
-    if (request !== controller) return;
-    filesByTurn.set(data.turn, files);
-    context = data.context;
-    draft.length = 0;
-    message.value = "";
-    renderAnswer(turn.body, data);
-    turn.assistant.scrollIntoView({ block: "start" });
+    const saved = await post("/api/chat", {
+      conversation_id: id, after_turn: view.turn, message: text, attachments, consent: true, model_id: model.id,
+    });
+    if (active === view) {
+      clearDraft();
+      turn.user.remove();
+      turn.assistant.remove();
+      view.turn = saved.number;
+      appendSavedTurn(saved, id).assistant.scrollIntoView({ block: "start" });
+    } else if (active.id === id) {
+      await restoreConversation(active);
+    }
+    loadHistory();
   } catch (error) {
-    if (request !== controller) return;
-    turn.user.remove();
-    turn.assistant.remove();
-    welcome.hidden = Boolean(thread.children.length);
-    errorMessage(error.message);
+    if (active === view) {
+      turn.user.remove();
+      turn.assistant.remove();
+      welcome.hidden = Boolean(thread.children.length);
+    }
+    if (active.id === id) {
+      const current = active;
+      if (error.status === 409) await restoreConversation(current);
+      if (active === current) errorMessage(error.message);
+    }
   } finally {
-    if (request === controller) {
-      request = null;
+    pendingChats.delete(id);
+    if (active.id === id) {
       updateComposer();
       renderDraft();
     }
@@ -427,20 +570,11 @@ message.addEventListener("keydown", (event) => {
     if (!send.disabled) form.requestSubmit();
   }
 });
-document.querySelector("#new-chat").addEventListener("click", () => {
-  request?.abort();
-  request = null;
-  for (const item of draft.splice(0)) URL.revokeObjectURL(item.url);
-  for (const files of filesByTurn.values()) for (const item of files) URL.revokeObjectURL(item.url);
-  filesByTurn.clear();
-  context = "";
-  thread.replaceChildren();
-  welcome.hidden = false;
-  message.value = "";
-  errorMessage("");
-  renderDraft();
-  updateComposer();
-  message.focus();
-});
+document.querySelector("#new-chat").addEventListener("click", () => openConversation(""));
+historyToggle.addEventListener("click", () => expandHistory(historyToggle.getAttribute("aria-expanded") === "false"));
+window.addEventListener("popstate", () => openConversation(locationConversation(), false));
+window.addEventListener("focus", loadHistory);
 
+openConversation(locationConversation(), false);
+loadHistory();
 loadSetup();

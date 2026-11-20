@@ -1,0 +1,141 @@
+import io
+import json
+import os
+import tempfile
+import unittest
+import zipfile
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+from chat_agent import analyze_chat
+from model_api import ModelError, connect, test_connection as probe_connection
+from model_profiles import ENV_ID, OPENAI_BASE, ProfileStore
+from test_agent import COMPLETE_TERMS, OFFER, TERMS, client_with, extracted, finding, turn, upload
+from test_chat import cited_excerpt
+
+
+def profile(**changes):
+    return {"label": "工作模型", "base_url": "https://example.org/v1", "model": "example-text", "auth": "none", **changes}
+
+
+def opener_with(*responses):
+    opener = Mock()
+    opener.open.side_effect = [io.BytesIO(json.dumps(item).encode()) for item in responses]
+    return opener
+
+
+class ProfileTest(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.path = Path(directory.name) / "profiles.json"
+        self.store = ProfileStore(self.path)
+
+    def test_profile_survives_restart_and_the_key_is_private(self):
+        key = "temporary-test-credential"
+        saved = self.store.save(profile(auth="key", api_key=key))
+        identifier = saved["selected_id"]
+        self.assertTrue(saved["models"][0]["ready"])
+        self.assertNotIn(key, json.dumps(saved))
+        self.assertNotIn(key, self.path.read_text())
+        self.assertEqual(self.store.resolve(identifier).key, key)
+        restarted = ProfileStore(self.path)
+        self.assertEqual(restarted.resolve(identifier).profile.model, "example-text")
+        self.assertFalse(restarted.listing()["models"][0]["ready"])
+
+    def test_edit_reuses_key_only_for_the_same_api_base(self):
+        saved = self.store.save(profile(auth="key", api_key="service-key"))
+        identifier = saved["selected_id"]
+        self.assertEqual(self.store.build(profile(id=identifier, auth="key")).key, "service-key")
+        changed = profile(id=identifier, auth="key", base_url="https://another.example.org/v1")
+        self.assertEqual(self.store.build(changed).key, "")
+        self.store.save(changed)
+        self.assertEqual(self.store.resolve(identifier).key, "")
+
+    def test_api_address_protocol_and_environment_are_validated(self):
+        for values in (
+            {"base_url": "https://name@example.org/v1"},
+            {"base_url": "http://example.org/v1"},
+            {"base_url": "https://example.org/v1/responses", "protocol": "chat"},
+            {"base_url": "https://example.org/v1", "auth": "env", "key_env": "OPENAI_API_KEY"},
+        ):
+            with self.subTest(values=values), self.assertRaises(ValueError):
+                self.store.build(profile(**values))
+        native = self.store.build(profile(base_url="https://example.org/responses/"))
+        self.assertEqual(native.profile.endpoint, "https://example.org/responses")
+        local = self.store.build(profile(base_url="http://127.0.0.1:11434/v1", protocol="chat"))
+        self.assertEqual(local.profile.endpoint, "http://127.0.0.1:11434/v1/chat/completions")
+
+    def test_env_profile_and_separate_web_selection(self):
+        with patch.dict(os.environ, {"OPENAI_API_KEY": "environment-test-value"}):
+            official = self.store.resolve(ENV_ID)
+            self.assertEqual(official.profile.base_url, OPENAI_BASE)
+            self.assertTrue(official.profile.web)
+            state = self.store.set_web({"id": ENV_ID})
+            self.assertEqual(state["web_model_id"], ENV_ID)
+            self.assertNotIn(official.key, self.path.read_text())
+
+    def test_discovery_reads_ids_from_the_selected_base(self):
+        opener = opener_with({"data": [{"id": "qwen:7b"}, {"id": "qwen:7b"}, {"id": ["invalid"]}]})
+        with patch("model_api.build_opener", return_value=opener):
+            connection = self.store.build(profile(model=""), require_model=False)
+            self.assertEqual(connect(connection).list_models(), ["qwen:7b"])
+        request = opener.open.call_args.args[0]
+        self.assertEqual(request.full_url, "https://example.org/v1/models")
+        self.assertEqual(request.get_method(), "GET")
+
+    def test_connection_test_uses_configured_body_and_accepts_json_reply(self):
+        opener = opener_with({"choices": [{"finish_reason": "stop", "message": {"content": "{\"ready\":true}"}}]})
+        with patch("model_api.build_opener", return_value=opener):
+            connection = self.store.build(profile(
+                protocol="chat", images=True, auth="key", api_key="another-test-value",
+                max_tokens=768, temperature=0.1, token_parameter="max_completion_tokens",
+            ))
+            result = probe_connection(connection)
+        self.assertEqual(result["checks"], ["结构化输出", "图片输入"])
+        request = opener.open.call_args.args[0]
+        self.assertEqual(request.full_url, "https://example.org/v1/chat/completions")
+        self.assertEqual(request.get_header("Authorization"), "Bearer another-test-value")
+        sent = json.loads(request.data)
+        self.assertEqual(sent["model"], "example-text")
+        self.assertEqual(sent["max_completion_tokens"], 768)
+        self.assertEqual(sent["temperature"], 0.1)
+        self.assertEqual(sent["response_format"], {"type": "json_object"})
+        self.assertEqual(sent["messages"][1]["content"][1]["type"], "image_url")
+
+    def test_unsupported_reply_is_not_marked_as_passing(self):
+        opener = opener_with({"choices": [{"finish_reason": "stop", "message": {"content": "OK"}}]})
+        with patch("model_api.build_opener", return_value=opener), self.assertRaises(ModelError):
+            probe_connection(self.store.build(profile(protocol="chat")))
+
+    def test_chat_completions_analyzes_word_text_using_selected_model(self):
+        saved = self.store.save(profile(protocol="chat", model="specific-model", json_mode="schema"))
+        document = io.BytesIO()
+        with zipfile.ZipFile(document, "w") as archive:
+            archive.writestr("[Content_Types].xml", "<Types/>")
+            archive.writestr("word/document.xml", '<w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main"><w:p><w:r><w:t>首月 1 元</w:t></w:r></w:p></w:document>')
+        output = turn(finding("first_price", "100", "首月 1 元", "F1"))["output"][0]["content"][0]["text"]
+        opener = opener_with({"choices": [{"finish_reason": "stop", "message": {"content": output}}]})
+        with patch("model_api.build_opener", return_value=opener):
+            result = analyze_chat({"attachments": [upload("条款.docx", document.getvalue())], "consent": True},
+                                  lambda: connect(self.store.resolve(saved["selected_id"])))
+        body = json.loads(opener.open.call_args.args[0].data)
+        self.assertEqual(body["model"], "specific-model")
+        self.assertEqual(body["response_format"]["type"], "json_schema")
+        self.assertIn("首月 1 元", body["messages"][-1]["content"])
+        self.assertEqual(result["facts"][0]["values"][0]["sources"][0]["source"], "条款.docx")
+
+    def test_web_tool_can_use_a_separate_endpoint_from_analysis(self):
+        url = "https://example.org/terms"
+        quote = "关闭后下一期不再扣费。"
+        primary = client_with(turn(*COMPLETE_TERMS), extracted(finding("after_cancel", "false", quote, "W1")))
+        web = client_with(cited_excerpt(quote, url))
+        result = analyze_chat({"message": OFFER + TERMS + "\n" + url, "consent": True}, lambda: primary, lambda _: web)
+        self.assertEqual(primary.create.call_count, 2)
+        self.assertTrue(all("tools" not in call.kwargs for call in primary.create.call_args_list))
+        self.assertIn("tools", web.create.call_args.kwargs)
+        self.assertEqual(result["search"]["status"], "complete")
+
+
+if __name__ == "__main__":
+    unittest.main()

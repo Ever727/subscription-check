@@ -10,7 +10,7 @@ import unicodedata
 from decimal import Decimal
 
 from materials import FILE_TYPES, MAX_FILES, MAX_FILE_SIZE, MAX_MESSAGE_CHARS, MAX_TOTAL_SIZE
-from model_api import CAUTIONS, model_configured, model_name
+from model_api import CAUTIONS
 from subscription import FIELDS, PRICE_QUALIFIER, extract
 
 
@@ -24,8 +24,6 @@ REVIEW_SECONDS = 15 * 60
 
 def capabilities():
     return {
-        "model_configured": model_configured(),
-        "model": model_name(),
         "file_types": {suffix: {"kind": kind, "mime": media_type} for suffix, (kind, media_type) in FILE_TYPES.items()},
         "max_files": MAX_FILES,
         "max_file_bytes": MAX_FILE_SIZE,

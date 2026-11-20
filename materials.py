@@ -7,6 +7,7 @@ import re
 import zipfile
 from dataclasses import dataclass, replace
 from pathlib import PurePath
+from xml.etree import ElementTree
 
 MAX_FILES = 5
 MAX_FILE_SIZE = 8 * 1024 * 1024
@@ -65,6 +66,30 @@ def matches_type(raw, suffix):
         except (zipfile.BadZipFile, UnicodeDecodeError):
             return False
     return False
+
+
+def word_text(file_data):
+    """Read paragraphs and table text for Chat Completions endpoints."""
+    try:
+        encoded = file_data.split(",", 1)[1]
+        with zipfile.ZipFile(io.BytesIO(base64.b64decode(encoded))) as document:
+            member = document.getinfo("word/document.xml")
+            if member.file_size > 2 * 1024 * 1024:
+                raise ValueError("Word 正文过长，请截取订阅相关条款。")
+            xml = document.read(member)
+        text_xml = xml.decode("utf-16" if xml.startswith((b"\xff\xfe", b"\xfe\xff")) else "utf-8-sig")
+        if "<!DOCTYPE" in text_xml.upper() or "<!ENTITY" in text_xml.upper():
+            raise ValueError("请将 Word 另存为标准 DOCX 后重试。")
+        root = ElementTree.fromstring(text_xml)
+    except (IndexError, zipfile.BadZipFile, KeyError, RuntimeError, UnicodeError, ElementTree.ParseError) as error:
+        raise ValueError("这个 Word 文件的正文无法读取。") from error
+    namespace = "{http://schemas.openxmlformats.org/wordprocessingml/2006/main}"
+    text = "\n".join("".join(run.text or "" for run in paragraph.iter(namespace + "t")) for paragraph in root.iter(namespace + "p"))
+    if not text.strip():
+        raise ValueError("这个 Word 文件没有可读取的正文。如果条款在截图里，请直接发送图片。")
+    if len(text) > MAX_TEXT_FILE_CHARS:
+        raise ValueError("Word 正文超过 20,000 字，请截取订阅相关条款。")
+    return text
 
 
 def read_attachment(value, index, available_bytes):

@@ -42,9 +42,9 @@ def goal_months(plan, message, previous):
     return previous
 
 
-def look_up(client, links, service, channel, focus, turn):
+def look_up(client, web_client, links, service, channel, focus, turn):
     try:
-        result = search_public_terms(client, service, channel, links=links, focus=FOCUS[focus])
+        result = search_public_terms(web_client, service, channel, links=links, focus=FOCUS[focus])
     except ModelError as error:
         return {"status": "error", "message": str(error)}, [], []
     if links and result["status"] != "complete":
@@ -109,7 +109,7 @@ def prioritize(result, focus):
         result["questions"] = [fact["question"] for fact in grouped if fact["label"] in priority and fact.get("question")]
 
 
-def analyze_chat(data, client_factory=ResponsesClient):
+def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None):
     if data.get("consent") is not True:
         raise ValueError("请通过对话框发送需要模型分析的订阅材料。")
     previous = get_previous(data.get("context"))
@@ -140,9 +140,14 @@ def analyze_chat(data, client_factory=ResponsesClient):
     should_browse = plan.get("allow_web") is not False and not OFFLINE_REQUEST.search(message)
     search = None
     if should_browse and (links or (search_requested and service)):
-        search, more_findings, more_cautions = look_up(client, links, service, channel, focus, turn)
-        findings += more_findings
-        cautions += more_cautions
+        try:
+            web_client = client if web_client_factory is None else web_client_factory(client)
+        except (ValueError, ModelError) as error:
+            search = {"status": "error", "message": str(error)}
+        else:
+            search, more_findings, more_cautions = look_up(client, web_client, links, service, channel, focus, turn)
+            findings += more_findings
+            cautions += more_cautions
     elif should_browse and saw_link:
         search = {"status": "no_sources", "message": "这条链接无法作为公开网页读取，可以发页面文字或截图。"}
     elif should_browse and search_requested:

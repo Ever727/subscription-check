@@ -6,13 +6,16 @@
   <meta name="description" content="发来订阅链接、截图或协议，核对价格、续费和取消条件。">
   <title>订阅有数</title>
   <link rel="stylesheet" href="/styles.css">
-  <script src="/app.js" defer></script>
+  <script src="/app.js" type="module"></script>
 </head>
 <body>
   <header class="masthead">
     <div class="masthead-inner">
       <div class="brand"><span class="brand-mark" aria-hidden="true">数</span>订阅有数</div>
-      <button id="new-chat" type="button" class="secondary">新对话</button>
+      <div class="header-actions">
+        <button id="open-model-settings" type="button" class="secondary">模型配置</button>
+        <button id="new-chat" type="button" class="secondary">新对话</button>
+      </div>
     </div>
   </header>
   <main class="chat-width">
@@ -33,15 +36,110 @@
         <div class="composer-actions">
           <div class="attach-actions">
             <button id="attach" type="button" class="secondary">添加附件</button>
-            <span class="hint" id="file-hint">可拖入文件或粘贴截图</span>
+            <select id="chat-model" class="model-picker" aria-label="当前模型">
+              <option value="">选择模型</option>
+              <option value="manage">模型配置…</option>
+            </select>
           </div>
           <input id="files" type="file" multiple accept=".png,.jpg,.jpeg,.webp,.pdf,.docx,.txt,.md" hidden>
           <button id="send" type="submit" class="primary" aria-label="发送并分析" disabled>发送</button>
         </div>
         <p id="form-error" class="error" role="alert" hidden></p>
       </form>
-      <p class="privacy">发送即交给 OpenAI 分析。公开链接和查询请求会触发网页工具。</p>
     </div>
   </footer>
+  <dialog id="model-settings" aria-labelledby="model-settings-title">
+    <div class="settings-head">
+      <h2 id="model-settings-title">模型配置</h2>
+      <button id="close-model-settings" class="secondary" type="button">关闭</button>
+    </div>
+    <div class="settings-layout">
+      <aside class="settings-sidebar">
+        <button id="add-model" class="secondary" type="button">添加模型</button>
+        <div id="saved-models" class="saved-models" aria-label="已保存的模型"></div>
+      </aside>
+      <form id="model-form" class="model-form" autocomplete="off">
+        <h3 id="model-form-title">添加模型</h3>
+        <fieldset id="model-fields" class="model-fields">
+          <div class="model-grid">
+            <label>显示名称<input name="label" type="text" maxlength="70" placeholder="留空时使用模型 ID"></label>
+            <label>接口协议
+              <select name="protocol">
+                <option value="responses">Responses API</option>
+                <option value="chat">Chat Completions（兼容接口）</option>
+              </select>
+            </label>
+            <label class="wide-field">API 地址
+              <input name="base_url" type="text" maxlength="1600" list="api-addresses" required spellcheck="false" placeholder="https://api.openai.com/v1">
+            </label>
+            <datalist id="api-addresses">
+              <option value="https://api.openai.com/v1"></option>
+              <option value="http://127.0.0.1:11434/v1"></option>
+              <option value="http://127.0.0.1:1234/v1"></option>
+            </datalist>
+            <label>认证方式
+              <select name="auth">
+                <option value="key">API Key</option>
+                <option value="env">环境变量</option>
+                <option value="none">无需认证</option>
+              </select>
+            </label>
+            <label id="key-field">API Key
+              <input name="api_key" type="password" maxlength="2048" autocomplete="new-password" placeholder="输入该接口的密钥">
+            </label>
+            <label id="key-env-field" hidden>环境变量名
+              <input name="key_env" type="text" maxlength="70" placeholder="SUBSCRIPTION_MODEL_MY_KEY" spellcheck="false">
+            </label>
+            <p id="key-hint" class="hint wide-field field-hint">输入的密钥保存在本次服务运行期间。长期使用可选环境变量。</p>
+            <div class="model-id-row wide-field">
+              <label>模型 ID
+                <input name="model" type="text" maxlength="180" list="remote-models" required spellcheck="false" placeholder="填写或读取接口列表">
+              </label>
+              <button id="discover-models" class="secondary" type="button">读取模型</button>
+              <datalist id="remote-models"></datalist>
+            </div>
+          </div>
+          <details class="model-advanced">
+            <summary>生成参数与能力</summary>
+            <div class="model-grid">
+              <label>最大输出 token<input name="max_tokens" type="number" min="128" max="32000" step="1" required></label>
+              <label>温度<input name="temperature" type="number" min="0" max="2" step="any" placeholder="使用接口默认值"></label>
+              <label>推理强度
+                <select name="reasoning">
+                  <option value="">使用接口默认值</option><option value="none">关闭</option><option value="low">低</option>
+                  <option value="medium">中</option><option value="high">高</option><option value="xhigh">很高</option>
+                </select>
+              </label>
+              <label>JSON 输出
+                <select name="json_mode">
+                  <option value="auto">按协议自动选择</option><option value="schema">JSON Schema</option>
+                  <option value="object">JSON 对象</option><option value="prompt">由提示词约定</option>
+                </select>
+              </label>
+              <label id="token-field" hidden>输出长度参数
+                <select name="token_parameter"><option>max_tokens</option><option>max_completion_tokens</option></select>
+              </label>
+              <div class="model-flags wide-field">
+                <label><input name="images" type="checkbox">图片输入</label>
+                <label><input name="pdf" type="checkbox">PDF 输入</label>
+                <label id="web-flag"><input name="web" type="checkbox">支持网页工具</label>
+              </div>
+            </div>
+          </details>
+        </fieldset>
+        <div class="model-actions">
+          <button id="test-model" class="secondary" type="button">测试连接</button>
+          <button id="save-model" class="primary" type="submit">保存并选择</button>
+          <button id="remove-model" class="quiet remove-model" type="button" hidden>删除</button>
+        </div>
+        <p id="model-status" class="model-status" role="status" hidden></p>
+      </form>
+    </div>
+    <div class="web-model-settings">
+      <label for="web-model">网页工具模型</label>
+      <select id="web-model"><option value="">跟随对话所选模型</option></select>
+      <p id="web-model-status" class="hint" role="status" hidden></p>
+    </div>
+  </dialog>
 </body>
 </html>

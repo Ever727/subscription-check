@@ -1,3 +1,5 @@
+import { setupModels } from "/models.js";
+
 const form = document.querySelector("#composer");
 const message = document.querySelector("#message");
 const fileInput = document.querySelector("#files");
@@ -13,6 +15,10 @@ const filesByTurn = new Map();
 let config;
 let context = "";
 let request;
+const modelControls = setupModels(post, () => {
+  errorMessage("");
+  updateComposer();
+});
 
 function element(tag, text = "", className = "") {
   const node = document.createElement(tag);
@@ -31,6 +37,7 @@ function updateComposer() {
   send.textContent = request ? "分析中…" : "发送";
   attach.disabled = Boolean(request);
   message.readOnly = Boolean(request);
+  modelControls.disable(Boolean(request));
 }
 
 function externalLink(label, href) {
@@ -126,6 +133,9 @@ async function loadSetup() {
     config = settings.value;
     fileInput.accept = Object.keys(config.file_types).join(",");
     message.maxLength = config.max_message_chars;
+    modelControls.update(config);
+  } else if (settings.status === "fulfilled" && settings.value.error) {
+    errorMessage(settings.value.error);
   }
   if (examples.status === "fulfilled" && Array.isArray(examples.value)) {
     for (const example of examples.value) {
@@ -317,7 +327,7 @@ function renderAnswer(body, data) {
   body.replaceChildren(...nodes);
 }
 
-function appendTurn(text, files) {
+function appendTurn(text, files, model) {
   const user = element("article", "", "message user");
   const assistant = element("article", "", "message assistant");
   const body = element("div", "", "assistant-body");
@@ -327,7 +337,7 @@ function appendTurn(text, files) {
     list.append(...files.map(attachmentTile));
     user.append(list);
   }
-  assistant.append(element("p", "订阅有数", "assistant-name"), body);
+  assistant.append(element("p", "订阅有数 · " + model.label, "assistant-name"), body);
   const pending = element("p", "正在读取材料，必要时会查找公开条款…");
   pending.dataset.pending = "";
   body.append(pending);
@@ -340,8 +350,14 @@ function appendTurn(text, files) {
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
   if (request || (!message.value.trim() && !draft.length)) return;
-  if (!config?.model_configured) {
-    errorMessage(config ? "模型还没连接。请用 python3 app.py --ask-api-key 启动，再刷新页面。" : "暂时无法连接本地服务，请刷新页面。");
+  const model = modelControls.selected();
+  if (!model?.ready) {
+    errorMessage(config ? "请先在模型配置里添加可用模型。" : "暂时无法连接本地服务，请刷新页面。");
+    if (config) modelControls.open();
+    return;
+  }
+  if (draft.some((item) => item.kind === "image" && !model.images || item.suffix === ".pdf" && !model.pdf)) {
+    errorMessage("当前模型的图片或 PDF 输入未启用。请切换模型，或调整模型能力。");
     return;
   }
   errorMessage("");
@@ -349,13 +365,13 @@ form.addEventListener("submit", async (event) => {
   request = controller;
   const text = message.value;
   const files = [...draft];
-  const turn = appendTurn(text, files);
+  const turn = appendTurn(text, files, model);
   updateComposer();
   renderDraft();
   try {
     const attachments = await Promise.all(files.map(encodeAttachment));
     if (request !== controller) return;
-    const data = await post("/api/chat", { message: text, attachments, consent: true, context }, controller.signal);
+    const data = await post("/api/chat", { message: text, attachments, consent: true, context, model_id: model.id }, controller.signal);
     if (request !== controller) return;
     filesByTurn.set(data.turn, files);
     context = data.context;

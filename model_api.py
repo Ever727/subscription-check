@@ -10,7 +10,7 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener
 
 from materials import word_text
-from model_profiles import DEFAULT_MODEL, OPENAI_BASE, environment_connection, model_id
+from model_profiles import OPENAI_BASE, environment_connection, model_id
 from subscription import FIELDS
 
 

@@ -16,6 +16,7 @@ from conversations import ID_PATTERN, TURN_PATTERN, ConversationStore, HistoryEr
 from materials import MAX_TOTAL_SIZE
 from model_api import ModelError, connect, model_configured, test_connection
 from model_profiles import ENV_ID, ProfileStore
+from sessions import Sessions
 
 
 WEB = Path(__file__).resolve().parent / "web"
@@ -23,6 +24,7 @@ ASSETS = {
     "/": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/models.js": ("models.js", "text/javascript; charset=utf-8"),
+    "/privacy.js": ("privacy.js", "text/javascript; charset=utf-8"),
     "/styles.css": ("styles.css", "text/css; charset=utf-8"),
     "/examples.json": ("examples.json", "application/json; charset=utf-8"),
 }
@@ -30,6 +32,7 @@ MAX_BODY = 4 * ((MAX_TOTAL_SIZE + 2) // 3) + 180_000
 PRIVATE = WEB.parent / "private-data"
 PROFILES = ProfileStore(PRIVATE / "model-profiles.json")
 HISTORY = ConversationStore(PRIVATE / "conversations.sqlite3")
+SESSIONS = Sessions(HISTORY)
 HISTORY_PATH = "/api/conversations"
 CHAT_PATH = re.compile(rf"{HISTORY_PATH}/({ID_PATTERN})")
 FILE_PATH = re.compile(rf"{HISTORY_PATH}/({ID_PATTERN})/({TURN_PATTERN})/([1-9][0-9]{{0,2}})")
@@ -44,25 +47,31 @@ def web_client(current):
     return client
 
 
+def preview_request(data):
+    connection = PROFILES.resolve(data.get("model_id"))
+    return SESSIONS.preview(data, connection.profile)
+
+
 def chat_request(data):
-    identifier = conversation_id(data.get("conversation_id"))
-    previous = HISTORY.context(identifier, turn_number(data.get("after_turn"), minimum=0))
-    model_label = ""
-
-    def client_factory():
-        nonlocal model_label
-        connection = PROFILES.resolve(data.get("model_id"))
-        model_label = connection.profile.label
-        return connect(connection)
-
-    turn = analyze_chat(data, client_factory, web_client, previous=previous)
-    return HISTORY.append(identifier, turn, model_label)
+    connection = PROFILES.resolve(data.get("model_id"))
+    draft = SESSIONS.consume(data, connection.profile)
+    try:
+        client = connect(connection)
+        turn = analyze_chat({**draft["payload"], "consent": True}, lambda: client,
+                            previous=draft["previous"], prepared_content=draft["content"])
+        # Context separation must not reset the conversation's monotonically increasing turn number.
+        number = len(draft["state"]["turns"]) + 1
+        turn.answer["turn"] = number
+        turn.context["turn"] = number
+        return SESSIONS.append(draft, turn, connection.profile.label)
+    finally:
+        SESSIONS.failed(draft)
 
 
 def confirm_request(data):
     if data.get("confirmed") is not True:
         raise ValueError("请先对照原材料，确认模型提取的条款。")
-    return HISTORY.confirm(conversation_id(data.get("conversation_id")), turn_number(data.get("turn")))
+    return SESSIONS.review(data)
 
 
 def model_connection(data, *, require_model=True):
@@ -76,8 +85,13 @@ def discover_models(data):
 
 
 POST_HANDLERS = {
+    "/api/preview": preview_request,
+    "/api/preview/cancel": lambda data: SESSIONS.cancel_preview(data.get("preview_id")),
     "/api/chat": chat_request,
     "/api/confirm": confirm_request,
+    "/api/conversations/save": lambda data: SESSIONS.save(data),
+    "/api/conversations/end": lambda data: SESSIONS.end(data),
+    "/api/conversations/delete": lambda data: SESSIONS.end(data, delete=True),
     "/api/models/save": lambda data: PROFILES.save(data),
     "/api/models/test": lambda data: test_connection(model_connection(data)),
     "/api/models/discover": discover_models,
@@ -154,9 +168,9 @@ class Handler(BaseHTTPRequestHandler):
             if path == HISTORY_PATH:
                 self.send_json(200, {"conversations": HISTORY.list()})
             elif chat:
-                self.send_json(200, HISTORY.read(chat[1]))
+                self.send_json(200, SESSIONS.read(chat[1]))
             elif attachment:
-                name, content_type, content = HISTORY.attachment(attachment[1], int(attachment[2]), int(attachment[3]))
+                name, content_type, content = SESSIONS.attachment(attachment[1], int(attachment[2]), int(attachment[3]))
                 self.send_content(200, content_type, content, filename=name)
             else:
                 self.send_json(404, {"error": "页面不存在。"})
@@ -167,26 +181,29 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         handler = POST_HANDLERS.get(self.path)
-        if handler is None:
-            self.send_json(404, {"error": "页面不存在。"})
-            return
-        if not self.local_origin():
-            self.send_json(403, {"error": "请在本机打开分析页面。"})
-            return
-        if self.headers.get_content_type() != "application/json":
-            self.send_json(415, {"error": "请通过页面提交条款。"})
-            return
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             self.send_json(400, {"error": "无法读取请求长度。"})
             return
-        limit = MAX_BODY if self.path == "/api/chat" else 24_000
+        limit = MAX_BODY if self.path == "/api/preview" else 24_000
         if not 0 < length <= limit:
             self.send_json(413, {"error": "提交内容过大或为空。"})
             return
         try:
-            data = json.loads(self.rfile.read(length))
+            raw = self.rfile.read(length)
+            # Drain bounded request bodies before returning errors. On Windows,
+            # closing with unread data can reset TCP before the client receives the status.
+            if not self.local_origin():
+                self.send_json(403, {"error": "请在本机打开分析页面。"})
+                return
+            if handler is None:
+                self.send_json(404, {"error": "页面不存在。"})
+                return
+            if self.headers.get_content_type() != "application/json":
+                self.send_json(415, {"error": "请通过页面提交条款。"})
+                return
+            data = json.loads(raw)
         except (UnicodeDecodeError, json.JSONDecodeError, RecursionError, TimeoutError):
             self.send_json(400, {"error": "无法读取请求内容。"})
             return
@@ -207,6 +224,11 @@ class Handler(BaseHTTPRequestHandler):
         self.send_json(200, result)
 
 
+class LocalServer(ThreadingHTTPServer):
+    def service_actions(self):
+        SESSIONS.reap()
+
+
 def main():
     parser = argparse.ArgumentParser(description="在本机运行订阅有数。")
     parser.add_argument("--port", type=int, default=8765)
@@ -217,7 +239,7 @@ def main():
         if not key:
             parser.error("请输入 OpenAI API Key。")
         os.environ["OPENAI_API_KEY"] = key
-    with ThreadingHTTPServer(("127.0.0.1", args.port), Handler) as server:
+    with LocalServer(("127.0.0.1", args.port), Handler) as server:
         HISTORY.initialize()
         print(f"订阅有数 http://127.0.0.1:{server.server_port}", flush=True)
         try:

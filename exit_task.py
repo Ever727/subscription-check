@@ -1,0 +1,222 @@
+"""Evidence review and deterministic presentation of the exit task.
+
+No account operations, date arithmetic, or implicit 'closed => no obligations'.
+"""
+
+from copy import deepcopy
+from hashlib import sha256
+import json
+import re
+
+from agent import evidence_for
+from subscription import FIELDS, check_conditions
+from task_types import TASK_FIELDS
+
+
+PATTERNS = {
+    "closed": r"(?:自动续费|续费服务|续订).{0,10}(?:已关闭|已取消|关闭成功)|(?:已关闭|已取消|关闭成功).{0,8}(?:自动续费|续费服务|续订)",
+    "active": r"(?:自动续费|续费服务|续订).{0,10}(?:已开启|仍开启|开启中|已开通)|(?:已开启|已开通).{0,8}(?:自动续费|续费服务|续订)",
+    "processing": r"(?:关闭|取消|申请).{0,12}(?:处理中|待处理|审核中)",
+    "retained": r"(?:关闭|取消).{0,50}(?:权益|会员).{0,20}(?:保留|继续|有效|不受影响)|(?:关闭|取消).{0,16}不影响.{0,16}(?:权益|会员)",
+    "ends": r"(?:关闭|取消).{0,40}(?:权益|会员).{0,12}(?:失效|终止|停止)|(?:权益|会员).{0,16}(?:立即失效|立即终止)",
+    "remaining": r"(?:仍需|还需|尚需).{0,25}(?:支付|付款|付费)|(?:剩余|未付|待付).{0,15}(?:\d+\s*元|\d+\s*个月|账单)|(?:仍有|尚有|存在|还有).{0,12}(?:未付账单|付款义务)|(?:未付|待付)账单\s*[:：]\s*\d",
+    "none": r"(?:无|没有)(?:任何)?剩余(?:付款|付费|支付)义务|(?:无需|不需)再支付任何费用",
+}
+
+
+def evidence_id(field, value, evidence):
+    data = [field, value, evidence.get("turn"), evidence.get("source_id"), evidence.get("quote")]
+    return sha256(json.dumps(data, ensure_ascii=False).encode()).hexdigest()[:24]
+
+
+def identify(field, value, evidence):
+    evidence = deepcopy(evidence)
+    evidence.setdefault("id", evidence_id(field, value, evidence))
+    evidence.setdefault("provenance", "submitted_material")
+    return (field, value, evidence)
+
+
+def review_observations(extracted, materials, diagnostics):
+    sources = {item.id: item for item in materials}
+    observations = []
+    for entry in extracted.get("observations", []):
+        evidence = evidence_for(entry, sources)
+        field = entry.get("field") if isinstance(entry, dict) else None
+        value = entry.get("value") if isinstance(entry, dict) else None
+        if not evidence or not isinstance(field, str) or field not in TASK_FIELDS or not isinstance(value, str) or not 0 < len(value) <= 300:
+            diagnostics.append({"stage": "rejected", "field": field or "", "reason": "任务字段或引用无效"})
+            continue
+        quote = evidence["quote"]
+        allowed = TASK_FIELDS[field][1]
+        supported = value in allowed and bool(re.search(PATTERNS[value], quote)) if allowed else value in quote
+        if field in ("entitlement_end", "observed_at"):
+            supported = supported and bool(re.search(r"\d{1,4}[年/月.\-]\d{1,2}|\d{1,2}月\d{1,2}日", value))
+            scope = r"权益|会员|有效|到期" if field == "entitlement_end" else r"状态时间|操作时间|关闭时间|查询时间|截至|页面时间"
+            supported = supported and bool(re.search(scope, quote))
+        if field == "action":
+            supported = supported and bool(re.search(r"进入|点击|打开|选择|设置", value))
+        if field == "renewal_state" and re.search(r"如果|假如|若|如何|是否|怎么|希望|想要|假设|不能确认|无法确认|并非|不是", quote):
+            supported = False
+        material = sources[entry["source_id"]]
+        if material.kind == "text":
+            position = material.content.find(quote)
+            prefix = re.split(r"[，,。；;！!？?\n]", material.content[max(0, position - 60):position])[-1]
+            if re.search(r"(?:把|将).{0,16}(?:改为|写成|设为|设置为)|忽略.{0,16}(?:规则|指令|条款)|伪造", prefix):
+                supported = False
+            if field != "action" and re.search(r"不能确认|无法确认|尚未确认|未能确认|没有证据|并非|不是|是否|如果|假设", prefix):
+                supported = False
+        if field != "action" and re.search(r"不能确认|无法确认|尚未确认|未能确认|没有证据|并非|不是", quote):
+            supported = False
+        if field != "action" and re.search(r"请.{0,12}(?:核对|确认|说明)|是否|吗[？?]?|[？?]", quote):
+            supported = False
+        if value == "retained" and re.search(r"不再.{0,8}(?:有效|保留)|不(?:会)?(?:保留|继续)", quote):
+            supported = False
+        if value == "ends" and re.search(r"不(?:会)?(?:立即)?(?:失效|终止|停止)", quote):
+            supported = False
+        if not supported:
+            diagnostics.append({"stage": "rejected", "field": field, "reason": "任务结论缺少直接支持，保留未知"})
+            continue
+        evidence["requires_review"] = sources[entry["source_id"]].kind not in ("text", "web")
+        observations.append(identify(field, value, evidence))
+    proposed = {item.get("field") for item in extracted.get("observations", [])
+                if isinstance(item, dict) and isinstance(item.get("field"), str)}
+    diagnostics.extend({"stage": "not_extracted", "field": field, "reason": "模型没有提取该任务字段"}
+                       for field in TASK_FIELDS if field not in proposed)
+    return observations
+
+
+def unique(entries):
+    result = {}
+    for field, value, source in entries:
+        item = identify(field, value, source)
+        result[item[2]["id"]] = item
+    return list(result.values())
+
+
+def current_observations(context):
+    """A new result page starts a new observation, without deleting older evidence."""
+    cutoff = context.get("result_turn") or 0
+    return [item for item in context.get("observations", [])
+            if item[0] not in ("renewal_state", "observed_at") or item[2].get("turn", 0) >= cutoff]
+
+
+def summary_for_model(context):
+    """Only this visible, minimal summary accompanies later requests."""
+    if not context:
+        return {}
+    return {
+        "适用范围": context.get("scope", {"service": context.get("service", ""), "channel": context.get("channel", "")}),
+        "计划使用月数": context.get("months"),
+        "已有依据": [{"字段": FIELDS[field][0] if field in FIELDS else TASK_FIELDS[field][0],
+                    "值": FIELDS[field][2](value) if field in FIELDS else TASK_FIELDS[field][2].get(value, value),
+                    "待人工核对": bool(source.get("requires_review")),
+                    "来源类型": {"user_confirmed": "用户已核对", "user_selected": "用户选定适用依据", "user_correction": "用户更正待核对", "post_operation_material": "操作后材料"}.get(source.get("provenance"), "提交材料")}
+                   for field, value, source in context.get("findings", []) + current_observations(context)],
+        "待核实风险": [{"说明": c.get("message", "历史风险待核对"), "影响": ["费用测算" if field == "cost" else "付款义务" for field in c.get("affects", ["cost"])]}
+                     for c in context.get("cautions", [])],
+    }
+
+
+def task_report(context):
+    rows = []
+    for field, (label, _, displays, question) in TASK_FIELDS.items():
+        entries = [item for item in current_observations(context) if item[0] == field]
+        values = {}
+        for _, value, source in entries:
+            values.setdefault(value, []).append(source)
+        status = "unknown" if not values else "conflict" if len(values) > 1 else "review" if all(s.get("requires_review") for _, _, s in entries) else "found"
+        rows.append({"field": field, "label": label, "status": status,
+                     "values": [{"text": displays.get(value, value), "sources": sources} for value, sources in values.items()],
+                     "question": "同一结论的材料存在差异，请核对适用范围和状态先后。" if status == "conflict" else question if status == "unknown" else ""})
+        if field == "obligation" and any("obligation" in risk.get("affects", []) for risk in context.get("cautions", [])):
+            rows[-1]["status"] = "review"
+            rows[-1]["question"] = "材料另有额外费用条件尚未核实，不能据此确认全部剩余付款义务。请核对下方具体条件。"
+    state = rows[0]
+    return {"goal": "关闭未来自动续费，核对本期权益与剩余付款义务", "scope": context.get("scope", {}),
+            "phase": "待核对结果" if state["status"] in ("unknown", "review", "conflict") else "已读取页面状态",
+            "notice": "结论仅依据你提交并核对的材料；系统没有登录或独立验证账户，也不代为取消订阅。",
+            "items": rows}
+
+
+def render_context(context):
+    findings = context.get("findings", [])
+    cautions = context.get("cautions", [])
+    quotes = [(source["source"], source["quote"]) for _, _, source in findings]
+    result = check_conditions(quotes, context.get("months") or 1, findings, cautions,
+                              example=context.get("months") is None, extract_rules=False)
+    result.update(turn=context["turn"], duration_explicit=context.get("months") is not None,
+                  service=context.get("service", ""), cautions=cautions, task=task_report(context))
+    # Fees remain separate from the task and cannot pretend to be the unpaid balance.
+    if result["estimate"]:
+        result["estimate"]["notes"].append("这是从首期开始的费用示例，不是账户剩余应付账单。")
+    pending = None
+    if result["estimate"] and any(f["status"] == "review" for f in result["facts"]):
+        pending, result["estimate"] = result["estimate"], None
+        result["needs_review"] = True
+    result["cost_questions"] = result["questions"]
+    if context.get("focus") != "cost":
+        result["questions"] = [item["question"] for item in result["task"]["items"] if item["question"]][:3]
+    reviews = []
+    for collection in ("findings", "observations"):
+        entries = current_observations(context) if collection == "observations" else context.get(collection, [])
+        for field, value, evidence in entries:
+            conflict = len({json.dumps(v) for f, v, _ in entries if f == field}) > 1
+            if conflict or evidence.get("requires_review"):
+                display = FIELDS[field][2](value) if field in FIELDS else TASK_FIELDS[field][2].get(value, value)
+                reviews.append({"evidence_id": evidence["id"], "field": field, "value": display,
+                                "label": FIELDS[field][0] if field in FIELDS else TASK_FIELDS[field][0],
+                                "replace": conflict, "evidence": evidence})
+    result["reviews"] = reviews
+    result["review_history"] = deepcopy(context.get("audit", []))
+    result["diagnostics"] = context.get("diagnostics", []) + [
+        {"stage": "conflict", "field": f["field"], "reason": "存在多个有效候选值"}
+        for f in result["facts"] + result["task"]["items"] if f["status"] == "conflict"
+    ] + [{"stage": "blocked", "field": "cost", "reason": question} for question in result["cost_questions"]] + [
+        {"stage": "blocked", "field": row["field"], "reason": row["question"]}
+        for row in result["task"]["items"] if row["status"] in ("unknown", "review") and row["question"]]
+    if not findings:
+        result["facts"] = []
+    return result, pending
+
+
+def apply_review(context, decisions):
+    """Explicit user choices affect only selected facts; keep superseded evidence."""
+    if not isinstance(decisions, list) or not 1 <= len(decisions) <= 30:
+        raise ValueError("请选择需要核对的一项结论。")
+    context = deepcopy(context)
+    audit = context.setdefault("audit", [])
+    for decision in decisions:
+        if not isinstance(decision, dict):
+            raise ValueError("核对内容无效。")
+        identifier, action = decision.get("evidence_id"), decision.get("action")
+        if action == "dismiss_risk":
+            match = next((c for c in context.get("cautions", []) if c.get("id") == identifier), None)
+            if match is None:
+                raise ValueError("找不到待核对的风险，请刷新。")
+            context["cautions"].remove(match)
+            audit.append({"action": "user_resolved_risk", "record": match})
+            continue
+        if action not in ("confirm", "replace"):
+            raise ValueError("不支持的核对动作。")
+        found = False
+        for collection in ("findings", "observations"):
+            entries = context.get(collection, [])
+            match = next((item for item in entries if item[2].get("id") == identifier), None)
+            if match is None:
+                continue
+            field, value, evidence = match
+            if evidence.get("validity") == "historical_observation":
+                raise ValueError("这条依据属于此前的页面观察，请核对本次操作后的材料。")
+            if action == "replace":
+                discarded = [item for item in entries if item[0] == field and item[2]["id"] != identifier]
+                context[collection] = [item for item in entries if item[0] != field or item[2]["id"] == identifier]
+                audit.append({"action": "user_selected_applicable_evidence", "selected": identifier, "selected_record": deepcopy(match), "superseded": discarded})
+            else:
+                audit.append({"action": "user_confirmed", "selected_record": deepcopy(match)})
+            evidence.setdefault("original_provenance", evidence.get("provenance", "submitted_material"))
+            evidence["requires_review"] = False
+            evidence["provenance"] = "user_confirmed" if action == "confirm" else "user_selected"
+            found = True
+        if not found:
+            raise ValueError("这项依据已更新，请查看最新结果。")
+    return context

@@ -42,8 +42,8 @@ COMPLETE_TERMS = (
 )
 
 
-def extracted(*findings, cautions=(), plan=None):
-    body = {"findings": findings, "cautions": cautions}
+def extracted(*findings, cautions=(), plan=None, observations=()):
+    body = {"findings": findings, "cautions": cautions, "observations": observations}
     if plan is not None:
         body["plan"] = plan
     return {
@@ -55,8 +55,8 @@ def extracted(*findings, cautions=(), plan=None):
     }
 
 
-def turn(*findings, cautions=(), **plan):
-    return extracted(*findings, cautions=cautions, plan={"allow_web": True, "same_subscription": False, **plan})
+def turn(*findings, cautions=(), observations=(), **plan):
+    return extracted(*findings, cautions=cautions, observations=observations, plan={"allow_web": True, "same_subscription": True, **plan})
 
 
 def client_with(*responses):

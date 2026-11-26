@@ -125,16 +125,16 @@ class ProfileTest(unittest.TestCase):
         self.assertIn("首月 1 元", body["messages"][-1]["content"])
         self.assertEqual(result["facts"][0]["values"][0]["sources"][0]["source"], "条款.docx")
 
-    def test_web_tool_can_use_a_separate_endpoint_from_analysis(self):
+    def test_configured_web_tool_is_not_invoked_by_material_flow(self):
         url = "https://example.org/terms"
         quote = "关闭后下一期不再扣费。"
         primary = client_with(turn(*COMPLETE_TERMS), extracted(finding("after_cancel", "false", quote, "W1")))
         web = client_with(cited_excerpt(quote, url))
         result = analyze_chat({"message": OFFER + TERMS + "\n" + url, "consent": True}, lambda: primary, lambda _: web).answer
-        self.assertEqual(primary.create.call_count, 2)
+        self.assertEqual(primary.create.call_count, 1)
         self.assertTrue(all("tools" not in call.kwargs for call in primary.create.call_args_list))
-        self.assertIn("tools", web.create.call_args.kwargs)
-        self.assertEqual(result["search"]["status"], "complete")
+        web.create.assert_not_called()
+        self.assertNotIn("search", result)
 
 
 if __name__ == "__main__":

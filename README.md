@@ -2,7 +2,7 @@
 
 《计算机工程伦理与职业素养》课程项目。帮助用户核对关闭未来自动续费后的页面状态、本期权益与付款义务，并在证据齐全时展示简单月费示例。
 
-**当前状态：开发快照，未验收。** 已完成 77 项免费模拟与程序回归测试；真实 API、实际读图效果、真实材料覆盖和用户试用尚未验收。本次推送用于团队同步，不代表正式验收通过。
+**当前状态：部分核心流程通过，整体验收未完成。** 已完成 118 项免费测试。2026-11-28 自动化核心批次 01A、03A、05A、06A 已收尾：03A 的判分误报用已有响应免费复核；05A「开启→关闭→后续追问」完整通过；06A 复用前两轮并补一次真实追问，正确沿用每月 30 元，算出三个月 61 元。结论核对由脚本按预设依据模拟，原失败记录保留。这些都是公开模拟材料上的结果；10A 的已知回放失败、其余样例的真实模型验收、真实材料、同模型对照及用户试用仍待处理。
 
 ## 本机运行
 
@@ -18,7 +18,7 @@ python app.py
 
 在「模型配置」中填写服务商地址、协议、模型 ID 和密钥。支持 Responses 与兼容 Chat Completions 的接口。密钥只存在当前服务进程内；重启后需要重新输入。不要把密钥写入材料、提交到 Git 或放入测试记录。
 
-DeepSeek 手动验收可使用地址 `https://api.deepseek.com`、协议 Chat Completions、模型 `deepseek-flash`、JSON 自动、最大输出 6000；使用截图时勾选图片输入。图片接入依据为 [DeepSeek 图像理解文档](https://api-docs.deepseek.com/zh-cn/guides/vision/)（2026-11-26 核对），实际识别效果待手动验收。「测试连接」会发出真实请求，可能计费；保存配置本身不调用模型。
+DeepSeek 手动验收可使用地址 `https://api.deepseek.com`、协议 Chat Completions、模型 `deepseek-flash`、JSON 自动、最大输出 6000；使用截图时勾选图片输入。图片接入依据为 [DeepSeek 图像理解文档](https://api-docs.deepseek.com/zh-cn/guides/vision/)（2026-11-26 核对）；公开模拟截图 05A 的三轮真实调用已通过，其他图片与真实材料的识别效果仍待验收。「测试连接」会发出真实请求，可能计费；保存配置本身不调用模型。
 
 配置仍保存在本机 `private-data/model-profiles.json`。环境变量认证可使用以 `SUBSCRIPTION_MODEL_` 开头的变量。旧 OpenAI 启动选项仍兼容；`--ask-api-key` 仅适用于 OpenAI，不能代替 DeepSeek 配置。
 
@@ -45,6 +45,16 @@ DeepSeek 手动验收可使用地址 `https://api.deepseek.com`、协议 Chat Co
 
 ## 免费测试与手动验收
 
+日常验收可一次运行免费回归和 14 个开发用例、22 轮固定响应回放：
+
+```powershell
+python -m tests.acceptance
+```
+
+报告生成到 `myworkspace/acceptance/`，分别保留首次程序结果、模拟核对后结果和后续追问。真实 API 使用先生成计划、再确认批次的方式，密钥只输入一次；材料、模型、调用上限及失败记录可追溯。脚本及用法统一放在 [tests/acceptance](tests/acceptance/README.md)。不启动正常网页程序、不操作已有历史；默认运行不会产生 API 费用。
+
+单独运行原有测试：
+
 ```powershell
 python -m unittest discover -s tests -v
 node --check web/app.js
@@ -61,7 +71,7 @@ python tests/mock_app.py --port 8770
 
 打开 [免费模拟页面](http://127.0.0.1:8770)。此服务隔离真实配置和历史，绝不连接模型服务商；图片固定返回示例状态，**不能用于证明 OCR 或模型准确率**。
 
-[手动验收包](docs/acceptance/README.md) 包含 10 组、20 个变体，7 张模拟截图、对照提示词、操作步骤及记录模板。真实 API、实际读图、独立真实材料和用户试用均需另行验收，当前自动测试不能替代这些结果。
+[手动验收包](docs/acceptance/README.md) 包含 10 组、20 个变体，7 张模拟截图、对照提示词、操作步骤及记录模板。已完成批次及限制见上述状态和脚本使用说明；其余真实 API 用例、独立真实材料和用户试用仍需另行验收，免费固定响应回放不能替代这些结果。
 
 ## 工程说明
 

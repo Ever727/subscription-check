@@ -6,6 +6,7 @@ from typing import Optional
 from uuid import uuid4
 
 from agent import review_extraction
+from duration import goal_months
 from exit_task import identify, unique, review_observations, render_context, summary_for_model
 from materials import prepare_turn
 from model_api import ModelError, ResponsesClient, plan_turn, search_public_terms
@@ -28,13 +29,6 @@ def public_service(name, message):
         if re.fullmatch(r"[\w .+&·（）()\-]{1,48}", name) and any(c.isalpha() for c in name) and name in message:
             return name
     return ""
-
-
-def goal_months(plan, message, previous):
-    months, quote = plan.get("months"), plan.get("duration_quote")
-    if type(months) is int and 1 <= months <= 24 and isinstance(quote, str) and "月" in quote and quote in message:
-        return months
-    return previous
 
 
 def previous_for_model(previous):
@@ -65,7 +59,7 @@ def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None, 
     active = previous if previous and kind != "new_task" and not changed and not model_new_task else {}
     scope = {key: value or active.get("scope", old_scope if active else {}).get(key, "") for key, value in named.items()}
     diagnostics = []
-    current, cautions = review_extraction(intake, materials, corroborate=True, diagnostics=diagnostics)
+    current, cautions = review_extraction(intake, materials, corroborate=True, diagnostics=diagnostics, scope=scope)
     observations = review_observations(intake, materials, diagnostics)
     current = [identify(*item) for item in current]
     if kind in ("correction", "result"):
@@ -77,9 +71,11 @@ def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None, 
     for item in cautions:
         item["id"] = identify(item["kind"], item["condition"], item["evidence"])[2]["id"]
         risks[item["id"]] = item
+    months, duration_conflict = goal_months(plan, message, active.get("months"),
+                                          previous_conflict=active.get("duration_conflict", False), diagnostics=diagnostics)
     context = {
         "version": 2, "task_id": active.get("task_id") or uuid4().hex,
-        "turn": turn, "months": goal_months(plan, message, active.get("months")),
+        "turn": turn, "months": months, "duration_conflict": duration_conflict,
         "service": scope["service"], "channel": scope["channel"], "scope": scope,
         "focus": plan.get("focus", "overview"), "update_kind": kind,
         "findings": unique(active.get("findings", []) + current),

@@ -6,6 +6,7 @@ import unittest
 import zipfile
 from pathlib import Path
 from unittest.mock import Mock, patch
+from urllib.error import URLError
 
 from chat_agent import analyze_chat
 from model_api import ModelError, connect, test_connection as probe_connection
@@ -107,6 +108,33 @@ class ProfileTest(unittest.TestCase):
         opener = opener_with({"choices": [{"finish_reason": "stop", "message": {"content": "OK"}}]})
         with patch("model_api.build_opener", return_value=opener), self.assertRaises(ModelError):
             probe_connection(self.store.build(profile(protocol="chat")))
+
+    def test_truncated_chat_keeps_usage_and_safe_stop_reason_without_response_text(self):
+        reply = {"choices": [{"finish_reason": "length", "message": {"content": " ", "reasoning_content": "not-for-logs"}}],
+                 "usage": {"prompt_tokens": 2000, "completion_tokens": 6000, "total_tokens": 8000,
+                           "completion_tokens_details": {"reasoning_tokens": 5900}}}
+        opener = opener_with(reply)
+        with patch("model_api.build_opener", return_value=opener):
+            client = connect(self.store.build(profile(protocol="chat")))
+            with self.assertRaisesRegex(ModelError, "截断"):
+                client.create(input=[])
+        self.assertEqual(client.last_usage["completion_tokens"], 6000)
+        self.assertEqual(client.last_response_meta, {"finish_reason": "length", "content_state": "blank", "reasoning_tokens": 5900})
+        self.assertNotIn("not-for-logs", json.dumps(client.last_response_meta))
+        opener.open.side_effect = URLError("connection failed")
+        with self.assertRaises(ModelError):
+            client.create(input=[])
+        self.assertEqual(client.last_usage, {})
+        self.assertEqual(client.last_response_meta, {})
+
+    def test_explicit_chat_reasoning_is_sent_with_the_output_limit(self):
+        opener = opener_with({"choices": [{"finish_reason": "stop", "message": {"content": "{}"}}]})
+        with patch("model_api.build_opener", return_value=opener):
+            client = connect(self.store.build(profile(protocol="chat", reasoning="low", max_tokens=12000)))
+            client.create(input=[], max_output_tokens=12000)
+        body = json.loads(opener.open.call_args.args[0].data)
+        self.assertEqual(body["max_tokens"], 12000)
+        self.assertEqual(body["reasoning_effort"], "low")
 
     def test_chat_completions_analyzes_word_text_using_selected_model(self):
         saved = self.store.save(profile(protocol="chat", model="specific-model", json_mode="schema"))

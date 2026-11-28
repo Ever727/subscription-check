@@ -107,6 +107,7 @@ def summary_for_model(context):
     return {
         "适用范围": context.get("scope", {"service": context.get("service", ""), "channel": context.get("channel", "")}),
         "计划使用月数": context.get("months"),
+        "使用时长待核实": bool(context.get("duration_conflict")),
         "已有依据": [{"字段": FIELDS[field][0] if field in FIELDS else TASK_FIELDS[field][0],
                     "值": FIELDS[field][2](value) if field in FIELDS else TASK_FIELDS[field][2].get(value, value),
                     "待人工核对": bool(source.get("requires_review")),
@@ -146,6 +147,9 @@ def render_context(context):
                               example=context.get("months") is None, extract_rules=False)
     result.update(turn=context["turn"], duration_explicit=context.get("months") is not None,
                   service=context.get("service", ""), cautions=cautions, task=task_report(context))
+    if context.get("duration_conflict"):
+        result["estimate"] = None
+        result["questions"].append("出现了多个计算时长，请明确本次按几个月计算；套餐规则与账户状态仍可分别核对。")
     # Fees remain separate from the task and cannot pretend to be the unpaid balance.
     if result["estimate"]:
         result["estimate"]["notes"].append("这是从首期开始的费用示例，不是账户剩余应付账单。")

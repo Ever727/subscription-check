@@ -438,10 +438,6 @@ function estimateBlock(data) {
 
 function questionsBlock(data) {
   const block = element("div", "", "guidance");
-  if (!data.facts.length) {
-    block.append(element("p", data.questions[0]));
-    return block;
-  }
   block.append(element("p", "还有条件待核实。"));
   const list = element("ul");
   for (const text of data.questions.slice(0, 2)) list.append(element("li", text));
@@ -457,55 +453,80 @@ function questionsBlock(data) {
   return block;
 }
 
+function taskCards(items) {
+  const cards = element("div", "", "task-cards");
+  const flags = { unknown: "尚未核实", review: "请对照材料核对", conflict: "依据存在差异", found: "已有材料依据" };
+  for (const item of items) {
+    const card = element("section", "", "task-card");
+    card.append(element("h3", item.label), element("span", flags[item.status], "status-" + item.status));
+    for (const value of item.values) {
+      card.append(element("p", value.text));
+      const sources = element("details");
+      sources.open = item.status === "conflict" || item.status === "review";
+      sources.append(element("summary", "查看依据"));
+      for (const source of value.sources) sources.append(quoteBlock(source));
+      card.append(sources);
+    }
+    if (item.question) card.append(element("p", item.question, "hint"));
+    cards.append(card);
+  }
+  return cards;
+}
+
 function renderAnswer(body, data, id, number) {
   const nodes = [];
-  if (data.service) nodes.push(element("p", data.service, "hint"));
+  const sections = {};
+  const stage = data.presentation?.stage || "unknown";
+  const lead = data.presentation?.lead || (data.estimate ? "cost" : data.search ? "search" : "terms");
+  if (data.task?.title) nodes.push(element("h2", data.task.title));
+  if (data.service && !data.task?.scope?.service) nodes.push(element("p", data.service, "hint"));
   if (data.scope_notice) nodes.push(element("p", data.scope_notice, "notice"));
   if (data.material_notice) nodes.push(element("p", data.material_notice, "notice"));
   if (data.task) {
+    const visibleFields = data.task.visible_fields;
+    const items = data.task.items.filter(item => Array.isArray(visibleFields)
+      ? visibleFields.includes(item.field) : item.values.length > 0);
+    const otherItems = data.task.items.filter(item => !items.includes(item) && item.values.length > 0);
     const task = element("section", "", "task-report");
-    task.append(element("h2", "退出与结果核对"), element("p", data.task.goal));
-    const scope = data.task.scope;
-    task.append(element("p", "适用范围：" + [scope.service || "服务待确认", scope.channel || "渠道待确认", scope.plan || "套餐待确认"].join(" · "), "hint"));
-    const cards = element("div", "", "task-cards");
-    for (const item of data.task.items) {
-      const card = element("section", "", "task-card");
-      const flags = { unknown: "尚未核实", review: "请对照材料核对", conflict: "依据存在差异", found: "已有材料依据" };
-      card.append(element("h3", item.label), element("span", flags[item.status], "status-" + item.status));
-      for (const value of item.values) {
-        card.append(element("p", value.text));
-        const sources = element("details");
-        sources.open = item.status === "conflict" || item.status === "review";
-        sources.append(element("summary", "查看依据"));
-        for (const source of value.sources) sources.append(quoteBlock(source));
-        card.append(sources);
-      }
-      if (item.question) card.append(element("p", item.question, "hint"));
-      cards.append(card);
+    const scope = Object.values(data.task.scope || {}).filter(Boolean);
+    if (scope.length) nodes.push(element("p", "适用范围 · " + scope.join(" · "), "hint"));
+    if (items.length) task.append(taskCards(items));
+    if (otherItems.length) {
+      const other = element("details");
+      other.append(element("summary", "其他材料依据"), taskCards(otherItems));
+      task.append(other);
     }
-    task.append(cards, element("p", data.task.notice, "hint"));
-    nodes.push(task);
+    if (task.children.length) {
+      if (data.task.notice) task.append(element("p", data.task.notice, "hint"));
+      sections.task = task;
+    }
   }
   if (data.estimate) {
-    const cost = element("details");
-    cost.append(element("summary", "查看从首期开始的费用示例"), estimateBlock(data));
-    nodes.push(cost);
+    sections.cost = element("details", "", "cost-result");
+    sections.cost.open = lead === "cost";
+    sections.cost.append(element("summary", "从首期开始的费用示例"), estimateBlock(data));
   } else if (data.cost_questions?.length) {
-    const pendingCost = element("details");
-    pendingCost.append(element("summary", "费用测算仍需哪些条件"));
+    sections.cost = element("details", "", "cost-result");
+    sections.cost.open = lead === "cost";
+    sections.cost.append(element("summary", "费用测算仍需哪些条件"));
     const list = element("ul");
     for (const question of data.cost_questions) list.append(element("li", question));
-    pendingCost.append(list);
-    nodes.push(pendingCost);
+    sections.cost.append(list);
   }
-  if (data.search) nodes.push(webBlock(data.search));
+  if (data.search) sections.search = webBlock(data.search);
   const facts = factsList(data.facts);
   if (facts.children.length) {
-    const terms = element("details");
-    terms.append(element("summary", "套餐续费规则与费用条款"), facts);
-    nodes.push(terms);
+    sections.terms = element("details", "", "terms-result");
+    sections.terms.open = lead === "terms" || stage === "before" || stage === "unknown" || data.presentation?.focus === "renewal";
+    sections.terms.append(element("summary", "价格、续费与退出条款"), facts);
   }
-  if (data.questions.length) nodes.push(questionsBlock(data));
+  for (const key of new Set([lead, "search", "terms", "task", "cost"])) {
+    if (sections[key]) nodes.push(sections[key]);
+  }
+  const taskQuestions = new Set((data.task?.items || []).map(item => item.question));
+  if (sections.cost?.open) for (const question of data.cost_questions || []) taskQuestions.add(question);
+  const questions = data.questions.filter(question => !taskQuestions.has(question));
+  if (questions.length) nodes.push(questionsBlock({ ...data, questions }));
   for (const caution of data.cautions || []) {
     const details = element("details", "", "caution");
     details.append(element("summary", caution.message), quoteBlock(caution.evidence));

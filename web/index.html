@@ -29,8 +29,8 @@
   </aside>
   <main class="chat-width">
     <section id="welcome" class="welcome">
-      <h1>订阅前后，把条件看清楚</h1>
-      <p>贴条款或链接，发截图或文件，也可以直接问我一项订阅。核对费用、续费和取消后的权益。</p>
+      <h1>看清订阅的费用与条件</h1>
+      <p>开通前看清价格，使用中核对续费，取消时确认权益。贴链接、文字、截图或文件即可。</p>
       <div id="examples" class="examples" aria-label="可试用的问题"></div>
     </section>
     <p id="thread-status" class="thread-status hint" role="status" hidden></p>
@@ -42,24 +42,24 @@
         <button id="delete-chat" type="button" class="quiet" hidden>删除本机历史</button>
       </div>
       <form id="composer" class="composer" autocomplete="off">
-        <div id="task-inputs">
-          <label>这次提交的是
-            <select id="update-kind">
-              <option value="supplement">条款或补充材料</option>
-              <option value="correction">更正之前的识别</option>
-              <option value="result">本次操作后的结果页面</option>
-              <option value="new_task">另一项订阅</option>
-            </select>
-          </label>
-          <details>
-            <summary>服务、购买渠道与套餐（可补充）</summary>
+        <details id="task-inputs">
+          <summary>补充说明（可选）</summary>
+          <div class="task-options">
+            <label>这次提交的是
+              <select id="update-kind">
+                <option value="supplement">条款或补充材料</option>
+                <option value="correction">更正之前的识别</option>
+                <option value="result">本次操作后的结果页面</option>
+                <option value="new_task">另一项订阅</option>
+              </select>
+            </label>
             <div class="scope-inputs">
               <label>服务<input id="scope-service" maxlength="80" placeholder="例如：示例视频" /></label>
               <label>购买渠道<input id="scope-channel" maxlength="80" placeholder="例如：官网、App Store" /></label>
               <label>套餐<input id="scope-plan" maxlength="80" placeholder="例如：连续包月" /></label>
             </div>
-          </details>
-        </div>
+          </div>
+        </details>
         <ul id="draft-files" class="draft-files" aria-label="准备发送的附件" hidden></ul>
         <label for="message" class="sr-only">输入订阅材料或问题</label>
         <textarea id="message" rows="3" maxlength="24000" spellcheck="false"

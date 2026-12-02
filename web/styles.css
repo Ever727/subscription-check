@@ -17,11 +17,16 @@
 
 * { box-sizing: border-box; }
 .session-actions { display: flex; justify-content: flex-end; margin: 4px 0; }
-#task-inputs { display: flex; align-items: start; flex-wrap: wrap; gap: 8px 16px; font-size: .85rem; padding-bottom: 6px; }
+#task-inputs { font-size: .85rem; padding-bottom: 6px; }
+#task-inputs > summary { cursor: pointer; color: var(--muted); }
+.task-options { display: grid; gap: 10px; padding-block: 8px; }
 #task-inputs select, #task-inputs input { border: 1px solid var(--line); border-radius: 6px; padding: 3px 6px; max-width: 100%; }
 .scope-inputs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }
 .scope-inputs label { display: grid; min-width: 0; }
 .task-cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin: 16px 0; }
+.task-cards > :only-child { grid-column: 1 / -1; }
+.cost-result, .terms-result { margin-block: 12px; }
+.cost-result > summary, .terms-result > summary { cursor: pointer; font-weight: 650; }
 .task-card { padding: 12px; border: 1px solid var(--line); border-radius: 10px; overflow-wrap: anywhere; }
 .task-card > span { font-size: .8rem; }
 .status-found { color: var(--brand); }

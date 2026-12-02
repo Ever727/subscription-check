@@ -7,10 +7,11 @@ from uuid import uuid4
 
 from agent import review_extraction
 from duration import goal_months
-from exit_task import identify, unique, review_observations, render_context, summary_for_model
+from exit_task import PAGE_OBSERVATIONS, identify, unique, review_observations, render_context, summary_for_model
 from materials import prepare_turn
 from model_api import ModelError, ResponsesClient, extract_with_model, plan_turn, search_public_terms
 from web_evidence import public_links, web_materials
+from task_types import STAGES
 
 CHANNELS = ("官网", "App Store", "安卓应用内", "微信", "支付宝")
 FOCUS = {
@@ -41,6 +42,24 @@ def public_service(name, message):
 
 def previous_for_model(previous):
     return summary_for_model(previous)
+
+
+def conversation_stage(plan, active, kind, observations):
+    if kind == "result":
+        return "exit"
+    stage = plan.get("stage")
+    if isinstance(stage, str) and stage in STAGES and stage != "unknown":
+        return stage
+    if active.get("stage") in ("before", "active", "exit"):
+        return active["stage"]
+    if plan.get("focus") == "cancel":
+        return "exit"
+    states = {value for field, value, _ in observations if field == "renewal_state"}
+    if states.intersection(("closed", "processing")):
+        return "exit"
+    if "active" in states or any(field == "next_billing_at" for field, _, _ in observations):
+        return "active"
+    return "unknown"
 
 
 def look_up(client, web_client, links, scope, focus, turn):
@@ -114,7 +133,7 @@ def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None, 
     current = [identify(*item) for item in current]
     if kind in ("correction", "result"):
         for field, _, source in current + observations:
-            if kind == "correction" or field in ("renewal_state", "observed_at"):
+            if kind == "correction" or field in PAGE_OBSERVATIONS:
                 source["requires_review"] = True
                 source["provenance"] = "user_correction" if kind == "correction" else "post_operation_material"
     risks = {item.get("id", str(index)): item for index, item in enumerate(active.get("cautions", []))}
@@ -127,7 +146,8 @@ def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None, 
         "version": 2, "task_id": active.get("task_id") or uuid4().hex,
         "turn": turn, "months": months, "duration_conflict": duration_conflict,
         "service": scope["service"], "channel": scope["channel"], "scope": scope,
-        "focus": focus, "update_kind": kind,
+        "focus": focus, "stage": conversation_stage(plan, active, kind, observations), "update_kind": kind,
+        "has_search": search is not None,
         "findings": unique(active.get("findings", []) + current),
         "observations": unique(active.get("observations", []) + observations),
         "cautions": list(risks.values()), "audit": active.get("audit", []),
@@ -135,7 +155,7 @@ def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None, 
         "diagnostics": diagnostics,
     }
     for field, _, evidence in context["observations"]:
-        historical = field in ("renewal_state", "observed_at") and evidence.get("turn", 0) < (context.get("result_turn") or 0)
+        historical = field in PAGE_OBSERVATIONS and evidence.get("turn", 0) < (context.get("result_turn") or 0)
         evidence["validity"] = "historical_observation" if historical else "active"
     answer, pending = render_context(context)
     if search:

@@ -1,4 +1,4 @@
-"""Evidence review and deterministic presentation of the exit task.
+"""Evidence review and presentation across the subscription lifecycle.
 
 No account operations, date arithmetic, or implicit 'closed => no obligations'.
 """
@@ -10,7 +10,7 @@ import re
 
 from agent import evidence_for
 from subscription import FIELDS, check_conditions
-from task_types import TASK_FIELDS
+from task_types import STAGES, TASK_FIELDS
 
 
 PATTERNS = {
@@ -22,6 +22,7 @@ PATTERNS = {
     "remaining": r"(?:仍需|还需|尚需).{0,25}(?:支付|付款|付费)|(?:剩余|未付|待付).{0,15}(?:\d+\s*元|\d+\s*个月|账单)|(?:仍有|尚有|存在|还有).{0,12}(?:未付账单|付款义务)|(?:未付|待付)账单\s*[:：]\s*\d",
     "none": r"(?:无|没有)(?:任何)?剩余(?:付款|付费|支付)义务|(?:无需|不需)再支付任何费用",
 }
+PAGE_OBSERVATIONS = ("renewal_state", "observed_at", "next_billing_at")
 
 
 def evidence_id(field, value, evidence):
@@ -49,10 +50,19 @@ def review_observations(extracted, materials, diagnostics):
         quote = evidence["quote"]
         allowed = TASK_FIELDS[field][1]
         supported = value in allowed and bool(re.search(PATTERNS[value], quote)) if allowed else value in quote
-        if field in ("entitlement_end", "observed_at"):
+        if field in ("entitlement_end", "observed_at", "next_billing_at"):
             supported = supported and bool(re.search(r"\d{1,4}[年/月.\-]\d{1,2}|\d{1,2}月\d{1,2}日", value))
-            scope = r"权益|会员|有效|到期" if field == "entitlement_end" else r"状态时间|操作时间|关闭时间|查询时间|截至|页面时间"
+            scope = {
+                "entitlement_end": r"权益|会员|有效|到期",
+                "observed_at": r"状态时间|操作时间|关闭时间|查询时间|截至|页面时间",
+                "next_billing_at": r"(?:下次|下一次|下一期|下期).{0,8}(?:扣费|扣款|计费|续费)",
+            }[field]
             supported = supported and bool(re.search(scope, quote))
+        if field == "next_billing_at" and re.search(r"如果|假如|假设|示例|例如|可能|预计", quote):
+            supported = False
+        if field == "next_billing_at":
+            billing_date = r"(?:下次|下一次|下一期|下期)\s*(?:扣费|扣款|计费|续费)(?:日期|时间|日)?\s*(?:[:：]|为|是|将于)?\s*" + re.escape(value)
+            supported = supported and bool(re.search(billing_date, quote))
         if field == "action":
             supported = supported and bool(re.search(r"进入|点击|打开|选择|设置", value))
         if field == "renewal_state" and re.search(r"如果|假如|若|如何|是否|怎么|希望|想要|假设|不能确认|无法确认|并非|不是", quote):
@@ -97,7 +107,7 @@ def current_observations(context):
     """A new result page starts a new observation, without deleting older evidence."""
     cutoff = context.get("result_turn") or 0
     return [item for item in context.get("observations", [])
-            if item[0] not in ("renewal_state", "observed_at") or item[2].get("turn", 0) >= cutoff]
+            if item[0] not in PAGE_OBSERVATIONS or item[2].get("turn", 0) >= cutoff]
 
 
 def summary_for_model(context):
@@ -106,6 +116,8 @@ def summary_for_model(context):
         return {}
     return {
         "适用范围": context.get("scope", {"service": context.get("service", ""), "channel": context.get("channel", "")}),
+        "订阅阶段": context.get("stage", "unknown"),
+        "本轮重点": context.get("focus", "overview"),
         "计划使用月数": context.get("months"),
         "使用时长待核实": bool(context.get("duration_conflict")),
         "已有依据": [{"字段": FIELDS[field][0] if field in FIELDS else TASK_FIELDS[field][0],
@@ -132,10 +144,23 @@ def task_report(context):
         if field == "obligation" and any("obligation" in risk.get("affects", []) for risk in context.get("cautions", [])):
             rows[-1]["status"] = "review"
             rows[-1]["question"] = "材料另有额外费用条件尚未核实，不能据此确认全部剩余付款义务。请核对下方具体条件。"
-    state = rows[0]
-    return {"goal": "关闭未来自动续费，核对本期权益与剩余付款义务", "scope": context.get("scope", {}),
-            "phase": "待核对结果" if state["status"] in ("unknown", "review", "conflict") else "已读取页面状态",
-            "notice": "结论仅依据你提交并核对的材料；系统没有登录或独立验证账户，也不代为取消订阅。",
+    stage = context.get("stage", "unknown")
+    title, goal = STAGES.get(stage, STAGES["unknown"])
+    relevant = {
+        "active": ("renewal_state", "next_billing_at", "entitlement_end", "obligation"),
+        "exit": ("action", "renewal_state", "entitlement", "entitlement_end", "obligation"),
+    }.get(stage, ())
+    visible = [field for field in relevant]
+    visible.extend(row["field"] for row in rows if row["values"] and row["field"] not in visible)
+    if context.get("update_kind") == "result":
+        title, goal = "取消结果核对", "核对页面是否显示关闭，以及本期权益和后续付款义务"
+        if rows[0]["status"] == "unknown":
+            rows[0]["question"] = "请补充操作后的续费状态页面，核对本次操作结果。"
+        visible = ["renewal_state"] + [field for field in visible if field != "renewal_state"]
+    return {"title": title, "goal": goal, "scope": context.get("scope", {}),
+            "visible_fields": visible,
+            "phase": "待核对" if any(row["status"] != "found" for row in rows if row["field"] in visible) else "已有材料依据",
+            "notice": "以上结论依据提供的材料及引用来源，账户状态以对应服务页面为准。",
             "items": rows}
 
 
@@ -158,8 +183,27 @@ def render_context(context):
         pending, result["estimate"] = result["estimate"], None
         result["needs_review"] = True
     result["cost_questions"] = result["questions"]
-    if context.get("focus") != "cost":
-        result["questions"] = [item["question"] for item in result["task"]["items"] if item["question"]][:3]
+    stage = context.get("stage", "unknown")
+    focus = context.get("focus", "overview")
+    lead = "task" if stage in ("active", "exit") else "terms"
+    if focus == "cost":
+        lead = "cost"
+    elif context.get("has_search") and not findings and not context.get("observations"):
+        lead = "search"
+    result["presentation"] = {"stage": stage, "focus": focus, "lead": lead}
+    priority_fields = {
+        "cost": ("first_price", "renewal_price", "cycle", "minimum"),
+        "renewal": ("renewal_price", "cycle", "auto_renewal", "cutoff"),
+        "cancel": ("cutoff", "after_cancel", "minimum", "auto_renewal"),
+    }.get(focus, ("first_price", "renewal_price", "auto_renewal", "minimum", "cutoff"))
+    order = {field: index for index, field in enumerate(priority_fields)}
+    result["facts"].sort(key=lambda fact: order.get(fact["field"], len(order)))
+    if focus != "cost":
+        fact_questions = [fact["question"] for fact in result["facts"]
+                          if fact["field"] in priority_fields and fact.get("question")]
+        task_questions = [item["question"] for item in result["task"]["items"]
+                          if item["field"] in result["task"]["visible_fields"] and item["question"]]
+        result["questions"] = (task_questions + fact_questions if lead == "task" else fact_questions + task_questions)[:3]
     reviews = []
     for collection in ("findings", "observations"):
         entries = current_observations(context) if collection == "observations" else context.get(collection, [])

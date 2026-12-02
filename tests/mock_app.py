@@ -24,11 +24,30 @@ from exit_task import PATTERNS
 class MockClient:
     def create(self, **options):
         findings, observations = [], []
+        stage, focus = "unknown", "overview"
         for part in options["input"][0]["content"]:
             text = part.get("text", "")
+            if text.startswith("上一轮已识别的上下文"):
+                previous = json.loads(text.split("\n", 1)[1])
+                stage = previous.get("订阅阶段", "unknown")
+                focus = previous.get("本轮重点", "overview")
             match = re.match(r"材料 (T1|F\d+)：\n", text)
             if match:
                 source, text = match[1], text[match.end():]
+                if source == "T1":
+                    # Limited fixture intent recognition for free UI demonstrations.
+                    if re.search(r"还没开通|准备开通|开通前|订阅前", text):
+                        stage = "before"
+                    elif re.search(r"已经订阅|已经开通|我在用|正在使用", text):
+                        stage = "active"
+                    elif re.search(r"我想(?:取消|关闭)|已经关闭|结果页|关闭后的权益", text):
+                        stage = "exit"
+                    if re.search(r"多少钱|费用|按.{0,4}月算", text):
+                        focus = "cost"
+                    elif re.search(r"怎么(?:取消|关闭)|提前多久|取消后|关闭后", text):
+                        focus = "cancel"
+                    elif re.search(r"下一次|下次|下期|续费", text):
+                        focus = "renewal"
                 clauses = list(read_clauses([(source, text)]))
                 for field in FIELDS:
                     for value, citations in extract(field, clauses).items():
@@ -41,11 +60,16 @@ class MockClient:
                         for _, clause in clauses:
                             if re.search(PATTERNS[value], clause):
                                 observations.append({"source_id": source, "field": field, "value": value, "quote": clause, "location": ""})
+                for _, clause in clauses:
+                    date = re.search(r"\d{4}年\d{1,2}月\d{1,2}日", clause)
+                    if date and re.search(r"(?:下次|下一次|下期).{0,8}(?:扣费|扣款|续费)", clause):
+                        observations.append({"source_id": source, "field": "next_billing_at", "value": date[0],
+                                             "quote": clause, "location": ""})
             if part["type"] == "input_image":
                 # Intentionally fixed, visibly labelled demonstration; does not claim model accuracy.
                 observations.append({"source_id": "F1", "field": "renewal_state", "value": "closed",
                                      "quote": "自动续费已关闭", "location": "模拟结果，非真实读图"})
-        payload = {"plan": {"same_subscription": True, "focus": "cancel"}, "findings": findings,
+        payload = {"plan": {"same_subscription": True, "stage": stage, "focus": focus}, "findings": findings,
                    "observations": observations, "cautions": []}
         return {"status": "completed", "output": [{"type": "message", "content": [{"type": "output_text", "text": json.dumps(payload)}]}]}
 

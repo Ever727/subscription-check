@@ -22,13 +22,23 @@ REQUEST_TAIL = re.compile(
     r"[,，]\s*(?:(?:请)?(?:帮我|给我)?(?:计算|测算|算)(?:一下)?(?:费用|总费用|总价|成本)"
     r"|总共多少钱|可以吗|行吗|好吗|谢谢)\s*[？?]?$"
 )
+# A calculation request can follow a short account-state or cost-check preface.
+# Match only complete, known prefaces rather than splitting arbitrary commas:
+# conditions, negations and alternative durations must still block acceptance.
+REQUEST_PREFACE = re.compile(
+    r"^(?:(?:我)?(?:(?:还)?(?:没|未)(?:有)?(?:开通|订阅)|(?:已经|已)(?:开通|订阅)(?:了)?)"
+    r"|(?:我)?(?:想|希望)?(?:先)?(?:核对|了解|看|看看)(?:订阅)?(?:的)?(?:费用|总费用|总价|成本))"
+    r"\s*[,，]\s*"
+)
 QUOTED = re.compile(r'```.*?(?:```|$)|~~~.*?(?:~~~|$)|`[^`\n]*`|“[^”]*(?:”|$)|「[^」]*(?:」|$)|『[^』]*(?:』|$)|"[^"]*(?:"|$)', re.S)
-MATERIAL_HEADING = re.compile(r"^(?:以下|这是)?(?:材料|条款|页面(?:文字|原文)?|原文|引用|转述)(?:如下|写着)?\s*[:：]")
+MATERIAL_HEADING = re.compile(r"^(?:以下|这是)?(?:材料|(?:模拟)?(?:订阅)?条款|页面(?:文字|原文)?|原文|引用|转述)(?:如下|写着)?\s*[:：]")
 REQUEST_HEADING = re.compile(r"^(?:我的请求|我的问题|用户请求|计算请求)\s*[:：]\s*")
 
 
 def requested_months(clause):
     clause = REQUEST_TAIL.sub("", unicodedata.normalize("NFKC", clause)).strip()
+    while REQUEST_PREFACE.match(clause):
+        clause = REQUEST_PREFACE.sub("", clause, count=1)
     for pattern in REQUESTS:
         match = pattern.fullmatch(clause)
         if match:

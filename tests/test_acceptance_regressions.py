@@ -157,6 +157,38 @@ class AcceptanceRegressionTest(unittest.TestCase):
                 result = submit(client_with(turn(months=6, duration_quote="按六个月算")), message)
                 self.assertIsNone(result.context["months"])
 
+    def test_duration_after_account_and_cost_prefaces_uses_the_requested_months(self):
+        request = "我还没开通，想先核对费用，计划用三个月"
+        message = "真实接口测试·模拟条款。" + request + "。\n\n模拟订阅条款：" + OFFER + TERMS
+        for plan in ({}, {"months": 3, "duration_quote": "计划用三个月"},
+                     {"months": 3, "duration_quote": request}):
+            with self.subTest(plan=plan):
+                result = submit(client_with(turn(*COMPLETE_TERMS, **plan)), message)
+                self.assertEqual(result.context["months"], 3)
+                self.assertTrue(result.answer["duration_explicit"])
+                self.assertEqual(result.answer["estimate"]["amount"], "51.00 元")
+        first = submit(client_with(turn(*COMPLETE_TERMS)), OFFER + TERMS + "\n按三个月算")
+        follow = submit(client_with(turn(same_subscription=True)),
+                        "我已经开通了，想先核对费用，按六个月算，谢谢。", previous=first.context)
+        self.assertEqual(follow.answer["estimate"]["amount"], "126.00 元")
+
+    def test_duration_prefaces_do_not_remove_qualifiers_or_material_boundaries(self):
+        request = "我还没开通，想先核对费用，计划用三个月"
+        for message in (
+            "如果" + request + "。", request + "，如果便宜的话。",
+            "我还没开通，不要按三个月算。", request + "，或者六个月。",
+            "我还没开通，朋友计划用三个月。", "我还没开通，计划用三个月吗？",
+            "“" + request + "。”", "> " + request + "。",
+            "模拟订阅条款：\n" + request + "。", "订阅条款：\n" + request + "。",
+        ):
+            with self.subTest(message=message):
+                result = submit(client_with(turn(months=3, duration_quote="计划用三个月")), message)
+                self.assertIsNone(result.context["months"])
+                self.assertFalse(result.answer["duration_explicit"])
+        message = "模拟订阅条款：\n" + request + "。\n我的请求：按六个月算。"
+        result = submit(client_with(turn()), message)
+        self.assertEqual(result.context["months"], 6)
+
     def test_terms_quotes_negations_and_hypotheses_are_not_use_intent(self):
         texts = ("最低订阅期限6个月。会员有效期3个月。", "不要按三个月算。",
                  "如果按三个月算。", "页面写着：按三个月算。", "页面原文：\n按三个月算。",

@@ -1,4 +1,5 @@
 import { setupModels } from "/models.js";
+import { editImage, previewDialog } from "/privacy.js";
 
 const form = document.querySelector("#composer");
 const message = document.querySelector("#message");
@@ -18,7 +19,8 @@ const historyStatus = document.querySelector("#history-status");
 const draft = [];
 const filesByTurn = new Map();
 const pendingChats = new Set();
-let active = { id: "", turn: 0, load: null };
+let active = { id: "", turn: 0, revision: 0, saved: false, load: null };
+let preparingFiles = false;
 let historyVersion = 0;
 let config;
 const modelControls = setupModels(post, () => {
@@ -39,16 +41,20 @@ function errorMessage(text) {
 }
 
 function conversationBusy() {
-  return Boolean(active.load) || pendingChats.has(active.id);
+  return preparingFiles || Boolean(active.load) || pendingChats.has(active.id);
 }
 
 function updateComposer() {
   const busy = conversationBusy();
   send.disabled = busy || (!message.value.trim() && !draft.length);
-  send.textContent = pendingChats.has(active.id) ? "分析中…" : "发送";
+  send.textContent = pendingChats.has(active.id) ? "处理中…" : "预览并发送";
   attach.disabled = busy;
   message.readOnly = busy;
   modelControls.disable(busy);
+  for (const field of document.querySelectorAll("#task-inputs input, #task-inputs select")) field.disabled = busy;
+  document.querySelector("#delete-chat").hidden = !active.saved;
+  document.querySelector("#delete-chat").disabled = busy;
+  for (const button of document.querySelectorAll("[data-review-turn]")) button.disabled = busy || Number(button.dataset.reviewTurn) !== active.turn;
 }
 
 function externalLink(label, href) {
@@ -95,20 +101,49 @@ function renderDraft() {
       message.focus();
     });
     tile.append(remove);
+    if (item.kind === "image") {
+      const edit = element("button", "继续遮盖", "quiet");
+      edit.type = "button";
+      edit.disabled = conversationBusy();
+      edit.addEventListener("click", async () => {
+        const view = active;
+        view.fileEdit = new AbortController();
+        preparingFiles = true;
+        updateComposer();
+        try {
+          const file = await editImage(item.file, view.fileEdit.signal);
+          if (file && active === view) {
+            if (file.size > config.max_file_bytes) throw new Error("处理后的图片超过 8 MB，请先缩小图片。");
+            const total = draft.reduce((bytes, attachment) => bytes + (attachment === item ? file.size : attachment.file.size), 0);
+            if (total > config.max_total_bytes) throw new Error("处理后的附件合计超过 20 MB，请先缩小图片。");
+            URL.revokeObjectURL(item.url);
+            Object.assign(item, { file, name: file.name, suffix: ".png", url: URL.createObjectURL(file) });
+          }
+        } catch (error) { if (active === view) errorMessage(error.message); }
+        finally { preparingFiles = false; renderDraft(); updateComposer(); }
+      });
+      tile.append(edit);
+    }
     return tile;
   }));
 }
 
-function addFiles(files) {
+async function addFiles(files) {
   if (conversationBusy()) return;
   if (!config) {
     errorMessage("暂时无法读取附件设置，请刷新页面后重试。");
     return;
   }
+  files = Array.from(files);
+  const view = active;
+  view.fileEdit = new AbortController();
+  preparingFiles = true;
+  updateComposer();
   let issue = "";
   let bytes = draft.reduce((total, item) => total + item.file.size, 0);
-  for (const file of files) {
-    const suffix = file.name.match(/\.[^.]+$/)?.[0].toLowerCase() || "";
+  for (let file of files) {
+    if (active !== view) break;
+    let suffix = file.name.match(/\.[^.]+$/)?.[0].toLowerCase() || "";
     const format = config.file_types[suffix];
     if (!format) {
       issue ||= "支持 PNG、JPG、WebP、PDF、DOCX、TXT 和 Markdown。";
@@ -117,12 +152,23 @@ function addFiles(files) {
     } else if (!file.size || file.size > config.max_file_bytes || bytes + file.size > config.max_total_bytes) {
       issue ||= "请添加有效文件。单个文件最多 8 MB，合计最多 20 MB。";
     } else {
-      const blob = new Blob([file], { type: format.mime });
+      try {
+        if (format.kind === "image") {
+          file = await editImage(file, view.fileEdit.signal);
+          if (active !== view) break;
+          if (!file) continue;
+          suffix = ".png";
+        }
+        file = new File([file], "attachment-" + (draft.length + 1) + suffix, { type: config.file_types[suffix].mime });
+        if (file.size > config.max_file_bytes || bytes + file.size > config.max_total_bytes) throw new Error("处理后的图片过大，请先缩小图片再添加。");
+      } catch (error) { issue ||= error.message; continue; }
+      const blob = new Blob([file], { type: config.file_types[suffix].mime });
       draft.push({ file, name: file.name, suffix, kind: format.kind, url: URL.createObjectURL(blob) });
       bytes += file.size;
     }
   }
-  errorMessage(issue);
+  preparingFiles = false;
+  if (active === view) errorMessage(issue);
   renderDraft();
   updateComposer();
 }
@@ -195,7 +241,11 @@ function openConversation(id, navigate = true) {
   if (navigate && id && id === active.id) return;
   if (navigate && id !== locationConversation()) history.pushState(null, "", conversationURL(id));
   active.load?.abort();
-  active = { id, turn: 0, load: null };
+  active.preview?.abort();
+  active.fileEdit?.abort();
+  active = { id, turn: 0, revision: 0, saved: false, load: null };
+  for (const field of document.querySelectorAll("#task-inputs input")) field.value = "";
+  document.querySelector("#update-kind").value = "supplement";
   clearDraft();
   filesByTurn.clear();
   thread.replaceChildren();
@@ -221,15 +271,18 @@ async function restoreConversation(view) {
   updateComposer();
   renderDraft();
   try {
-    const { turns } = await jsonRequest("/api/conversations/" + view.id, { signal: controller.signal });
+    const snapshot = await jsonRequest("/api/conversations/" + view.id, { signal: controller.signal });
+    const { turns } = snapshot;
     if (active !== view || view.load !== controller) return;
     filesByTurn.clear();
     thread.replaceChildren();
     welcome.hidden = true;
+    view.turn = turns.at(-1)?.number || 0;
+    view.revision = snapshot.revision;
+    view.saved = snapshot.saved;
     let last;
     for (const saved of turns) last = appendSavedTurn(saved, view.id);
-    view.turn = turns[turns.length - 1].number;
-    last.assistant.scrollIntoView({ block: "start" });
+    last?.assistant.scrollIntoView({ block: "start" });
   } catch (error) {
     if (active !== view || view.load !== controller) return;
     welcome.hidden = Boolean(thread.children.length);
@@ -275,7 +328,9 @@ async function loadSetup() {
 function quoteBlock(source) {
   const block = element("blockquote");
   const byline = element("div", "", "source");
-  byline.append(element("span", [source.source, source.method, source.location].filter(Boolean).join(" · ")));
+  const provenance = { user_confirmed: "用户已核对", user_selected: "用户选定的适用依据", user_correction: "用户更正（待核对）", post_operation_material: "本次操作后材料" };
+  byline.append(element("span", [source.source, source.method, source.location,
+    source.original_provenance === "user_correction" ? "来自用户更正" : "", provenance[source.provenance]].filter(Boolean).join(" · ")));
   if (source.url) byline.append(externalLink("打开网页", source.url));
   const index = /^F\d+$/.test(source.source_id || "") ? Number(source.source_id.slice(1)) - 1 : -1;
   const item = filesByTurn.get(source.turn)?.[index];
@@ -368,36 +423,6 @@ function post(path, payload) {
   });
 }
 
-function reviewBlock(body, id, number) {
-  const block = element("div", "", "notice");
-  const checkbox = element("input");
-  checkbox.type = "checkbox";
-  const label = element("label");
-  label.append(checkbox, "我已对照原文，核实下面标记的条款");
-  const confirm = element("button", "确认并查看费用", "primary");
-  confirm.type = "button";
-  confirm.disabled = true;
-  const status = element("p", "", "error");
-  status.setAttribute("role", "alert");
-  checkbox.addEventListener("change", () => { confirm.disabled = !checkbox.checked; });
-  confirm.addEventListener("click", async () => {
-    confirm.disabled = true;
-    checkbox.disabled = true;
-    status.textContent = "";
-    try {
-      const answer = await post("/api/confirm", { conversation_id: id, turn: number, confirmed: checkbox.checked });
-      if (body.isConnected) renderAnswer(body, answer, id, number);
-    } catch (error) {
-      status.textContent = error.message;
-    } finally {
-      checkbox.disabled = false;
-      confirm.disabled = !checkbox.checked;
-    }
-  });
-  block.append(element("h3", "对照原文后查看费用"), label, confirm, status);
-  return block;
-}
-
 function estimateBlock(data) {
   const estimate = data.estimate;
   const block = element("div", "", "estimate");
@@ -435,18 +460,121 @@ function questionsBlock(data) {
 function renderAnswer(body, data, id, number) {
   const nodes = [];
   if (data.service) nodes.push(element("p", data.service, "hint"));
-  if (data.estimate) nodes.push(estimateBlock(data));
-  else if (data.needs_review) nodes.push(reviewBlock(body, id, number));
+  if (data.scope_notice) nodes.push(element("p", data.scope_notice, "notice"));
+  if (data.material_notice) nodes.push(element("p", data.material_notice, "notice"));
+  if (data.task) {
+    const task = element("section", "", "task-report");
+    task.append(element("h2", "退出与结果核对"), element("p", data.task.goal));
+    const scope = data.task.scope;
+    task.append(element("p", "适用范围：" + [scope.service || "服务待确认", scope.channel || "渠道待确认", scope.plan || "套餐待确认"].join(" · "), "hint"));
+    const cards = element("div", "", "task-cards");
+    for (const item of data.task.items) {
+      const card = element("section", "", "task-card");
+      const flags = { unknown: "尚未核实", review: "请对照材料核对", conflict: "依据存在差异", found: "已有材料依据" };
+      card.append(element("h3", item.label), element("span", flags[item.status], "status-" + item.status));
+      for (const value of item.values) {
+        card.append(element("p", value.text));
+        const sources = element("details");
+        sources.open = item.status === "conflict" || item.status === "review";
+        sources.append(element("summary", "查看依据"));
+        for (const source of value.sources) sources.append(quoteBlock(source));
+        card.append(sources);
+      }
+      if (item.question) card.append(element("p", item.question, "hint"));
+      cards.append(card);
+    }
+    task.append(cards, element("p", data.task.notice, "hint"));
+    nodes.push(task);
+  }
+  if (data.estimate) {
+    const cost = element("details");
+    cost.append(element("summary", "查看从首期开始的费用示例"), estimateBlock(data));
+    nodes.push(cost);
+  } else if (data.cost_questions?.length) {
+    const pendingCost = element("details");
+    pendingCost.append(element("summary", "费用测算仍需哪些条件"));
+    const list = element("ul");
+    for (const question of data.cost_questions) list.append(element("li", question));
+    pendingCost.append(list);
+    nodes.push(pendingCost);
+  }
   if (data.search) nodes.push(webBlock(data.search));
   const facts = factsList(data.facts);
-  if (facts.children.length) nodes.push(facts);
+  if (facts.children.length) {
+    const terms = element("details");
+    terms.append(element("summary", "套餐续费规则与费用条款"), facts);
+    nodes.push(terms);
+  }
   if (data.questions.length) nodes.push(questionsBlock(data));
   for (const caution of data.cautions || []) {
     const details = element("details", "", "caution");
     details.append(element("summary", caution.message), quoteBlock(caution.evidence));
+    details.append(element("p", "影响：" + (caution.affects || ["cost"]).map(value => value === "cost" ? "费用测算" : "付款义务判断").join("、") + "。其他结论分别核对。", "hint"));
+    if (caution.id) details.append(reviewButton(body, id, number, caution.id, "dismiss_risk", "已核对：此条件不适用"));
     nodes.push(details);
   }
+  if (data.reviews?.length) {
+    const section = element("section", "", "notice");
+    section.append(element("h3", "逐项核对或更正"), element("p", "选择前请对照以上新旧依据，并确认属于同一服务、购买渠道及本次任务。旧依据会保留在记录中。", "hint"));
+    for (const review of data.reviews) {
+      const row = element("div", "", "review-item");
+      row.append(element("p", review.label + "：" + review.value), quoteBlock(review.evidence));
+      row.append(reviewButton(body, id, number, review.evidence_id, review.replace ? "replace" : "confirm", review.replace ? "本项以这条依据为准" : "已对照原材料核对"));
+      section.append(row);
+    }
+    nodes.push(section);
+  }
+  if (new URLSearchParams(location.search).get("diagnostics") === "1") {
+    const diagnostic = element("details");
+    diagnostic.append(element("summary", "验收诊断（无完整请求或密钥）"), element("pre", JSON.stringify(data.diagnostics || [], null, 2), "preview-text"));
+    nodes.push(diagnostic);
+  }
+  if (data.review_history?.length) {
+    const audit = element("details");
+    audit.append(element("summary", "查看核对与更正记录"));
+    for (const record of data.review_history) {
+      const entry = element("div", "", "review-item");
+      entry.append(element("p", { user_resolved_risk: "用户确认该风险不适用", user_selected_applicable_evidence: "用户选定适用依据，旧依据已归档", user_confirmed: "用户核对识别结果" }[record.action] || "核对记录"));
+      if (record.record) entry.append(quoteBlock(record.record.evidence));
+      if (record.selected_record) entry.append(element("p", "选定／核对的依据：", "hint"), quoteBlock(record.selected_record[2]));
+      for (const old of record.superseded || []) entry.append(element("p", "此前依据（不再用于当前判断）：", "hint"), quoteBlock(old[2]));
+      audit.append(entry);
+    }
+    nodes.push(audit);
+  }
   body.replaceChildren(...nodes);
+}
+
+function reviewButton(body, id, number, evidenceId, action, label) {
+  const button = element("button", label, "secondary");
+  button.type = "button";
+  button.dataset.reviewTurn = String(number);
+  button.disabled = id !== active.id || number !== active.turn;
+  button.addEventListener("click", async () => {
+    if (conversationBusy() || active.id !== id || number !== active.turn) return;
+    const question = action === "dismiss_risk" ? "确认已检查适用条件，且这项风险不适用于当前订阅？这会影响费用判断。"
+      : action === "replace" ? "确认这条依据属于同一服务、购买渠道和本次任务，并已核对原文？选定后将替换本项其他依据，旧记录仍保留。"
+      : "确认这条依据属于同一服务、购买渠道和本次任务，并已对照原材料核对？这只表示你认可识别结果，系统没有独立验证账户。";
+    if (!window.confirm(question)) return;
+    pendingChats.add(id);
+    updateComposer();
+    renderDraft();
+    try {
+      const result = await post("/api/confirm", { conversation_id: id, turn: number, revision: active.revision,
+        confirmed: true, decisions: [{ evidence_id: evidenceId, action }] });
+      if (active.id === id) { active.revision = result.revision; await restoreConversation(active); }
+    } catch (error) {
+      if (active.id === id) {
+        const current = active;
+        if (error.status === 409) await restoreConversation(current);
+        if (active === current) errorMessage(error.message);
+      }
+    } finally {
+      pendingChats.delete(id);
+      if (active.id === id) { updateComposer(); renderDraft(); }
+    }
+  });
+  return button;
 }
 
 function appendTurn(text, files, modelLabel) {
@@ -495,8 +623,10 @@ form.addEventListener("submit", async (event) => {
   pendingChats.add(id);
   const text = message.value;
   const files = [...draft];
+  const updateKind = document.querySelector("#update-kind").value;
+  const scope = Object.fromEntries(["service", "channel", "plan"].map(key => [key, document.querySelector("#scope-" + key).value.trim()]));
   const turn = appendTurn(text, files, model.label);
-  const pending = element("p", "正在读取材料，必要时会查找公开条款…");
+  const pending = element("p", "正在本机准备发送预览…");
   pending.dataset.pending = "";
   turn.body.append(pending);
   turn.assistant.scrollIntoView({ block: "nearest" });
@@ -504,14 +634,33 @@ form.addEventListener("submit", async (event) => {
   renderDraft();
   try {
     const attachments = await Promise.all(files.map(encodeAttachment));
-    const saved = await post("/api/chat", {
-      conversation_id: id, after_turn: view.turn, message: text, attachments, consent: true, model_id: model.id,
+    if (active !== view) return;
+    const preview = await post("/api/preview", {
+      conversation_id: id, after_turn: view.turn, revision: view.revision, message: text, attachments, model_id: model.id,
+      update_kind: updateKind, scope,
     });
+    if (active !== view) {
+      await post("/api/preview/cancel", { preview_id: preview.preview_id });
+      return;
+    }
+    view.preview = new AbortController();
+    if (!await previewDialog(preview, view.preview.signal) || active !== view) {
+      await post("/api/preview/cancel", { preview_id: preview.preview_id });
+      turn.user.remove(); turn.assistant.remove();
+      if (active === view) welcome.hidden = Boolean(thread.children.length);
+      return;
+    }
+    pending.textContent = "正在核对你已确认发送的材料…";
+    const saved = await post("/api/chat", { preview_id: preview.preview_id, consent: true, model_id: model.id });
     if (active === view) {
       clearDraft();
       turn.user.remove();
       turn.assistant.remove();
       view.turn = saved.number;
+      view.revision = saved.revision;
+      view.saved = saved.saved;
+      document.querySelector("#update-kind").value = "supplement";
+      for (const field of document.querySelectorAll("#task-inputs input")) field.value = "";
       appendSavedTurn(saved, id).assistant.scrollIntoView({ block: "start" });
     } else if (active.id === id) {
       await restoreConversation(active);
@@ -571,6 +720,23 @@ message.addEventListener("keydown", (event) => {
   }
 });
 document.querySelector("#new-chat").addEventListener("click", () => openConversation(""));
+document.querySelector("#delete-chat").addEventListener("click", async () => {
+  if (conversationBusy()) return;
+  const view = active;
+  if (!window.confirm("删除这段会话、附件和上下文？删除后无法恢复。")) return;
+  pendingChats.add(view.id);
+  updateComposer();
+  try {
+    await post("/api/conversations/delete", { conversation_id: view.id, revision: view.revision });
+    if (active === view) openConversation("");
+    loadHistory();
+  } catch (error) {
+    if (active === view) errorMessage(error.message);
+  } finally {
+    pendingChats.delete(view.id);
+    updateComposer();
+  }
+});
 historyToggle.addEventListener("click", () => expandHistory(historyToggle.getAttribute("aria-expanded") === "false"));
 window.addEventListener("popstate", () => openConversation(locationConversation(), false));
 window.addEventListener("focus", loadHistory);

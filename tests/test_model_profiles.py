@@ -6,10 +6,14 @@ import unittest
 import zipfile
 from pathlib import Path
 from unittest.mock import Mock, patch
+from urllib.error import URLError
 
+import app
 from chat_agent import analyze_chat
+from conversations import ConversationStore
 from model_api import ModelError, connect, test_connection as probe_connection
 from model_profiles import ENV_ID, OPENAI_BASE, ProfileStore
+from sessions import Sessions
 from test_agent import COMPLETE_TERMS, OFFER, TERMS, client_with, extracted, finding, turn, upload
 from test_chat import cited_excerpt
 
@@ -108,6 +112,33 @@ class ProfileTest(unittest.TestCase):
         with patch("model_api.build_opener", return_value=opener), self.assertRaises(ModelError):
             probe_connection(self.store.build(profile(protocol="chat")))
 
+    def test_truncated_chat_keeps_usage_and_safe_stop_reason_without_response_text(self):
+        reply = {"choices": [{"finish_reason": "length", "message": {"content": " ", "reasoning_content": "not-for-logs"}}],
+                 "usage": {"prompt_tokens": 2000, "completion_tokens": 6000, "total_tokens": 8000,
+                           "completion_tokens_details": {"reasoning_tokens": 5900}}}
+        opener = opener_with(reply)
+        with patch("model_api.build_opener", return_value=opener):
+            client = connect(self.store.build(profile(protocol="chat")))
+            with self.assertRaisesRegex(ModelError, "截断"):
+                client.create(input=[])
+        self.assertEqual(client.last_usage["completion_tokens"], 6000)
+        self.assertEqual(client.last_response_meta, {"finish_reason": "length", "content_state": "blank", "reasoning_tokens": 5900})
+        self.assertNotIn("not-for-logs", json.dumps(client.last_response_meta))
+        opener.open.side_effect = URLError("connection failed")
+        with self.assertRaises(ModelError):
+            client.create(input=[])
+        self.assertEqual(client.last_usage, {})
+        self.assertEqual(client.last_response_meta, {})
+
+    def test_explicit_chat_reasoning_is_sent_with_the_output_limit(self):
+        opener = opener_with({"choices": [{"finish_reason": "stop", "message": {"content": "{}"}}]})
+        with patch("model_api.build_opener", return_value=opener):
+            client = connect(self.store.build(profile(protocol="chat", reasoning="low", max_tokens=12000)))
+            client.create(input=[], max_output_tokens=12000)
+        body = json.loads(opener.open.call_args.args[0].data)
+        self.assertEqual(body["max_tokens"], 12000)
+        self.assertEqual(body["reasoning_effort"], "low")
+
     def test_chat_completions_analyzes_word_text_using_selected_model(self):
         saved = self.store.save(profile(protocol="chat", model="specific-model", json_mode="schema"))
         document = io.BytesIO()
@@ -125,7 +156,7 @@ class ProfileTest(unittest.TestCase):
         self.assertIn("首月 1 元", body["messages"][-1]["content"])
         self.assertEqual(result["facts"][0]["values"][0]["sources"][0]["source"], "条款.docx")
 
-    def test_web_tool_can_use_a_separate_endpoint_from_analysis(self):
+    def test_web_tool_can_use_a_separate_model(self):
         url = "https://example.org/terms"
         quote = "关闭后下一期不再扣费。"
         primary = client_with(turn(*COMPLETE_TERMS), extracted(finding("after_cancel", "false", quote, "W1")))
@@ -135,6 +166,36 @@ class ProfileTest(unittest.TestCase):
         self.assertTrue(all("tools" not in call.kwargs for call in primary.create.call_args_list))
         self.assertIn("tools", web.create.call_args.kwargs)
         self.assertEqual(result["search"]["status"], "complete")
+
+    def test_preview_binds_web_recipient_and_saves_cited_results(self):
+        primary_id = self.store.save(profile(protocol="chat"))["selected_id"]
+        web_id = self.store.save(profile(model="search-model", web=True, base_url="https://search.example.org/v1"))["selected_id"]
+        self.store.set_web({"id": web_id})
+        history = ConversationStore(self.path.parent / "history.sqlite3")
+        history.initialize()
+        sessions = Sessions(history)
+        url = "https://example.org/terms"
+        quote = "订阅首月 9 元。"
+        primary = client_with(turn(), extracted(finding("first_price", "900", quote, "W1")))
+        web = client_with(cited_excerpt(quote, url))
+        connections = []
+
+        def connection_client(connection):
+            connections.append(connection.profile.endpoint)
+            return primary if connection.profile.id == primary_id else web
+
+        with patch("app.PROFILES", self.store), patch("app.SESSIONS", sessions), patch("app.connect", side_effect=connection_client):
+            preview = app.preview_request({
+                "conversation_id": "f" * 32, "after_turn": 0, "revision": 0,
+                "message": url, "model_id": primary_id,
+            })
+            self.assertEqual(preview["web_recipient"], "https://search.example.org/v1/responses")
+            self.store.save(profile(id=web_id, model="changed", web=True, base_url="https://changed.example.org/v1"))
+            sent = app.chat_request({"preview_id": preview["preview_id"], "consent": True, "model_id": primary_id})
+        self.assertEqual(connections, ["https://example.org/v1/chat/completions", "https://search.example.org/v1/responses"])
+        self.assertEqual(sent["answer"]["search"]["status"], "complete")
+        self.assertTrue(sent["saved"])
+        self.assertEqual(history.read("f" * 32)["turns"][0]["answer"], sent["answer"])
 
 
 if __name__ == "__main__":

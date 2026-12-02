@@ -29,8 +29,8 @@
   </aside>
   <main class="chat-width">
     <section id="welcome" class="welcome">
-      <h1>订阅前，先看清条件</h1>
-      <p>贴条款或链接，发截图或文件，也可以直接问我一项订阅。</p>
+      <h1>订阅前后，把条件看清楚</h1>
+      <p>贴条款或链接，发截图或文件，也可以直接问我一项订阅。核对费用、续费和取消后的权益。</p>
       <div id="examples" class="examples" aria-label="可试用的问题"></div>
     </section>
     <p id="thread-status" class="thread-status hint" role="status" hidden></p>
@@ -38,11 +38,32 @@
   </main>
   <footer class="composer-wrap">
     <div class="chat-width">
+      <div class="session-actions">
+        <button id="delete-chat" type="button" class="quiet" hidden>删除本机历史</button>
+      </div>
       <form id="composer" class="composer" autocomplete="off">
+        <div id="task-inputs">
+          <label>这次提交的是
+            <select id="update-kind">
+              <option value="supplement">条款或补充材料</option>
+              <option value="correction">更正之前的识别</option>
+              <option value="result">本次操作后的结果页面</option>
+              <option value="new_task">另一项订阅</option>
+            </select>
+          </label>
+          <details>
+            <summary>服务、购买渠道与套餐（可补充）</summary>
+            <div class="scope-inputs">
+              <label>服务<input id="scope-service" maxlength="80" placeholder="例如：示例视频" /></label>
+              <label>购买渠道<input id="scope-channel" maxlength="80" placeholder="例如：官网、App Store" /></label>
+              <label>套餐<input id="scope-plan" maxlength="80" placeholder="例如：连续包月" /></label>
+            </div>
+          </details>
+        </div>
         <ul id="draft-files" class="draft-files" aria-label="准备发送的附件" hidden></ul>
         <label for="message" class="sr-only">输入订阅材料或问题</label>
         <textarea id="message" rows="3" maxlength="24000" spellcheck="false"
-          placeholder="粘贴条款或链接，或者说「帮我查这个会员怎么续费」"></textarea>
+          placeholder="粘贴条款或链接，添加截图或文件，也可以说「帮我查这个会员怎么续费」。"></textarea>
         <div class="composer-actions">
           <div class="attach-actions">
             <button id="attach" type="button" class="secondary">添加附件</button>
@@ -52,7 +73,7 @@
             </select>
           </div>
           <input id="files" type="file" multiple accept=".png,.jpg,.jpeg,.webp,.pdf,.docx,.txt,.md" hidden>
-          <button id="send" type="submit" class="primary" aria-label="发送并分析" disabled>发送</button>
+          <button id="send" type="submit" class="primary" aria-label="预览并发送" disabled>预览并发送</button>
         </div>
         <p id="form-error" class="error" role="alert" hidden></p>
       </form>
@@ -132,7 +153,7 @@
               <div class="model-flags wide-field">
                 <label><input name="images" type="checkbox">图片输入</label>
                 <label><input name="pdf" type="checkbox">PDF 输入</label>
-                <label id="web-flag"><input name="web" type="checkbox">支持网页工具</label>
+                <label id="web-flag" hidden><input name="web" type="checkbox">支持网页工具</label>
               </div>
             </div>
           </details>

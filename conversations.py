@@ -1,4 +1,4 @@
-"""Persist local conversations, their evidence, and the original attachments."""
+"""Persist conversations, evidence, and the submitted attachments."""
 
 import json
 import re
@@ -173,24 +173,57 @@ class ConversationStore:
             raise HistoryError(404, "找不到这个附件。")
         return row["name"], FILE_TYPES[PurePath(row["name"]).suffix.lower()][1], row["content"]
 
-    def confirm(self, identifier, number):
+    def snapshot(self, identifier):
+        """A transactional snapshot for the memory/session boundary."""
+        with self.connection() as db:
+            db.execute("BEGIN")
+            row = db.execute("SELECT context, last_turn FROM conversations WHERE id = ?", (identifier,)).fetchone()
+            if row is None:
+                raise HistoryError(404, "会话不存在或临时会话已清除，请新建会话。")
+            context = json.loads(row["context"])
+            turns = []
+            for item in db.execute("SELECT * FROM turns WHERE conversation_id = ? ORDER BY number", (identifier,)):
+                turns.append({"number": item["number"], "message": item["message"], "model_label": item["model_label"],
+                              "answer": json.loads(item["answer"]), "pending_estimate": json.loads(item["pending_estimate"]) if item["pending_estimate"] else None,
+                              "files": []})
+            for item in db.execute("SELECT turn, name, content FROM attachments WHERE conversation_id = ? ORDER BY turn, position", (identifier,)):
+                turns[item["turn"] - 1]["files"].append((item["name"], item["content"]))
+            return {"context": context, "turns": turns, "revision": context.get("_revision", row["last_turn"])}
+
+    def revision(self, identifier):
+        with self.connection() as db:
+            row = db.execute("SELECT context, last_turn FROM conversations WHERE id = ?", (identifier,)).fetchone()
+        if row is None:
+            return None
+        return json.loads(row["context"]).get("_revision", row["last_turn"])
+
+    def write_snapshot(self, identifier, snapshot, expected_revision=None):
+        """Persist the complete snapshot after checking its stored revision."""
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
-            row = db.execute(
-                "SELECT answer, pending_estimate FROM turns WHERE conversation_id = ? AND number = ?",
-                (identifier, number),
-            ).fetchone()
-            if row is None:
-                raise HistoryError(404, "找不到需要核对的消息。")
-            answer = json.loads(row["answer"])
-            if row["pending_estimate"] is not None:
-                answer["estimate"] = json.loads(row["pending_estimate"])
-                answer.pop("needs_review")
-                for fact in answer["facts"]:
-                    if fact["status"] == "review":
-                        fact["status"] = "confirmed"
-                db.execute(
-                    "UPDATE turns SET answer = ?, pending_estimate = NULL WHERE conversation_id = ? AND number = ?",
-                    (json.dumps(answer), identifier, number),
-                )
-            return answer
+            row = db.execute("SELECT context, last_turn FROM conversations WHERE id = ?", (identifier,)).fetchone()
+            actual = json.loads(row["context"]).get("_revision", row["last_turn"]) if row else None
+            if actual != expected_revision:
+                raise HistoryError(409, CONVERSATION_CHANGED)
+            if row:
+                db.execute("DELETE FROM attachments WHERE conversation_id = ?", (identifier,))
+                db.execute("DELETE FROM turns WHERE conversation_id = ?", (identifier,))
+                db.execute("DELETE FROM conversations WHERE id = ?", (identifier,))
+            first = snapshot["turns"][0]
+            title = " ".join(first["message"].split()) or first["files"][0][0]
+            context = {**snapshot["context"], "_revision": snapshot["revision"]}
+            db.execute("INSERT INTO conversations VALUES (?, ?, ?, ?, ?)",
+                       (identifier, title[:64], time.time_ns(), len(snapshot["turns"]), json.dumps(context)))
+            for item in snapshot["turns"]:
+                db.execute("INSERT INTO turns VALUES (?, ?, ?, ?, ?, ?)",
+                           (identifier, item["number"], item["message"], item["model_label"], json.dumps(item["answer"]),
+                            json.dumps(item["pending_estimate"]) if item["pending_estimate"] is not None else None))
+                db.executemany("INSERT INTO attachments VALUES (?, ?, ?, ?, ?)",
+                               ((identifier, item["number"], position, name, raw)
+                                for position, (name, raw) in enumerate(item["files"], 1)))
+
+    def delete(self, identifier):
+        with self.connection() as db:
+            db.execute("DELETE FROM attachments WHERE conversation_id = ?", (identifier,))
+            db.execute("DELETE FROM turns WHERE conversation_id = ?", (identifier,))
+            db.execute("DELETE FROM conversations WHERE id = ?", (identifier,))

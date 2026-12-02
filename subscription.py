@@ -36,18 +36,19 @@ def display_cutoff(hours):
 FIELDS = {
     "first_price": ("首期价格", "请补充开通页上实际要支付的首期价格。", money, [
         (FIRST_PRICE + PRICE, price_in_cents),
+        (r"单月\s*(?:价格|价)?\s*" + PRICE, price_in_cents),
         (FIRST_PRICE + "免费", 0),
     ]),
     "renewal_price": ("续费价格", "请补充优惠结束后的续费价格。", money, [
         (RENEWAL_PRICE + r"(?:每月\s*)?" + PRICE, price_in_cents),
     ]),
     "cycle": ("计费周期", "请补充每次扣费覆盖多久。", str, [
-        (r"连续包月|按月(?:计费|扣费|续费)|次月起\s*每月|续费(?:价格|价)?\s*[:：为]?\s*每月|[\d元]\s*[/／]\s*月", "按月"),
+        (r"单月|连续包月|按月(?:计费|扣费|续费)|次月起\s*每月|续费(?:价格|价)?\s*[:：为]?\s*每月|[\d元]\s*[/／]\s*月", "按月"),
         (r"连续包年|按年(?:计费|扣费|续费)|每年(?:续费|扣费|扣款)|续费(?:价格|价)?\s*[:：为]?\s*每年|[\d元]\s*[/／]\s*年", "按年"),
         (r"连续包季|按季(?:度)?(?:计费|扣费|续费)|续费(?:价格|价)?\s*[:：为]?\s*每季|[\d元]\s*[/／]\s*季", "按季"),
         (r"连续包周|按周(?:计费|扣费|续费)|续费(?:价格|价)?\s*[:：为]?\s*每周|[\d元]\s*[/／]\s*周", "按周"),
     ]),
-    "auto_renewal": ("自动续费", "请补充方案到期后会自动扣费还是需要手动续费。",
+    "auto_renewal": ("套餐续费规则", "请补充方案到期后会自动扣费还是需要手动续费。",
         lambda value: "会自动续费" if value else "不会自动续费", [
         (r"(?:^|[，,：:]\s*|(?:套餐|方案)为)连续包(?:月|年|季|周)|(?:默认(?:开启)?|到期(?:后)?|期满(?:后)?|系统会)\s*自动(?:续费|扣费|扣款)", True),
         (r"(?:到期(?:后)?\s*)?(?:不(?:会)?自动续费|不(?:会)?自动扣费)|需(?:要)?手动续费|非自动续费", False),
@@ -178,6 +179,7 @@ def check_conditions(text_materials, months, extracted=(), cautions=(), *, examp
 
     questions = []
     for field, (result, _) in readings.items():
+        result["field"] = field
         if result["status"] in ("found", "review"):
             continue
         if field in optional and result["status"] == "missing":

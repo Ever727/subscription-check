@@ -17,6 +17,7 @@ from materials import MAX_TOTAL_SIZE
 from model_api import ModelError, connect, model_configured, test_connection
 from model_profiles import ENV_ID, ProfileStore
 from sessions import Sessions
+from web_tools import search_public_web
 
 
 WEB = Path(__file__).resolve().parent / "web"
@@ -42,13 +43,15 @@ HISTORY_FAILURE = "暂时无法读取或保存本机对话，请重试。"
 def preview_request(data):
     connection = PROFILES.resolve(data.get("model_id"))
     web_id = PROFILES.listing()["web_model_id"]
-    web_connection = PROFILES.resolve(web_id) if web_id else connection
+    web_connection = PROFILES.resolve(web_id) if web_id else None
     # Bind the public-query destination to the same preview the user approves.
     with SESSIONS.lock:
         preview = SESSIONS.preview(data, connection.profile)
         SESSIONS.previews[preview["preview_id"]]["web_connection"] = web_connection
-    if web_connection.profile.web:
-        preview.update(web_recipient=web_connection.profile.endpoint, web_model=web_connection.profile.model)
+    if web_connection is None:
+        preview.update(web_mode="builtin", web_recipient="Exa 搜索与目标网站")
+    else:
+        preview.update(web_mode="model", web_recipient=web_connection.profile.endpoint, web_model=web_connection.profile.model)
     return preview
 
 
@@ -59,13 +62,16 @@ def chat_request(data):
         client = connect(connection)
 
         def preview_web_client(_):
-            selected = draft.get("web_connection", connection)
+            selected = draft.get("web_connection")
+            if selected is None:
+                raise ModelError("网页工具配置已变更，请重新发送。")
             if not selected.profile.web:
                 raise ModelError("请在模型配置里为网页工具选择一个支持联网的 Responses 模型。")
             return client if selected == connection else connect(selected)
 
         turn = analyze_chat({**draft["payload"], "consent": True}, lambda: client, preview_web_client,
-                            previous=draft["previous"], prepared_content=draft["content"])
+                            previous=draft["previous"], prepared_content=draft["content"],
+                            web_search=search_public_web if draft.get("web_connection") is None else None)
         # Context separation must not reset the conversation's monotonically increasing turn number.
         number = len(draft["state"]["turns"]) + 1
         turn.answer["turn"] = number

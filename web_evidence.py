@@ -54,6 +54,21 @@ def public_links(message):
 def web_materials(search, turn):
     if search.get("status") != "complete":
         return []
+    # Built-in tools provide actual page text, never model-written search snippets.
+    if "pages" in search:
+        pages = search["pages"]
+        if not isinstance(pages, list):
+            return []
+        materials = []
+        for page in pages[:3]:
+            if not isinstance(page, dict) or not all(isinstance(page.get(key), str) for key in ("url", "title", "text")):
+                continue
+            links, _ = public_links(page["url"])
+            if not links or links[0] != page["url"] or not page["text"].strip():
+                continue
+            materials.append(Material(f"W{len(materials) + 1}", page["title"][:160] or page["url"], "web",
+                                      page["text"][:10000], url=page["url"], turn=turn))
+        return materials
     excerpts = {}
     for part in search["results"]:
         text = part["text"]

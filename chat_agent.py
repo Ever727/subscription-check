@@ -62,26 +62,35 @@ def conversation_stage(plan, active, kind, observations):
     return "unknown"
 
 
-def look_up(client, web_client, links, scope, focus, turn):
-    result = search_public_terms(web_client, scope["service"], scope["channel"], links=links, focus=FOCUS[focus])
+def look_up(client, web_client, links, scope, focus, turn, search_tool=None):
+    query = {"links": links, "focus": FOCUS[focus]}
+    result = (search_tool(scope["service"], scope["channel"], **query) if search_tool is not None
+              else search_public_terms(web_client, scope["service"], scope["channel"], **query))
     if links and result["status"] != "complete":
         result["message"] = "这次没读到可引用的公开条款。可以直接发页面文字、截图或协议。"
     materials = web_materials(result, turn)
     if not materials:
-        return result, [], []
+        return result, [], [], []
     try:
         extraction = extract_with_model(client, materials, {
             "服务": scope["service"], "渠道": scope["channel"], "套餐": scope["plan"],
             "指定网页": links, "重点": FOCUS[focus],
         })
         findings, cautions = review_extraction(extraction, materials, scope=scope)
+        # Public instructions can support a suggested path, never this user's account state.
+        entries = extraction.get("observations", [])
+        entries = [item for item in entries[:20] if isinstance(item, dict) and item.get("field") == "action"] if isinstance(entries, list) else []
+        actions = review_observations({"observations": entries[:1]}, materials, [])
+        for _, _, evidence in actions:
+            evidence["requires_review"] = True
     except ModelError:
         result["note"] = "已找到可查看的公开资料，请打开来源确认具体条款。"
-        return result, [], []
-    return result, findings, cautions
+        return result, [], [], []
+    return result, findings, cautions, actions
 
 
-def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None, *, previous=None, prepared_content=None):
+def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None, *, previous=None, prepared_content=None,
+                 web_search=None):
     if data.get("consent") is not True:
         raise ValueError("请先预览并确认要发送给模型的材料。")
     previous = previous or {}
@@ -120,10 +129,11 @@ def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None, 
     search = None
     if should_browse and (links or (search_requested and scope["service"])):
         try:
-            web_client = client if web_client_factory is None else web_client_factory(client)
-            search, more_findings, more_cautions = look_up(client, web_client, links, scope, focus, turn)
+            web_client = None if web_search is not None else client if web_client_factory is None else web_client_factory(client)
+            search, more_findings, more_cautions, web_actions = look_up(client, web_client, links, scope, focus, turn, web_search)
             current += more_findings
             cautions += more_cautions
+            observations += web_actions
         except (ValueError, ModelError) as error:
             search = {"status": "error", "message": str(error)}
     elif should_browse and saw_link:

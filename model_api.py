@@ -121,6 +121,18 @@ TURN_FORMAT = {
         "required": ["findings", "cautions", "plan", "observations"],
     },
 }
+WEB_FORMAT = {
+    **EXTRACTION_FORMAT,
+    "name": "public_subscription_evidence",
+    "schema": {
+        **EXTRACTION_FORMAT["schema"],
+        "properties": {
+            **EXTRACTION_FORMAT["schema"]["properties"],
+            "observations": records({**SOURCE_FIELDS, "field": {"type": "string", "enum": ["action"]}, "value": STRING}),
+        },
+        "required": ["findings", "cautions", "observations"],
+    },
+}
 
 
 class ModelError(RuntimeError):
@@ -426,7 +438,12 @@ def extract_with_model(client, materials, scope=None):
             "跨渠道或套餐的条款不能混为一谈。通用退订说明不能证明某个具体方案的价格、最低期或扣费状态。"
         )
         content.insert(0, {"type": "input_text", "text": "要核对的公开订阅范围：" + json.dumps(scope, ensure_ascii=False)})
-    return request_extraction(client, instructions, content, EXTRACTION_FORMAT)
+    instructions += (
+        "\n另填写 observations 数组，仅允许 field=action：将与查询范围匹配的公开操作指引原样复制到 value。"
+        "最多提取一条，value 不超过300字，并且必须是 quote 中的连续原文；保留适用设备、渠道等条件。"
+        "没有适用指引时填空数组。公开帮助页不是用户的账户页面，不能填账户续费状态、权益到期日或付款义务。"
+    )
+    return request_extraction(client, instructions, content, WEB_FORMAT)
 
 
 def turn_content(materials, previous):

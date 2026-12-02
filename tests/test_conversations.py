@@ -156,7 +156,7 @@ class ConversationTest(unittest.TestCase):
         profile = replace(PROFILE, web=True)
         url, quote = "https://example.org/terms", "订阅首月 9 元。"
         client = client_with(turn(), cited_excerpt(quote, url), extracted(finding("first_price", "900", quote, "W1")))
-        with patch("app.PROFILES.resolve", return_value=Connection(profile, "")), patch("app.PROFILES.listing", return_value={"web_model_id": ""}):
+        with patch("app.PROFILES.resolve", return_value=Connection(profile, "")), patch("app.PROFILES.listing", return_value={"web_model_id": profile.id}):
             preview = self.preview(message=url, update_kind="new_task")
             with patch("app.connect", return_value=client):
                 sent = app.chat_request({"preview_id": preview["preview_id"], "consent": True})

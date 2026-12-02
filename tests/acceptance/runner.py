@@ -27,7 +27,8 @@ OUTPUT = ROOT / "myworkspace" / "acceptance"
 IMAGE_ROOT = ROOT / "docs" / "acceptance" / "images"
 VERSION = 1
 CODE_FILES = ("app.py", "agent.py", "chat_agent.py", "duration.py", "exit_task.py", "materials.py",
-              "model_api.py", "model_profiles.py", "subscription.py", "task_types.py", "sessions.py", "conversations.py", "tests/__init__.py")
+              "model_api.py", "model_profiles.py", "subscription.py", "task_types.py", "sessions.py", "conversations.py",
+              "web_tools.py", "web_evidence.py", "tests/__init__.py")
 
 
 def digest(data):
@@ -387,7 +388,9 @@ def run_batch(cases, images, profile, directory, *, mode="offline", key="", limi
         history.initialize()
         sessions = Sessions(history)
         network_guard = patch.object(socket.socket, "connect", side_effect=AssertionError("offline network denied"))
-        with patch.multiple(app, HISTORY=history, SESSIONS=sessions, PROFILES=Profiles(connection)), patch.object(app, "connect", return_value=measured):
+        with patch.multiple(app, HISTORY=history, SESSIONS=sessions, PROFILES=Profiles(connection)), \
+                patch.object(app, "connect", return_value=measured), \
+                patch.object(app, "search_public_web", side_effect=ModelError("此材料验收批次不包含公开网页查询。")):
             if not live:
                 network_guard.start()
             try:

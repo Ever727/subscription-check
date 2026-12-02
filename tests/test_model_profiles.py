@@ -197,6 +197,38 @@ class ProfileTest(unittest.TestCase):
         self.assertTrue(sent["saved"])
         self.assertEqual(history.read("f" * 32)["turns"][0]["answer"], sent["answer"])
 
+    def test_default_web_tool_works_with_chat_and_is_bound_before_send(self):
+        identifier = self.store.save(profile(protocol="chat"))["selected_id"]
+        history = ConversationStore(self.path.parent / "history.sqlite3")
+        history.initialize()
+        sessions = Sessions(history)
+        url, quote = "https://example.org/terms", "订阅首月 9 元。"
+        page = {"url": url, "title": "公开订阅条款", "text": quote}
+        result = {"status": "complete", "pages": [page], "results": []}
+        client = client_with(turn(), extracted(finding("first_price", "900", quote, "W1")))
+        with patch("app.PROFILES", self.store), patch("app.SESSIONS", sessions), \
+                patch("app.connect", return_value=client) as connection, \
+                patch("app.search_public_web", return_value=result) as web:
+            preview = app.preview_request({"conversation_id": "e" * 32, "after_turn": 0, "revision": 0,
+                                           "message": url, "model_id": identifier})
+            self.assertEqual(preview["web_mode"], "builtin")
+            web.assert_not_called()
+            connection.assert_not_called()
+            # A later settings change cannot change the destination of this preview.
+            alternate = self.store.save(profile(model="search-model", web=True))["selected_id"]
+            self.store.set_web({"id": alternate})
+            sent = app.chat_request({"preview_id": preview["preview_id"], "consent": True, "model_id": identifier})
+        connection.assert_called_once()
+        web.assert_called_once()
+        self.assertEqual(web.call_args.kwargs["links"], [url])
+        self.assertEqual(client.create.call_count, 2)
+        self.assertTrue(all("tools" not in call.kwargs for call in client.create.call_args_list))
+        source = sent["answer"]["facts"][0]["values"][0]["sources"][0]
+        self.assertEqual(source["quote"], quote)
+        self.assertEqual(source["url"], url)
+        self.assertTrue(source["requires_review"])
+        self.assertEqual(history.read("e" * 32)["turns"][0]["answer"]["search"]["status"], "complete")
+
 
 if __name__ == "__main__":
     unittest.main()

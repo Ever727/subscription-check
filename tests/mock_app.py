@@ -87,6 +87,8 @@ def main():
         app.PROFILES.save({"label": "免费模拟 · 图片为固定示例", "model": "mock-no-network", "base_url": "http://127.0.0.1:8770/mock",
                            "auth": "none", "protocol": "chat", "images": True, "pdf": True})
         app.connect = lambda _: MockClient()
+        app.search_public_web = lambda *args, **kwargs: {"status": "no_sources", "results": [], "pages": [],
+                                                        "message": "免费模拟界面不访问公开网络。"}
         with app.LocalServer(("127.0.0.1", args.port), app.Handler) as server:
             print(f"Free mock UI: http://127.0.0.1:{server.server_port} (no external calls)", flush=True)
             try:

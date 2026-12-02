@@ -1,7 +1,7 @@
 import json
 import os
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from chat_agent import analyze_chat
 from model_api import ModelError
@@ -24,8 +24,9 @@ def cited_excerpt(quote, url):
     }
 
 
-def submit(client, message="", *, previous=None, **kwargs):
-    return analyze_chat({"message": message, "consent": True, **kwargs}, lambda: client, previous=previous)
+def submit(client, message="", *, previous=None, web_search=None, **kwargs):
+    return analyze_chat({"message": message, "consent": True, **kwargs}, lambda: client, previous=previous,
+                        web_search=web_search)
 
 
 class ChatTest(unittest.TestCase):
@@ -84,6 +85,43 @@ class ChatTest(unittest.TestCase):
         result = submit(client, "不要联网。参考 https://example.org/terms，示例音乐首月多少？").answer
         client.create.assert_called_once()
         self.assertNotIn("search", result)
+
+    def test_independent_search_receives_only_public_query_and_respects_offline(self):
+        web = Mock(return_value={"status": "no_sources", "results": [], "pages": []})
+        client = client_with(turn(search_requested=True, service="示例音乐", channel="App Store", focus="cancel"))
+        message = "帮我查示例音乐在 App Store 怎么取消。我的账号备注：private-account-note。"
+        submit(client, message, web_search=web)
+        self.assertEqual(web.call_args.args, ("示例音乐", "App Store"))
+        self.assertNotIn("private-account-note", repr(web.call_args))
+        client.create.assert_called_once()
+        web.reset_mock()
+        submit(client_with(turn(search_requested=True, service="示例音乐")),
+               "不要联网，参考 https://example.org/terms。示例音乐首月多少？", web_search=web)
+        web.assert_not_called()
+
+    def test_page_text_is_evidence_but_search_snippets_are_not(self):
+        from web_evidence import web_materials
+        result = {"status": "complete", "pages": [], "results": [{"text": "搜索摘要首月9元", "citations": []}]}
+        self.assertEqual(web_materials(result, 1), [])
+        result["pages"] = [{"url": "https://example.org/terms", "title": "真实页面", "text": "首月 12 元。"},
+                           {"url": "http://localhost/private", "title": "本机", "text": "不可引用"}]
+        materials = web_materials(result, 2)
+        self.assertEqual(len(materials), 1)
+        self.assertEqual(materials[0].content, "首月 12 元。")
+        self.assertEqual(materials[0].turn, 2)
+
+    def test_public_steps_are_cited_but_cannot_verify_the_users_account(self):
+        quote = "在 iPhone 上，打开设置，选择订阅，点击取消订阅。"
+        web = Mock(return_value={"status": "complete", "results": [], "pages": [{
+            "url": "https://example.org/help", "title": "官方帮助", "text": quote + "\n示例：自动续费已关闭。"}]})
+        client = client_with(turn(search_requested=True, service="示例视频", focus="cancel", stage="exit"),
+                             extracted(observations=[finding("action", quote, quote, "W1"),
+                                                     finding("renewal_state", "closed", "自动续费已关闭。", "W1")]))
+        answer = submit(client, "帮我查示例视频怎么取消", web_search=web).answer
+        items = {item["field"]: item for item in answer["task"]["items"]}
+        self.assertEqual(items["action"]["status"], "review")
+        self.assertEqual(items["action"]["values"][0]["sources"][0]["quote"], quote)
+        self.assertEqual(items["renewal_state"]["status"], "unknown")
 
     def test_link_that_is_not_public_is_not_sent_to_web_tool(self):
         client = client_with(turn())

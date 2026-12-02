@@ -95,7 +95,7 @@ export function setupModels(post, onChange) {
     syncPicker();
     renderProfiles();
     const webProfiles = profiles.filter((profile) => profile.web);
-    webPicker.replaceChildren(option("", "跟随对话所选模型"), ...webProfiles.map((profile) => option(profile.id, profile.label)));
+    webPicker.replaceChildren(option("", "内置网页搜索"), ...webProfiles.map((profile) => option(profile.id, profile.label)));
     webPicker.value = webProfiles.some((profile) => profile.id === webId) ? webId : "";
     onChange();
   }

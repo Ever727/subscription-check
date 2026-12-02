@@ -15,6 +15,11 @@ const historyToggle = document.querySelector("#history-toggle");
 const historyPanel = document.querySelector("#history-panel");
 const historyList = document.querySelector("#history-list");
 const historyStatus = document.querySelector("#history-status");
+const historyBackdrop = document.querySelector("#history-backdrop");
+const chatWorkspace = document.querySelector("#chat-workspace");
+const chatScroll = document.querySelector("#chat-scroll");
+const chatTitle = document.querySelector("#chat-title");
+const mobileLayout = window.matchMedia("(max-width: 740px)");
 
 const draft = [];
 const filesByTurn = new Map();
@@ -45,6 +50,8 @@ function conversationBusy() {
 }
 
 function updateComposer() {
+  message.style.height = "auto";
+  message.style.height = Math.min(message.scrollHeight, 180) + "px";
   const busy = conversationBusy();
   send.disabled = busy || (!message.value.trim() && !draft.length);
   send.textContent = pendingChats.has(active.id) ? "处理中…" : "预览并发送";
@@ -197,12 +204,24 @@ function locationConversation() {
   return /^[0-9a-f]{32}$/.test(id || "") ? id : "";
 }
 
-function expandHistory(expanded) {
-  historyPanel.dataset.open = expanded;
-  historyToggle.setAttribute("aria-expanded", expanded);
+function expandHistory(expanded, restoreFocus = false) {
+  expanded = mobileLayout.matches && expanded;
+  historyPanel.dataset.open = String(expanded);
+  historyToggle.setAttribute("aria-expanded", String(expanded));
+  historyToggle.setAttribute("aria-label", expanded ? "关闭会话列表" : "打开会话列表");
+  historyBackdrop.hidden = !expanded;
+  historyPanel.inert = mobileLayout.matches && !expanded;
+  if (mobileLayout.matches && !expanded) historyPanel.setAttribute("aria-hidden", "true");
+  else historyPanel.removeAttribute("aria-hidden");
+  chatWorkspace.inert = expanded;
+  if (expanded) document.querySelector("#new-chat").focus();
+  else if (restoreFocus) historyToggle.focus();
 }
 
 function markActiveConversation() {
+  const selected = Array.from(historyList.children).find(link => link.dataset.id === active.id);
+  chatTitle.textContent = selected?.textContent || (active.saved ? "订阅核对" : "新对话");
+  chatTitle.title = chatTitle.textContent;
   for (const link of historyList.children) {
     if (link.dataset.id === active.id) link.setAttribute("aria-current", "page");
     else link.removeAttribute("aria-current");
@@ -256,7 +275,7 @@ function openConversation(id, navigate = true) {
   if (id) {
     restoreConversation(active);
   } else {
-    window.scrollTo(0, 0);
+    chatScroll.scrollTo(0, 0);
     updateComposer();
     if (navigate) message.focus();
   }
@@ -759,6 +778,21 @@ document.querySelector("#delete-chat").addEventListener("click", async () => {
   }
 });
 historyToggle.addEventListener("click", () => expandHistory(historyToggle.getAttribute("aria-expanded") === "false"));
+for (const control of [document.querySelector("#history-close"), historyBackdrop]) {
+  control.addEventListener("click", () => expandHistory(false, true));
+}
+document.querySelector("#open-model-settings").addEventListener("click", () => expandHistory(false));
+mobileLayout.addEventListener("change", () => expandHistory(false));
+document.addEventListener("keydown", (event) => {
+  if (historyPanel.dataset.open !== "true" || document.querySelector("dialog[open]")) return;
+  if (event.key === "Escape") { event.preventDefault(); expandHistory(false, true); }
+  if (event.key === "Tab") {
+    const controls = Array.from(historyPanel.querySelectorAll("button:not(:disabled), a[href]")).filter(control => control.getClientRects().length);
+    const first = controls[0], last = controls.at(-1);
+    if (event.shiftKey && document.activeElement === first) { event.preventDefault(); last?.focus(); }
+    else if (!event.shiftKey && document.activeElement === last) { event.preventDefault(); first?.focus(); }
+  }
+});
 window.addEventListener("popstate", () => openConversation(locationConversation(), false));
 window.addEventListener("focus", loadHistory);
 

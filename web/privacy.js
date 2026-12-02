@@ -115,7 +115,8 @@ export function previewDialog(preview, signal) {
   dialog.append(node("h2", "确认这次发送的内容"));
   dialog.append(node("p", "接收方：" + preview.recipient), node("p", "模型：" + preview.model));
   if (preview.web_recipient) {
-    dialog.append(node("p", "网页查询服务：" + preview.web_recipient), node("p", "网页查询模型：" + preview.web_model));
+    dialog.append(node("p", "网页查询服务：" + preview.web_recipient));
+    if (preview.web_model) dialog.append(node("p", "网页查询模型：" + preview.web_model));
   }
   dialog.append(node("p", "会话内容和分析结果自动保存在这台电脑，可从历史会话继续或删除。", "hint"));
   dialog.append(node("p", "以下是本轮材料和会携带的历史摘要。公开链接和查询请求会使用网页工具，查询时发送相关公开链接、服务名称和购买渠道。", "hint"));

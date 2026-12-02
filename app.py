@@ -39,17 +39,17 @@ FILE_PATH = re.compile(rf"{HISTORY_PATH}/({ID_PATTERN})/({TURN_PATTERN})/([1-9][
 HISTORY_FAILURE = "暂时无法读取或保存本机对话，请重试。"
 
 
-def web_client(current):
-    configured = PROFILES.listing()["web_model_id"]
-    client = connect(PROFILES.resolve(configured)) if configured and configured != current.profile.id else current
-    if not client.profile.web:
-        raise ModelError("请在模型配置里为网页工具选择一个支持联网的 Responses 模型。")
-    return client
-
-
 def preview_request(data):
     connection = PROFILES.resolve(data.get("model_id"))
-    return SESSIONS.preview(data, connection.profile)
+    web_id = PROFILES.listing()["web_model_id"]
+    web_connection = PROFILES.resolve(web_id) if web_id else connection
+    # Bind the public-query destination to the same preview the user approves.
+    with SESSIONS.lock:
+        preview = SESSIONS.preview(data, connection.profile)
+        SESSIONS.previews[preview["preview_id"]]["web_connection"] = web_connection
+    if web_connection.profile.web:
+        preview.update(web_recipient=web_connection.profile.endpoint, web_model=web_connection.profile.model)
+    return preview
 
 
 def chat_request(data):
@@ -57,7 +57,14 @@ def chat_request(data):
     draft = SESSIONS.consume(data, connection.profile)
     try:
         client = connect(connection)
-        turn = analyze_chat({**draft["payload"], "consent": True}, lambda: client,
+
+        def preview_web_client(_):
+            selected = draft.get("web_connection", connection)
+            if not selected.profile.web:
+                raise ModelError("请在模型配置里为网页工具选择一个支持联网的 Responses 模型。")
+            return client if selected == connection else connect(selected)
+
+        turn = analyze_chat({**draft["payload"], "consent": True}, lambda: client, preview_web_client,
                             previous=draft["previous"], prepared_content=draft["content"])
         # Context separation must not reset the conversation's monotonically increasing turn number.
         number = len(draft["state"]["turns"]) + 1

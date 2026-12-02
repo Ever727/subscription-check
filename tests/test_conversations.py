@@ -12,7 +12,8 @@ from model_profiles import Profile, Connection
 from sessions import Sessions, SESSION_TTL, PREVIEW_TTL
 from model_api import ModelError, connect as connect_model
 from chat_agent import analyze_chat
-from test_agent import COMPLETE_TERMS, OFFER, PNG, TERMS, client_with, turn, upload
+from test_agent import COMPLETE_TERMS, OFFER, PNG, TERMS, client_with, extracted, finding, turn, upload
+from test_chat import cited_excerpt
 
 FIRST_CHAT = "a" * 32
 SECOND_CHAT = "b" * 32
@@ -51,14 +52,14 @@ class ConversationTest(unittest.TestCase):
             result = app.chat_request({"preview_id": preview["preview_id"], "consent": True, "model_id": PROFILE.id})
         return result, client
 
-    def test_default_temporary_and_exact_preview_content(self):
+    def test_preview_is_temporary_and_successful_turn_is_automatically_saved(self):
         preview = self.preview()
         self.assertEqual(self.store.list(), [])
         client = client_with(turn(*COMPLETE_TERMS))
         with patch("app.connect", return_value=client):
             result = app.chat_request({"preview_id": preview["preview_id"], "consent": True})
-        self.assertFalse(result["saved"])
-        self.assertEqual(self.store.list(), [])
+        self.assertTrue(result["saved"])
+        self.assertEqual([row["id"] for row in self.store.list()], [FIRST_CHAT])
         self.assertEqual(client.create.call_args.kwargs["input"][0]["content"], preview["content"])
         self.assertNotIn("context", result)
         self.assertNotIn("pending_estimate", result)
@@ -119,20 +120,23 @@ class ConversationTest(unittest.TestCase):
         with self.assertRaises(HistoryError):
             self.sessions.consume({"preview_id": before["preview_id"], "consent": True}, PROFILE)
 
-    def test_opt_in_save_and_restart_restore_files_and_context(self):
+    def test_automatic_save_survives_idle_time_and_restart_with_files_and_context(self):
         entries = [{**entry, "source_id": "F1"} for entry in COMPLETE_TERMS]
         result, _ = self.send(turn(*entries), message="", attachments=[upload("private-original-name.png", PNG)])
         self.assertTrue(result["answer"]["needs_review"])
         self.assertEqual(result["attachments"][0]["name"], "attachment-1.png")
-        saved = self.sessions.save({"conversation_id": FIRST_CHAT, "revision": result["revision"], "confirmed": True})
-        self.assertTrue(saved["saved"])
+        self.assertTrue(result["saved"])
+        self.now += SESSION_TTL * 3
+        self.sessions.reap()
+        self.assertTrue(self.sessions.read(FIRST_CHAT)["saved"])
+        self.assertIsNone(self.sessions.read(FIRST_CHAT)["expires_in"])
         reopened = Sessions(self.store)
         self.assertTrue(reopened.read(FIRST_CHAT)["saved"])
         self.assertEqual(reopened.attachment(FIRST_CHAT, 1, 1), ("attachment-1.png", "image/png", PNG))
         app.SESSIONS = reopened
         self.sessions = reopened
         decisions = [{"evidence_id": r["evidence_id"], "action": "confirm"} for r in result["answer"]["reviews"]]
-        reviewed = app.confirm_request({"conversation_id": FIRST_CHAT, "turn": 1, "revision": saved["revision"],
+        reviewed = app.confirm_request({"conversation_id": FIRST_CHAT, "turn": 1, "revision": result["revision"],
                                        "confirmed": True, "decisions": decisions})
         self.assertEqual(reviewed["answer"]["estimate"]["amount"], "1.00 元")
         follow, _ = self.send(turn(same_subscription=True, months=3, duration_quote="按三个月算", focus="cost"), message="按三个月算")
@@ -148,6 +152,27 @@ class ConversationTest(unittest.TestCase):
         result, _ = self.send(turn(), message="重试")
         self.assertEqual(result["number"], 2)
 
+    def test_review_preserves_public_web_citations_and_scope_notice(self):
+        profile = replace(PROFILE, web=True)
+        url, quote = "https://example.org/terms", "订阅首月 9 元。"
+        client = client_with(turn(), cited_excerpt(quote, url), extracted(finding("first_price", "900", quote, "W1")))
+        with patch("app.PROFILES.resolve", return_value=Connection(profile, "")), patch("app.PROFILES.listing", return_value={"web_model_id": ""}):
+            preview = self.preview(message=url, update_kind="new_task")
+            with patch("app.connect", return_value=client):
+                sent = app.chat_request({"preview_id": preview["preview_id"], "consent": True})
+        self.assertEqual(sent["answer"]["search"]["status"], "complete")
+        decisions = [{"evidence_id": item["evidence_id"], "action": "confirm"} for item in sent["answer"]["reviews"]]
+        self.assertTrue(decisions)
+        reviewed = app.confirm_request({
+            "conversation_id": FIRST_CHAT, "revision": sent["revision"], "turn": 1,
+            "confirmed": True, "decisions": decisions,
+        })
+        self.assertEqual(reviewed["answer"]["search"], sent["answer"]["search"])
+        self.assertEqual(reviewed["answer"]["scope_notice"], sent["answer"]["scope_notice"])
+        restored = Sessions(self.store).read(FIRST_CHAT)["turns"][0]["answer"]
+        self.assertEqual(restored["search"], sent["answer"]["search"])
+        self.assertEqual(restored["scope_notice"], sent["answer"]["scope_notice"])
+
     def test_isolation_and_scope_change_keep_source_turn_numbers(self):
         self.send(scope={"service": "示例", "channel": "官网"})
         other, _ = self.send(turn(), SECOND_CHAT, message="新任务")
@@ -156,7 +181,7 @@ class ConversationTest(unittest.TestCase):
         self.assertEqual(changed["number"], 2)
         self.assertTrue(all(s["turn"] == 2 for _, _, s in self.sessions.sessions[FIRST_CHAT]["context"]["findings"]))
         self.assertNotIn("已有依据", str(client.create.call_args.kwargs["input"]))
-        self.assertEqual(self.store.list(), [])
+        self.assertEqual({row["id"] for row in self.store.list()}, {FIRST_CHAT, SECOND_CHAT})
 
     def test_ended_or_expired_session_rejects_late_result(self):
         for mode in ("end", "expire"):
@@ -201,8 +226,8 @@ class ConversationTest(unittest.TestCase):
         with self.assertRaises(HistoryError):
             self.sessions.consume({"preview_id": preview["preview_id"], "consent": True}, PROFILE)
 
-    def test_temp_limit_never_promotes_to_disk(self):
-        with patch("sessions.MAX_SESSION_BYTES", 30):
+    def test_preview_limit_leaves_unsent_materials_out_of_history(self):
+        with patch("sessions.MAX_PREVIEW_BYTES", 30):
             with self.assertRaises(HistoryError) as raised:
                 self.preview()
         self.assertEqual(raised.exception.status, 413)
@@ -237,6 +262,37 @@ class ConversationTest(unittest.TestCase):
         state = next(item for item in follow["answer"]["task"]["items"] if item["field"] == "renewal_state")
         self.assertEqual(state["status"], "unknown")
 
+    def test_legacy_uppercase_attachment_can_be_opened(self):
+        initial = analyze_chat(
+            {"message": "旧截图", "attachments": [upload("旧截图.PNG", PNG)], "consent": True},
+            lambda: client_with(turn()),
+        )
+        self.store.append(FIRST_CHAT, initial, "旧版本")
+        self.assertEqual(self.sessions.attachment(FIRST_CHAT, 1, 1), ("旧截图.PNG", "image/png", PNG))
+
+    def test_legacy_pending_estimate_has_working_review_controls(self):
+        entries = [{**entry, "source_id": "F1"} for entry in COMPLETE_TERMS]
+        initial = analyze_chat(
+            {"attachments": [upload("旧截图.PNG", PNG)], "consent": True},
+            lambda: client_with(turn(*entries)),
+        )
+        for key in ("version", "observations", "task_id", "scope"):
+            initial.context.pop(key, None)
+        for _, _, evidence in initial.context["findings"]:
+            evidence.pop("id", None)
+        initial.answer.pop("task")
+        initial.answer.pop("reviews")
+        self.store.append(FIRST_CHAT, initial, "旧版本")
+        restored = self.sessions.read(FIRST_CHAT)
+        reviews = restored["turns"][0]["answer"]["reviews"]
+        self.assertTrue(reviews)
+        result = app.confirm_request({
+            "conversation_id": FIRST_CHAT, "revision": restored["revision"], "turn": 1, "confirmed": True,
+            "decisions": [{"evidence_id": item["evidence_id"], "action": "confirm"} for item in reviews],
+        })
+        self.assertEqual(result["answer"]["estimate"]["amount"], "1.00 元")
+        self.assertEqual(self.store.read(FIRST_CHAT)["turns"][0]["answer"], json.loads(json.dumps(result["answer"])))
+
     def test_snapshot_revision_prevents_stale_writer(self):
         sent, _ = self.send()
         self.sessions.save({"conversation_id": FIRST_CHAT, "revision": sent["revision"], "confirmed": True})
@@ -244,3 +300,19 @@ class ConversationTest(unittest.TestCase):
         self.send(turn(), message="下一轮")
         with self.assertRaises(HistoryError):
             self.store.write_snapshot(FIRST_CHAT, stale, stale["revision"])
+
+    def test_reopening_after_another_process_writes_recovers_latest_revision(self):
+        initial, _ = self.send()
+        other_process = Sessions(self.store)
+        self.assertEqual(other_process.read(FIRST_CHAT)["revision"], initial["revision"])
+        preview = other_process.preview({
+            "conversation_id": FIRST_CHAT, "after_turn": 1, "revision": initial["revision"], "message": "旧草稿",
+        }, PROFILE)
+        latest, _ = self.send(turn(), message="另一窗口的新消息")
+        self.assertEqual(other_process.read(FIRST_CHAT)["revision"], latest["revision"])
+        self.assertEqual(other_process.read(FIRST_CHAT)["turns"][-1]["message"], "另一窗口的新消息")
+        with self.assertRaises(HistoryError):
+            other_process.consume({"preview_id": preview["preview_id"], "consent": True}, PROFILE)
+        self.sessions.end({"conversation_id": FIRST_CHAT, "revision": latest["revision"]}, delete=True)
+        with self.assertRaises(HistoryError):
+            other_process.read(FIRST_CHAT)

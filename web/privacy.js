@@ -12,8 +12,9 @@ function button(label) {
   return result;
 }
 
-export async function editImage(file) {
+export async function editImage(file, signal) {
   const bitmap = await createImageBitmap(file);
+  if (signal?.aborted) { bitmap.close(); return null; }
   if (!bitmap.width || !bitmap.height || bitmap.width * bitmap.height > 40_000_000) {
     bitmap.close();
     throw new Error("图片过大，请先截取与订阅有关的页面。");
@@ -82,6 +83,7 @@ export async function editImage(file) {
   redraw();
   return new Promise((resolve, reject) => {
     let result = null;
+    const abort = () => dialog.close();
     cancel.addEventListener("click", () => dialog.close());
     accept.addEventListener("click", () => {
       accept.disabled = true;
@@ -91,7 +93,11 @@ export async function editImage(file) {
         dialog.close();
       }, "image/png");
     });
-    dialog.addEventListener("close", () => { bitmap.close(); dialog.remove(); resolve(result); }, { once: true });
+    dialog.addEventListener("close", () => {
+      signal?.removeEventListener("abort", abort);
+      bitmap.close(); dialog.remove(); resolve(result);
+    }, { once: true });
+    signal?.addEventListener("abort", abort, { once: true });
     dialog.showModal();
   });
 }
@@ -102,13 +108,17 @@ function blobURL(data) {
   return URL.createObjectURL(new Blob([bytes], { type: header.match(/^data:([^;]+)/)?.[1] || "application/octet-stream" }));
 }
 
-export function previewDialog(preview) {
+export function previewDialog(preview, signal) {
+  if (signal?.aborted) return Promise.resolve(false);
   const dialog = node("dialog", "", "privacy-dialog");
   const urls = [];
   dialog.append(node("h2", "确认这次发送的内容"));
   dialog.append(node("p", "接收方：" + preview.recipient), node("p", "模型：" + preview.model));
-  dialog.append(node("p", preview.saved ? "本次会话已开启本机保存，后续内容也会保存。" : "临时会话：本机不保存历史；空闲 60 分钟或结束会话后清除。", "notice"));
-  dialog.append(node("p", "以下包括本轮材料与会携带的历史摘要。只发送这些内容用于分析；不会自动搜索或打开材料里的链接。", "hint"));
+  if (preview.web_recipient) {
+    dialog.append(node("p", "网页查询服务：" + preview.web_recipient), node("p", "网页查询模型：" + preview.web_model));
+  }
+  dialog.append(node("p", "会话内容和分析结果自动保存在这台电脑，可从历史会话继续或删除。", "hint"));
+  dialog.append(node("p", "以下是本轮材料和会携带的历史摘要。公开链接和查询请求会使用网页工具，查询时发送相关公开链接、服务名称和购买渠道。", "hint"));
   const materials = node("div", "", "preview-materials");
   for (const part of preview.content) {
     if (part.type === "input_text") {
@@ -144,13 +154,16 @@ export function previewDialog(preview) {
   document.body.append(dialog);
   return new Promise(resolve => {
     let accepted = false;
+    const abort = () => dialog.close();
     back.addEventListener("click", () => dialog.close());
     send.addEventListener("click", () => { accepted = true; dialog.close(); });
     dialog.addEventListener("close", () => {
+      signal?.removeEventListener("abort", abort);
       urls.forEach(url => URL.revokeObjectURL(url));
       dialog.remove();
       resolve(accepted);
     }, { once: true });
+    signal?.addEventListener("abort", abort, { once: true });
     dialog.showModal();
   });
 }

@@ -52,10 +52,8 @@ function updateComposer() {
   message.readOnly = busy;
   modelControls.disable(busy);
   for (const field of document.querySelectorAll("#task-inputs input, #task-inputs select")) field.disabled = busy;
-  document.querySelector("#save-chat").disabled = busy || !active.turn || active.saved;
-  document.querySelector("#end-chat").disabled = !active.id;
   document.querySelector("#delete-chat").hidden = !active.saved;
-  document.querySelector("#storage-status").textContent = active.saved ? "本机已保存 · 当前会话后续内容也会保存" : "临时会话 · 空闲 60 分钟或结束后清除 · 累计最多 50 MiB";
+  document.querySelector("#delete-chat").disabled = busy;
   for (const button of document.querySelectorAll("[data-review-turn]")) button.disabled = busy || Number(button.dataset.reviewTurn) !== active.turn;
 }
 
@@ -108,16 +106,20 @@ function renderDraft() {
       edit.type = "button";
       edit.disabled = conversationBusy();
       edit.addEventListener("click", async () => {
+        const view = active;
+        view.fileEdit = new AbortController();
         preparingFiles = true;
         updateComposer();
         try {
-          const file = await editImage(item.file);
-          if (file) {
+          const file = await editImage(item.file, view.fileEdit.signal);
+          if (file && active === view) {
             if (file.size > config.max_file_bytes) throw new Error("处理后的图片超过 8 MB，请先缩小图片。");
+            const total = draft.reduce((bytes, attachment) => bytes + (attachment === item ? file.size : attachment.file.size), 0);
+            if (total > config.max_total_bytes) throw new Error("处理后的附件合计超过 20 MB，请先缩小图片。");
             URL.revokeObjectURL(item.url);
             Object.assign(item, { file, name: file.name, suffix: ".png", url: URL.createObjectURL(file) });
           }
-        } catch (error) { errorMessage(error.message); }
+        } catch (error) { if (active === view) errorMessage(error.message); }
         finally { preparingFiles = false; renderDraft(); updateComposer(); }
       });
       tile.append(edit);
@@ -133,11 +135,14 @@ async function addFiles(files) {
     return;
   }
   files = Array.from(files);
+  const view = active;
+  view.fileEdit = new AbortController();
   preparingFiles = true;
   updateComposer();
   let issue = "";
   let bytes = draft.reduce((total, item) => total + item.file.size, 0);
   for (let file of files) {
+    if (active !== view) break;
     let suffix = file.name.match(/\.[^.]+$/)?.[0].toLowerCase() || "";
     const format = config.file_types[suffix];
     if (!format) {
@@ -149,7 +154,8 @@ async function addFiles(files) {
     } else {
       try {
         if (format.kind === "image") {
-          file = await editImage(file);
+          file = await editImage(file, view.fileEdit.signal);
+          if (active !== view) break;
           if (!file) continue;
           suffix = ".png";
         }
@@ -162,7 +168,7 @@ async function addFiles(files) {
     }
   }
   preparingFiles = false;
-  errorMessage(issue);
+  if (active === view) errorMessage(issue);
   renderDraft();
   updateComposer();
 }
@@ -235,6 +241,8 @@ function openConversation(id, navigate = true) {
   if (navigate && id && id === active.id) return;
   if (navigate && id !== locationConversation()) history.pushState(null, "", conversationURL(id));
   active.load?.abort();
+  active.preview?.abort();
+  active.fileEdit?.abort();
   active = { id, turn: 0, revision: 0, saved: false, load: null };
   for (const field of document.querySelectorAll("#task-inputs input")) field.value = "";
   document.querySelector("#update-kind").value = "supplement";
@@ -272,12 +280,9 @@ async function restoreConversation(view) {
     view.turn = turns.at(-1)?.number || 0;
     view.revision = snapshot.revision;
     view.saved = snapshot.saved;
-    view.expiresAt = snapshot.expires_in === null ? null : Date.now() + snapshot.expires_in * 1000;
     let last;
     for (const saved of turns) last = appendSavedTurn(saved, view.id);
     last?.assistant.scrollIntoView({ block: "start" });
-    const scope = turns.at(-1)?.answer.task?.scope || {};
-    for (const key of ["service", "channel", "plan"]) document.querySelector("#scope-" + key).value = scope[key] || "";
   } catch (error) {
     if (active !== view || view.load !== controller) return;
     welcome.hidden = Boolean(thread.children.length);
@@ -546,16 +551,28 @@ function reviewButton(body, id, number, evidenceId, action, label) {
   button.dataset.reviewTurn = String(number);
   button.disabled = id !== active.id || number !== active.turn;
   button.addEventListener("click", async () => {
+    if (conversationBusy() || active.id !== id || number !== active.turn) return;
     const question = action === "dismiss_risk" ? "确认已检查适用条件，且这项风险不适用于当前订阅？这会影响费用判断。"
       : action === "replace" ? "确认这条依据属于同一服务、购买渠道和本次任务，并已核对原文？选定后将替换本项其他依据，旧记录仍保留。"
       : "确认这条依据属于同一服务、购买渠道和本次任务，并已对照原材料核对？这只表示你认可识别结果，系统没有独立验证账户。";
     if (!window.confirm(question)) return;
-    button.disabled = true;
+    pendingChats.add(id);
+    updateComposer();
+    renderDraft();
     try {
       const result = await post("/api/confirm", { conversation_id: id, turn: number, revision: active.revision,
         confirmed: true, decisions: [{ evidence_id: evidenceId, action }] });
       if (active.id === id) { active.revision = result.revision; await restoreConversation(active); }
-    } catch (error) { errorMessage(error.message); button.disabled = false; }
+    } catch (error) {
+      if (active.id === id) {
+        const current = active;
+        if (error.status === 409) await restoreConversation(current);
+        if (active === current) errorMessage(error.message);
+      }
+    } finally {
+      pendingChats.delete(id);
+      if (active.id === id) { updateComposer(); renderDraft(); }
+    }
   });
   return button;
 }
@@ -606,6 +623,8 @@ form.addEventListener("submit", async (event) => {
   pendingChats.add(id);
   const text = message.value;
   const files = [...draft];
+  const updateKind = document.querySelector("#update-kind").value;
+  const scope = Object.fromEntries(["service", "channel", "plan"].map(key => [key, document.querySelector("#scope-" + key).value.trim()]));
   const turn = appendTurn(text, files, model.label);
   const pending = element("p", "正在本机准备发送预览…");
   pending.dataset.pending = "";
@@ -615,16 +634,20 @@ form.addEventListener("submit", async (event) => {
   renderDraft();
   try {
     const attachments = await Promise.all(files.map(encodeAttachment));
+    if (active !== view) return;
     const preview = await post("/api/preview", {
       conversation_id: id, after_turn: view.turn, revision: view.revision, message: text, attachments, model_id: model.id,
-      update_kind: document.querySelector("#update-kind").value,
-      scope: Object.fromEntries(["service", "channel", "plan"].map(key => [key, document.querySelector("#scope-" + key).value.trim()])),
+      update_kind: updateKind, scope,
     });
-    view.expiresAt = Date.now() + 60 * 60 * 1000;
-    if (!await previewDialog(preview)) {
+    if (active !== view) {
+      await post("/api/preview/cancel", { preview_id: preview.preview_id });
+      return;
+    }
+    view.preview = new AbortController();
+    if (!await previewDialog(preview, view.preview.signal) || active !== view) {
       await post("/api/preview/cancel", { preview_id: preview.preview_id });
       turn.user.remove(); turn.assistant.remove();
-      welcome.hidden = Boolean(thread.children.length);
+      if (active === view) welcome.hidden = Boolean(thread.children.length);
       return;
     }
     pending.textContent = "正在核对你已确认发送的材料…";
@@ -636,8 +659,8 @@ form.addEventListener("submit", async (event) => {
       view.turn = saved.number;
       view.revision = saved.revision;
       view.saved = saved.saved;
-      view.expiresAt = Date.now() + 60 * 60 * 1000;
       document.querySelector("#update-kind").value = "supplement";
+      for (const field of document.querySelectorAll("#task-inputs input")) field.value = "";
       appendSavedTurn(saved, id).assistant.scrollIntoView({ block: "start" });
     } else if (active.id === id) {
       await restoreConversation(active);
@@ -697,33 +720,23 @@ message.addEventListener("keydown", (event) => {
   }
 });
 document.querySelector("#new-chat").addEventListener("click", () => openConversation(""));
-document.querySelector("#save-chat").addEventListener("click", async () => {
-  if (!window.confirm("保存本次会话？当前材料、核对结果，以及该会话之后的内容都会留在这台电脑。你可以随时按会话删除。")) return;
+document.querySelector("#delete-chat").addEventListener("click", async () => {
+  if (conversationBusy()) return;
   const view = active;
+  if (!window.confirm("删除这段会话、附件和上下文？删除后无法恢复。")) return;
+  pendingChats.add(view.id);
+  updateComposer();
   try {
-    const result = await post("/api/conversations/save", { conversation_id: view.id, revision: view.revision, confirmed: true });
-    if (active === view) { view.saved = true; view.revision = result.revision; updateComposer(); }
-    loadHistory();
-  } catch (error) { errorMessage(error.message); }
-});
-async function endConversation(remove) {
-  const view = active;
-  const wording = remove ? "删除本机保存的这段会话、附件和上下文？无法撤回已经发送给模型服务商的材料。" : view.saved ? "结束当前会话？已保存的本机历史仍保留。" : "结束并清除这段临时会话？未保存的材料和结果会清除。";
-  if (!window.confirm(wording)) return;
-  try {
-    await post(remove ? "/api/conversations/delete" : "/api/conversations/end", { conversation_id: view.id, revision: view.revision });
+    await post("/api/conversations/delete", { conversation_id: view.id, revision: view.revision });
     if (active === view) openConversation("");
     loadHistory();
-  } catch (error) { errorMessage(error.message); }
-}
-document.querySelector("#end-chat").addEventListener("click", () => endConversation(false));
-document.querySelector("#delete-chat").addEventListener("click", () => endConversation(true));
-setInterval(() => {
-  if (active.id && !active.saved && active.expiresAt && Date.now() >= active.expiresAt) {
-    openConversation("");
-    errorMessage("临时会话已因空闲 60 分钟清除，请新建会话。");
+  } catch (error) {
+    if (active === view) errorMessage(error.message);
+  } finally {
+    pendingChats.delete(view.id);
+    updateComposer();
   }
-}, 30_000);
+});
 historyToggle.addEventListener("click", () => expandHistory(historyToggle.getAttribute("aria-expanded") === "false"));
 window.addEventListener("popstate", () => openConversation(locationConversation(), false));
 window.addEventListener("focus", loadHistory);

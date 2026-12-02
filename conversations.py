@@ -1,4 +1,4 @@
-"""Persist opted-in conversations, evidence, and the submitted attachments."""
+"""Persist conversations, evidence, and the submitted attachments."""
 
 import json
 import re
@@ -190,8 +190,15 @@ class ConversationStore:
                 turns[item["turn"] - 1]["files"].append((item["name"], item["content"]))
             return {"context": context, "turns": turns, "revision": context.get("_revision", row["last_turn"])}
 
+    def revision(self, identifier):
+        with self.connection() as db:
+            row = db.execute("SELECT context, last_turn FROM conversations WHERE id = ?", (identifier,)).fetchone()
+        if row is None:
+            return None
+        return json.loads(row["context"]).get("_revision", row["last_turn"])
+
     def write_snapshot(self, identifier, snapshot, expected_revision=None):
-        """Persist only after opt-in, atomically checking the stored revision."""
+        """Persist the complete snapshot after checking its stored revision."""
         with self.connection() as db:
             db.execute("BEGIN IMMEDIATE")
             row = db.execute("SELECT context, last_turn FROM conversations WHERE id = ?", (identifier,)).fetchone()

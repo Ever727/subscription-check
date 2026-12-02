@@ -12,17 +12,25 @@ MONTH_NUMBERS.update({"二十" + (DIGITS[n - 20] if n > 20 else ""): n for n in 
 MONTH_NUMBERS["两"] = 2
 COUNT = r"(?P<count>[0-9零一二两三四五六七八九十]+)\s*(?:个)?月"
 REQUESTS = [
-    re.compile(r"(?:请)?(?:帮我|给我)?\s*按\s*" + COUNT + r"(?:的)?(?:费用)?(?:示例)?(?:来)?(?:计算|测算|算)(?:一下)?(?:费用|总价|成本)?"),
+    re.compile(r"(?:请)?(?:帮我|给我)?\s*按\s*" + COUNT + r"(?:的)?(?:费用)?(?:示例)?(?:来)?(?:计算|测算|算)(?:一下)?(?:费用|总费用|总价|成本)?"),
+    re.compile(r"(?:请)?(?:帮我|给我)?(?:计算|测算|算)(?:一下)?\s*" + COUNT + r"(?:的)?(?:费用|总费用|总价|成本)"),
     re.compile(r"(?:我)?(?:只)?(?:想|打算|计划)(?:要)?(?:使用|用|订阅)\s*" + COUNT),
 ]
+# Only strip an unambiguous follow-on calculation request or courtesy.
+# Conditions, negations and alternative durations must remain part of the clause.
+REQUEST_TAIL = re.compile(
+    r"[,，]\s*(?:(?:请)?(?:帮我|给我)?(?:计算|测算|算)(?:一下)?(?:费用|总费用|总价|成本)"
+    r"|总共多少钱|可以吗|行吗|好吗|谢谢)\s*[？?]?$"
+)
 QUOTED = re.compile(r'```.*?(?:```|$)|~~~.*?(?:~~~|$)|`[^`\n]*`|“[^”]*(?:”|$)|「[^」]*(?:」|$)|『[^』]*(?:』|$)|"[^"]*(?:"|$)', re.S)
 MATERIAL_HEADING = re.compile(r"^(?:以下|这是)?(?:材料|条款|页面(?:文字|原文)?|原文|引用|转述)(?:如下|写着)?\s*[:：]")
 REQUEST_HEADING = re.compile(r"^(?:我的请求|我的问题|用户请求|计算请求)\s*[:：]\s*")
 
 
 def requested_months(clause):
+    clause = REQUEST_TAIL.sub("", unicodedata.normalize("NFKC", clause)).strip()
     for pattern in REQUESTS:
-        match = pattern.fullmatch(unicodedata.normalize("NFKC", clause))
+        match = pattern.fullmatch(clause)
         if match:
             return MONTH_NUMBERS.get(match["count"])
     return None

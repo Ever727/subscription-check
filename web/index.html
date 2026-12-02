@@ -29,9 +29,8 @@
   </aside>
   <main class="chat-width">
     <section id="welcome" class="welcome">
-      <h1>关闭续费前后，把结果看清楚</h1>
-      <p>提交条款与页面，核对续费状态、本期权益和付款义务。操作由你完成，之后可再发结果页面核对。</p>
-      <p class="hint">只分析你提交的材料，不自动搜索或打开链接。截图先在浏览器遮盖，发送前可检查全部外发内容。</p>
+      <h1>订阅前后，把条件看清楚</h1>
+      <p>贴条款或链接，发截图或文件，也可以直接问我一项订阅。核对费用、续费和取消后的权益。</p>
       <div id="examples" class="examples" aria-label="可试用的问题"></div>
     </section>
     <p id="thread-status" class="thread-status hint" role="status" hidden></p>
@@ -40,9 +39,6 @@
   <footer class="composer-wrap">
     <div class="chat-width">
       <div class="session-actions">
-        <p id="storage-status" class="hint">临时会话 · 默认不保存历史</p>
-        <button id="save-chat" type="button" class="quiet" disabled>保存本次会话</button>
-        <button id="end-chat" type="button" class="quiet" disabled>结束会话</button>
         <button id="delete-chat" type="button" class="quiet" hidden>删除本机历史</button>
       </div>
       <form id="composer" class="composer" autocomplete="off">
@@ -67,7 +63,7 @@
         <ul id="draft-files" class="draft-files" aria-label="准备发送的附件" hidden></ul>
         <label for="message" class="sr-only">输入订阅材料或问题</label>
         <textarea id="message" rows="3" maxlength="24000" spellcheck="false"
-          placeholder="粘贴适用条款，或添加截图；说明你想核对什么，也可以补充和更正上一轮。"></textarea>
+          placeholder="粘贴条款或链接，添加截图或文件，也可以说「帮我查这个会员怎么续费」。"></textarea>
         <div class="composer-actions">
           <div class="attach-actions">
             <button id="attach" type="button" class="secondary">添加附件</button>
@@ -157,7 +153,7 @@
               <div class="model-flags wide-field">
                 <label><input name="images" type="checkbox">图片输入</label>
                 <label><input name="pdf" type="checkbox">PDF 输入</label>
-                <label id="web-flag" hidden><input name="web" type="checkbox">支持网页工具（本轮不使用）</label>
+                <label id="web-flag" hidden><input name="web" type="checkbox">支持网页工具</label>
               </div>
             </div>
           </details>
@@ -170,7 +166,7 @@
         <p id="model-status" class="model-status" role="status" hidden></p>
       </form>
     </div>
-    <div class="web-model-settings" hidden>
+    <div class="web-model-settings">
       <label for="web-model">网页工具模型</label>
       <select id="web-model"><option value="">跟随对话所选模型</option></select>
       <p id="web-model-status" class="hint" role="status" hidden></p>

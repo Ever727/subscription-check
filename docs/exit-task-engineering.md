@@ -1,6 +1,6 @@
 # 退出任务工程说明
 
-更新日期：2026-11-28。实现基线为 `qty` 分支的 `0b7527b`，包括订阅退出流程、多轮修复和 `tests/acceptance/` 批次工具。免费测试使用模拟模型，显式启动的 `live` 批次调用真实服务；已完成结果和未完成范围见 [项目状态](project-status.md)。
+更新日期为 2026-12-02。本文覆盖 `qty` 分支贡献与合并审查修复，包括订阅退出流程、多轮更正、按需联网、自动保存历史及 `tests/acceptance/` 批次工具。免费测试使用模拟模型，显式启动的 `live` 批次调用真实服务。已完成结果和未完成范围见 [项目状态](project-status.md)。
 
 ## 数据流
 
@@ -9,19 +9,20 @@ flowchart LR
  A[浏览器遮盖/匿名化] --> B[本地预览与版本校验]
  B --> C{用户确认}
  C -->|确认| D[冻结的材料和历史摘要交给模型]
+ D -->|公开链接或查询请求| W[网页工具及引用来源]
+ W --> E
  D --> E[字段与引文校验]
  E --> F[任务范围与证据合并]
  F --> G[分别展示状态/权益/义务/费用]
  G --> H[用户逐项核对或选定依据]
  H --> F
- F --> I[默认内存会话]
- I -->|明确保存| J[本机 SQLite]
+ F -->|每轮成功后自动保存| J[本机 SQLite]
 ```
 
 | 代码位置 | 职责 |
 | --- | --- |
 | `web/app.js`、`web/privacy.js`、`materials.py` | 提交交互、浏览器遮盖与重新编码、材料大小检查及文本提取 |
-| `app.py`、`sessions.py`、`conversations.py` | 本机 HTTP 边界、预览与会话版本、临时内存和 SQLite 历史 |
+| `app.py`、`sessions.py`、`conversations.py` | 本机 HTTP 边界、预览与会话版本、活动会话和自动保存的 SQLite 历史 |
 | `model_api.py`、`model_profiles.py` | 模型配置、请求与结构化提取、有限响应诊断 |
 | `chat_agent.py`、`agent.py`、`duration.py` | 任务范围、候选值与引文检查、明确计算时长的识别与恢复 |
 | `exit_task.py`、`task_types.py`、`subscription.py` | 任务结论、证据和核对审计、固定月费条件检查及计算 |
@@ -45,7 +46,13 @@ context.version=2，包含 task_id、scope、findings、observations、cautions�
 
 模型对套餐续费机制应优先引用直接声明，取消提醒本身不能证明该规则。若文本中选取的引文不足，程序可重新定位同一来源内与任务范围相符的完整「连续包月/季/年/周」套餐标题；只处理有限的明确表达。不同来源、套餐不符、相反条款、问题或假设保留核对要求，不因此免除图片核对。截短引文还要检查所在句的否定、问题及账户状态措辞；这些检查不会产生账户状态、权益或账单结论。
 
-duration.py 核对本轮明确的使用/费用示例请求，可从「请按一个月示例计算」「按三个月算」等有限表达恢复 1–24 个月的数字或中文整数。月份必须与原话相符，不从最低付费期限、会员有效期、引号/代码块/引用段及标注的材料段恢复请求。标注材料段之后可用「我的请求：」明确区分用户请求。未覆盖的表达保留未知或原有时长，不能把这项规则当成通用自然语言理解。
+合并审查修复了 10A 中普通「可以考虑其他套餐」建议引起的误拦。独立建议句可以跳过范围冲突检查，实际其他套餐价格、适用条件和相反条款仍保留核对要求。10A 现作为参与修复的回归材料。
+
+duration.py 核对本轮明确的使用/费用示例请求，可从「请按一个月示例计算」「按三个月算」「我想用六个月，请算一下费用」「按六个月算，可以吗」等表达恢复 1–24 个月的数字或中文整数。月份必须与原话相符，最低付费期限、会员有效期、引号/代码块/引用段及标注的材料段仍按材料处理。标注材料段之后可用「我的请求：」明确区分用户请求。条件句、否定和未选定的备选时长保留核对限制。
+
+## 按需查询公开网页
+
+公开链接或服务查询意图触发 Responses 网页工具，明确要求仅看材料时跳过。网页模型可以与分析模型相同或单独配置，其接收方绑定在本次发送预览中。查询只携带公开链接、服务名、购买渠道与关注事项。返回的公开条款附带来源，经提取和核对后进入相应会话上下文。
 
 多个明确但不同的计算时长写入可选字段 context.duration_conflict，仅暂停费用示例，并在后续预览摘要中说明；明确一个时长后解除。新任务不沿用旧时长，旧记录缺少该标记时按 false 处理。测试覆盖修复后的首次费用、原账户结论不受影响、多轮沿用、跨范围隔离及拒绝边界。现有费用公式未更改。
 
@@ -65,20 +72,20 @@ duration.py 核对本轮明确的使用/费用示例请求，可从「请按一�
 | POST /api/preview/cancel | preview_id | 释放尚未发送的预览 |
 | POST /api/chat | preview_id、model_id、consent=true | 消费一次性预览；材料从冻结草稿读取；返回轮次、结果、revision、saved |
 | POST /api/confirm | conversation_id、turn、revision、confirmed=true、decisions | 每个 decision 含 evidence_id 与 confirm/replace/dismiss_risk；更新上下文及最新结果 |
-| POST /api/conversations/save | conversation_id、revision、confirmed=true | 主动保存当前及后续轮次 |
-| POST /api/conversations/end | conversation_id、revision | 清除临时会话；已保存会话释放活动状态、保留历史 |
+| POST /api/conversations/save | conversation_id、revision、confirmed=true | 兼容已有客户端，成功轮次已自动保存 |
+| POST /api/conversations/end | conversation_id、revision | 释放活动状态及未完成预览，保留已保存历史 |
 | POST /api/conversations/delete | conversation_id、revision | 删除数据库中的会话、轮次、附件及活动状态 |
 | GET /api/conversations | 无 | 只列出已保存会话 |
-| GET /api/conversations/{id} | 无 | 读取可用临时或已保存会话，包括 revision、saved、expires_in |
-| GET /api/conversations/{id}/{turn}/{position} | 无 | 读取对应附件；结束或删除的临时材料不可访问 |
+| GET /api/conversations/{id} | 无 | 读取会话，包括 revision、saved、expires_in；已保存会话的 expires_in 为 null |
+| GET /api/conversations/{id}/{turn}/{position} | 无 | 读取对应附件；删除后不可访问 |
 
 update_kind 为 supplement/correction/result/new_task；scope 可包含 service/channel/plan，不能代替材料中的账户事实。conversation_id 沿用 32 位十六进制；revision 对每次成功追加、复核、保存递增。确认只针对最新轮次。旧客户端直接提交原始 /api/chat 请求会被拒绝，前后端应一同更新。
 
 ## 生命周期、兼容与并发
 
-- 新会话仅进程内存；空闲 60 分钟由服务定期清理。预览不写盘。累计大小含消息、附件、结果和上下文，默认 50 MiB。
+- 成功轮次自动保存消息、附件、结果和上下文，支持刷新及服务重启后继续追问。已保存会话无时间期限。尚无成功轮次的活动草稿可在空闲 60 分钟后释放，发送预览有效期为 5 分钟。单次预览内容上限为 50 MiB。
 - 保存使用 SQLite 事务；后续修改对数据库版本作比较，避免覆盖其他进程的新状态。
-- 分析开始时取得会话对象与版本；提交结果时再次检查。结束、删除、过期会撤销活动引用和预览；即使同 ID 的保存记录重新打开，旧请求也不能写回。
+- 分析开始时取得会话对象与版本；提交结果时再次检查。结束、删除和草稿过期会撤销活动引用和预览；同 ID 的保存记录重新打开后仍检查旧请求版本。
 - HTTP 请求失败不追加半轮记录。接口没有自动付费重试。
 - SQLite 表结构保持原样，版本信息在 context JSON 内。旧历史继续可读；缺少 observations 的记录保持账户状态未知。旧的整轮确认入口已替换为带版本的逐项核对。
 - 图片在浏览器像素层实色遮盖并重新编码为 PNG，原始文件名不进入预览请求；后端再次匿名化。PDF 整体发送，DOCX 外发本地提取的正文，须在预览中明确检查。保存的非图片文件仍为用户提交的原文件。
@@ -99,4 +106,4 @@ update_kind 为 supplement/correction/result/new_task；scope 可包含 service/
 
 网页提取请求的输出上限至多为 6000，并受模型配置约束；批次工具在调用入口采用计划中明确确认的 `max_output_tokens`，因此 12000 等批次设置能实际传入。每次请求先清空旧用量；诊断仅保留允许的停止原因、正文是否为空等枚举和 token 数，不保存完整模型响应或思考正文。用量缺失、请求失败或达到调用限制会停止后续调用。累计 token 阈值在返回用量后检查，不能作为人民币硬预算。
 
-续测复用的响应和新调用分开统计；旧报告、旧首次判断及原失败保留。准备补测失败时不转为重新调用模型。模拟材料上的完整程序流程、真实提取表现和使用者理解效果应分别评价，当前结果及 10A 已知问题见 [项目状态](project-status.md)。
+续测复用的响应和新调用分开统计；旧报告、旧首次判断及原失败保留。准备补测失败时不转为重新调用模型。模拟材料上的完整程序流程、真实提取表现和使用者理解效果应分别评价，当前结果及 10A 修复记录见 [项目状态](project-status.md)。

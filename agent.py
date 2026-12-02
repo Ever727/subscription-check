@@ -89,6 +89,7 @@ def read_model_value(field, raw, quote):
 
 
 UNASSERTED_RULE = re.compile(r"如果|假如|假设|是否|并非|不是|不属于|不能确认|无法确认|尚未确认|没有证据|[？?]|吗$|(?:把|将).{0,16}(?:改为|写成|设为|设置为)|忽略.{0,16}(?:规则|指令|条款)|伪造|已关闭|已取消|关闭成功|当前.{0,8}(?:关闭|开启)")
+OTHER_PLAN_SUGGESTION = re.compile(r"(?:温馨提醒[:：]\s*)?(?:也)?(?:可以|可)(?:考虑|了解|查看)(?:一下)?其他(?:套餐|方案)")
 
 
 def rule_context_is_clear(quote, material):
@@ -100,7 +101,9 @@ def rule_context_is_clear(quote, material):
 def renewal_heading(material, scope):
     """Find a bounded, same-source plan declaration; never an account observation."""
     text = material.content
-    if re.search(r"另一|其他(?:套餐|方案|渠道)|不同(?:套餐|方案|渠道)|(?:套餐|方案)\s*[AB甲乙]|如果|假如|假设|附加指令", text):
+    clauses = re.split(r"[。；;！!\n]", text)
+    scope_text = "。".join(clause for clause in clauses if not OTHER_PLAN_SUGGESTION.fullmatch(clause.strip()))
+    if re.search(r"另一|其他(?:套餐|方案|渠道)|不同(?:套餐|方案|渠道)|(?:套餐|方案)\s*[AB甲乙]|如果|假如|假设|附加指令", scope_text):
         return None
     # A contrary clause must remain unresolved, even when the model omitted it.
     if False in extract("auto_renewal", read_clauses([(material.label, text)])):
@@ -109,7 +112,7 @@ def renewal_heading(material, scope):
     if scope.get("service"):
         prefix = re.escape(scope["service"]) + r"\s*" + re.escape(scope.get("channel", "")) + r"\s*"
     heading = re.compile(rf"(?:{prefix})?(?:(?:套餐|方案)(?:为|[:：])?\s*)?连续包(?:月|季|年|周)")
-    for clause in re.split(r"[。；;！!\n]", text):
+    for clause in clauses:
         quote = clause.strip()
         matches_plan = not scope.get("plan") or quote.endswith(scope["plan"])
         if heading.fullmatch(quote) and matches_plan and rule_context_is_clear(quote, material):

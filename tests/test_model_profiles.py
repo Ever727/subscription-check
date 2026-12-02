@@ -8,9 +8,12 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 from urllib.error import URLError
 
+import app
 from chat_agent import analyze_chat
+from conversations import ConversationStore
 from model_api import ModelError, connect, test_connection as probe_connection
 from model_profiles import ENV_ID, OPENAI_BASE, ProfileStore
+from sessions import Sessions
 from test_agent import COMPLETE_TERMS, OFFER, TERMS, client_with, extracted, finding, turn, upload
 from test_chat import cited_excerpt
 
@@ -153,16 +156,46 @@ class ProfileTest(unittest.TestCase):
         self.assertIn("首月 1 元", body["messages"][-1]["content"])
         self.assertEqual(result["facts"][0]["values"][0]["sources"][0]["source"], "条款.docx")
 
-    def test_configured_web_tool_is_not_invoked_by_material_flow(self):
+    def test_web_tool_can_use_a_separate_model(self):
         url = "https://example.org/terms"
         quote = "关闭后下一期不再扣费。"
         primary = client_with(turn(*COMPLETE_TERMS), extracted(finding("after_cancel", "false", quote, "W1")))
         web = client_with(cited_excerpt(quote, url))
         result = analyze_chat({"message": OFFER + TERMS + "\n" + url, "consent": True}, lambda: primary, lambda _: web).answer
-        self.assertEqual(primary.create.call_count, 1)
+        self.assertEqual(primary.create.call_count, 2)
         self.assertTrue(all("tools" not in call.kwargs for call in primary.create.call_args_list))
-        web.create.assert_not_called()
-        self.assertNotIn("search", result)
+        self.assertIn("tools", web.create.call_args.kwargs)
+        self.assertEqual(result["search"]["status"], "complete")
+
+    def test_preview_binds_web_recipient_and_saves_cited_results(self):
+        primary_id = self.store.save(profile(protocol="chat"))["selected_id"]
+        web_id = self.store.save(profile(model="search-model", web=True, base_url="https://search.example.org/v1"))["selected_id"]
+        self.store.set_web({"id": web_id})
+        history = ConversationStore(self.path.parent / "history.sqlite3")
+        history.initialize()
+        sessions = Sessions(history)
+        url = "https://example.org/terms"
+        quote = "订阅首月 9 元。"
+        primary = client_with(turn(), extracted(finding("first_price", "900", quote, "W1")))
+        web = client_with(cited_excerpt(quote, url))
+        connections = []
+
+        def connection_client(connection):
+            connections.append(connection.profile.endpoint)
+            return primary if connection.profile.id == primary_id else web
+
+        with patch("app.PROFILES", self.store), patch("app.SESSIONS", sessions), patch("app.connect", side_effect=connection_client):
+            preview = app.preview_request({
+                "conversation_id": "f" * 32, "after_turn": 0, "revision": 0,
+                "message": url, "model_id": primary_id,
+            })
+            self.assertEqual(preview["web_recipient"], "https://search.example.org/v1/responses")
+            self.store.save(profile(id=web_id, model="changed", web=True, base_url="https://changed.example.org/v1"))
+            sent = app.chat_request({"preview_id": preview["preview_id"], "consent": True, "model_id": primary_id})
+        self.assertEqual(connections, ["https://example.org/v1/chat/completions", "https://search.example.org/v1/responses"])
+        self.assertEqual(sent["answer"]["search"]["status"], "complete")
+        self.assertTrue(sent["saved"])
+        self.assertEqual(history.read("f" * 32)["turns"][0]["answer"], sent["answer"])
 
 
 if __name__ == "__main__":

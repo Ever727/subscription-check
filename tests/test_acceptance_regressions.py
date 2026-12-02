@@ -69,6 +69,21 @@ class AcceptanceRegressionTest(unittest.TestCase):
                 self.assertTrue(renewal_evidence(result)["requires_review"])
                 self.assertEqual(renewal_evidence(result)["quote"], REMINDER)
 
+    def test_optional_plan_suggestion_does_not_hide_the_current_renewal_rule(self):
+        for suggestion in ("也可以考虑其他套餐", "温馨提醒：可以了解其他方案"):
+            with self.subTest(suggestion=suggestion):
+                text = "示例视频官网连续包月。" + OFFER + TERMS + "\n" + suggestion + "；当前套餐的价格与条件不变。"
+                result = submit(client_with(turn(*weak_renewal_terms())), text, scope=SCOPE)
+                self.assertFalse(renewal_evidence(result)["requires_review"])
+                self.assertEqual(result.answer["estimate"]["amount"], "1.00 元")
+        for extra in ("其他套餐每月10元。", "另一套餐：\n示例视频官网连续包月。",
+                      "条款不自动续费。", "如果符合条件则适用当前套餐。"):
+            with self.subTest(extra=extra):
+                text = "示例视频官网连续包月。" + OFFER + TERMS + "\n也可以考虑其他套餐。" + extra
+                result = submit(client_with(turn(*weak_renewal_terms())), text, scope=SCOPE)
+                self.assertTrue(renewal_evidence(result)["requires_review"])
+                self.assertIsNone(result.answer["estimate"])
+
     def test_no_cross_source_or_image_auto_confirmation(self):
         for attachment in (upload("other.txt", "示例视频官网连续包月。".encode()), upload("processed.png", PNG)):
             with self.subTest(name=attachment["name"]):
@@ -119,6 +134,28 @@ class AcceptanceRegressionTest(unittest.TestCase):
         self.assertEqual(third.context["months"], 3)
         changed = submit(client_with(turn()), "换个套餐", previous=third.context, scope={"plan": "年费"})
         self.assertIsNone(changed.context["months"])
+
+    def test_compound_duration_request_replaces_the_previous_calculation(self):
+        first = submit(client_with(turn(*COMPLETE_TERMS)), OFFER + TERMS + "\n按三个月算")
+        for message, quote in (
+            ("我想用六个月，请算一下费用。", "我想用六个月"),
+            ("按六个月算，可以吗？", "按六个月算"),
+            ("帮我算六个月的总费用", "六个月"),
+            ("帮我按六个月算一下，总共多少钱？", "帮我按六个月算一下"),
+        ):
+            with self.subTest(message=message):
+                result = submit(client_with(turn(same_subscription=True, months=6, duration_quote=quote, focus="cost")),
+                                message, previous=first.context)
+                self.assertEqual(result.context["months"], 6)
+                self.assertEqual(result.answer["estimate"]["amount"], "126.00 元")
+
+    def test_compound_duration_qualifiers_remain_unresolved(self):
+        for message in ("如果按六个月算，可以吗？", "不要按六个月算，可以吗？",
+                        "我想用六个月，或者三个月。", "按六个月算，是否合适？",
+                        "页面写着：我想用六个月，请算一下费用。"):
+            with self.subTest(message=message):
+                result = submit(client_with(turn(months=6, duration_quote="按六个月算")), message)
+                self.assertIsNone(result.context["months"])
 
     def test_terms_quotes_negations_and_hypotheses_are_not_use_intent(self):
         texts = ("最低订阅期限6个月。会员有效期3个月。", "不要按三个月算。",

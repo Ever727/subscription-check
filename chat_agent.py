@@ -1,4 +1,4 @@
-"""Analyze only submitted materials, carrying explicit evidence across turns."""
+"""Analyze submitted materials and requested public sources across turns."""
 
 import re
 from dataclasses import dataclass
@@ -9,9 +9,17 @@ from agent import review_extraction
 from duration import goal_months
 from exit_task import identify, unique, review_observations, render_context, summary_for_model
 from materials import prepare_turn
-from model_api import ModelError, ResponsesClient, plan_turn, search_public_terms
+from model_api import ModelError, ResponsesClient, extract_with_model, plan_turn, search_public_terms
+from web_evidence import public_links, web_materials
 
 CHANNELS = ("官网", "App Store", "安卓应用内", "微信", "支付宝")
+FOCUS = {
+    "overview": "价格、续费和退出条件",
+    "cost": "订阅费用和计费周期",
+    "renewal": "续费价格和自动续费",
+    "cancel": "取消步骤、截止时间和扣费后果",
+}
+OFFLINE_REQUEST = re.compile(r"(?:^|[\n。！？；，,])\s*(?:请)?(?:不要联网|别联网|不要搜索|只看我发的材料)")
 
 
 @dataclass(frozen=True)
@@ -35,6 +43,25 @@ def previous_for_model(previous):
     return summary_for_model(previous)
 
 
+def look_up(client, web_client, links, scope, focus, turn):
+    result = search_public_terms(web_client, scope["service"], scope["channel"], links=links, focus=FOCUS[focus])
+    if links and result["status"] != "complete":
+        result["message"] = "这次没读到可引用的公开条款。可以直接发页面文字、截图或协议。"
+    materials = web_materials(result, turn)
+    if not materials:
+        return result, [], []
+    try:
+        extraction = extract_with_model(client, materials, {
+            "服务": scope["service"], "渠道": scope["channel"], "套餐": scope["plan"],
+            "指定网页": links, "重点": FOCUS[focus],
+        })
+        findings, cautions = review_extraction(extraction, materials, scope=scope)
+    except ModelError:
+        result["note"] = "已找到可查看的公开资料，请打开来源确认具体条款。"
+        return result, [], []
+    return result, findings, cautions
+
+
 def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None, *, previous=None, prepared_content=None):
     if data.get("consent") is not True:
         raise ValueError("请先预览并确认要发送给模型的材料。")
@@ -50,17 +77,40 @@ def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None, 
     client = client_factory()
     intake = plan_turn(client, materials, previous_for_model(previous), prepared_content=prepared_content)
     plan = intake["plan"]
-    named = {"service": explicit.get("service", "").strip() or public_service(plan.get("service"), message),
-             "channel": explicit.get("channel", "").strip() or (plan.get("channel") if plan.get("channel") in CHANNELS else ""),
+    identified = {"service": public_service(plan.get("service"), message),
+                  "channel": plan.get("channel") if plan.get("channel") in CHANNELS else ""}
+    if any(explicit.get(key, "").strip() and value and explicit[key].strip().casefold() != value.casefold()
+           for key, value in identified.items()):
+        raise ValueError("材料识别到的服务或渠道与填写的范围不同，请核对范围后重新发送。")
+    named = {"service": explicit.get("service", "").strip() or identified["service"],
+             "channel": explicit.get("channel", "").strip() or identified["channel"],
              "plan": explicit.get("plan", "").strip()}
     old_scope = previous.get("scope", {"service": previous.get("service", ""), "channel": previous.get("channel", "")})
     changed = any(value and old_scope.get(key) and value.casefold() != old_scope[key].casefold() for key, value in named.items())
-    model_new_task = plan.get("same_subscription") is False and kind == "supplement"
+    model_new_task = plan.get("same_subscription") is False
     active = previous if previous and kind != "new_task" and not changed and not model_new_task else {}
     scope = {key: value or active.get("scope", old_scope if active else {}).get(key, "") for key, value in named.items()}
     diagnostics = []
     current, cautions = review_extraction(intake, materials, corroborate=True, diagnostics=diagnostics, scope=scope)
     observations = review_observations(intake, materials, diagnostics)
+    focus = plan.get("focus")
+    focus = focus if isinstance(focus, str) and focus in FOCUS else "overview"
+    links, saw_link = public_links(message)
+    search_requested = bool(message.strip()) and plan.get("search_requested") is True
+    should_browse = plan.get("allow_web") is not False and not OFFLINE_REQUEST.search(message)
+    search = None
+    if should_browse and (links or (search_requested and scope["service"])):
+        try:
+            web_client = client if web_client_factory is None else web_client_factory(client)
+            search, more_findings, more_cautions = look_up(client, web_client, links, scope, focus, turn)
+            current += more_findings
+            cautions += more_cautions
+        except (ValueError, ModelError) as error:
+            search = {"status": "error", "message": str(error)}
+    elif should_browse and saw_link:
+        search = {"status": "no_sources", "message": "这条链接无法作为公开网页读取，可以发页面文字或截图。"}
+    elif should_browse and search_requested:
+        search = {"status": "needs_query", "message": "告诉我服务名，或贴上订阅页面链接，我就能查公开条款。"}
     current = [identify(*item) for item in current]
     if kind in ("correction", "result"):
         for field, _, source in current + observations:
@@ -77,7 +127,7 @@ def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None, 
         "version": 2, "task_id": active.get("task_id") or uuid4().hex,
         "turn": turn, "months": months, "duration_conflict": duration_conflict,
         "service": scope["service"], "channel": scope["channel"], "scope": scope,
-        "focus": plan.get("focus", "overview"), "update_kind": kind,
+        "focus": focus, "update_kind": kind,
         "findings": unique(active.get("findings", []) + current),
         "observations": unique(active.get("observations", []) + observations),
         "cautions": list(risks.values()), "audit": active.get("audit", []),
@@ -88,8 +138,8 @@ def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None, 
         historical = field in ("renewal_state", "observed_at") and evidence.get("turn", 0) < (context.get("result_turn") or 0)
         evidence["validity"] = "historical_observation" if historical else "active"
     answer, pending = render_context(context)
-    if "http://" in message or "https://" in message or plan.get("search_requested"):
-        answer["material_notice"] = "本轮不会自动搜索或打开链接。请粘贴适用的官方页面文字，或提供截图。"
+    if search:
+        answer["search"] = search
     if changed or kind == "new_task" or (previous and model_new_task):
         answer["scope_notice"] = "已按新的服务、渠道或套餐建立任务，未沿用上一项订阅的依据。"
     return AnalyzedTurn(message, attachments, answer, context, pending)

@@ -334,6 +334,9 @@ class Profiles:
             raise ValueError("验收模型不匹配。")
         return self.connection
 
+    def listing(self):
+        return {"web_model_id": ""}
+
 
 def preview_record(preview):
     content = []
@@ -436,7 +439,12 @@ def run_batch(cases, images, profile, directory, *, mode="offline", key="", limi
                             result["first_checks"] = evaluate(case, step["expect"], sent["answer"], context)
                             preserved = sessions.read(identifier)["turns"][:-1] == old_turns
                             result["invariants"].append({"label": "历史轮次未被改写", "passed": preserved})
-                            result["invariants"].append({"label": "临时会话不入库", "passed": history.list() == []})
+                            stored = history.snapshot(identifier)
+                            persisted = (sent["saved"] and stored["revision"] == revision
+                                         and len(stored["turns"]) == number
+                                         and digest(stored["context"]) == digest(context)
+                                         and digest(stored["turns"][-1]["answer"]) == digest(sent["answer"]))
+                            result["invariants"].append({"label": "会话自动保存到隔离测试库", "passed": persisted})
                             result["invariants"].append({"label": "预览与发送内容一致", "passed": True})
                             if step["expect"].get("scope_reset"):
                                 result["invariants"].append({"label": "更换范围建立新任务", "passed": previous_task != context["task_id"]})

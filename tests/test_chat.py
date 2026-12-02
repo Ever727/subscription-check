@@ -50,7 +50,7 @@ class ChatTest(unittest.TestCase):
         self.assertTrue(result["needs_review"])
         self.assertEqual(analyzed.pending_estimate["amount"], "1.00 元")
 
-    def test_pasted_link_is_not_opened(self):
+    def test_pasted_link_opens_public_url_and_retains_cited_evidence(self):
         url = "https://example.org/terms?plan=monthly"
         quote = "订阅首月 9 元。"
         client = client_with(
@@ -61,19 +61,23 @@ class ChatTest(unittest.TestCase):
         result = submit(client, url + "&tracking=sample#billing").answer
         messages = [call.kwargs for call in client.create.call_args_list]
         self.assertNotIn("tools", messages[0])
-        self.assertEqual(len(messages), 1)
-        self.assertIn("不会自动", result["material_notice"])
-        self.assertEqual(result["facts"], [])
+        self.assertEqual(json.loads(messages[1]["input"])["网页链接"], [url])
+        self.assertNotIn("tracking", messages[1]["input"])
+        self.assertNotIn("tools", messages[2])
+        self.assertEqual(result["facts"][0]["status"], "review")
+        self.assertEqual(result["facts"][0]["values"][0]["sources"][0]["url"], url)
+        self.assertTrue(all(item["status"] == "unknown" for item in result["task"]["items"]))
 
-    def test_search_intent_requests_submitted_materials_without_searching(self):
+    def test_search_sends_only_public_query_scope(self):
         client = client_with(
             turn(search_requested=True, service="示例音乐", channel="App Store", focus="cancel"),
             {"output": [{"type": "web_search_call", "status": "completed"}]},
         )
         result = submit(client, "帮我查示例音乐在 App Store 的取消方式，我的备注是只在此对话使用。").answer
-        client.create.assert_called_once()
-        self.assertNotIn("tools", client.create.call_args.kwargs)
-        self.assertIn("官方页面文字", result["material_notice"])
+        self.assertEqual(json.loads(client.create.call_args.kwargs["input"]), {
+            "服务公开名称": "示例音乐", "购买渠道": "App Store", "优先查找": "取消步骤、截止时间和扣费后果",
+        })
+        self.assertEqual(result["search"]["status"], "no_sources")
 
     def test_clear_do_not_browse_instruction_prevents_tool_use(self):
         client = client_with(turn(search_requested=True, service="示例音乐"))
@@ -85,7 +89,7 @@ class ChatTest(unittest.TestCase):
         client = client_with(turn())
         result = submit(client, "https://localhost/terms").answer
         client.create.assert_called_once()
-        self.assertNotIn("search", result)
+        self.assertEqual(result["search"]["status"], "no_sources")
 
     def test_follow_up_recalculates_using_prior_evidence_without_resending_file(self):
         entries = [{**entry, "source_id": "F1"} for entry in COMPLETE_TERMS]
@@ -112,8 +116,7 @@ class ChatTest(unittest.TestCase):
         client = client_with(turn(search_requested=True, service="跟商家说"))
         result = submit(client, "可以帮我联网查一下吗？").answer
         client.create.assert_called_once()
-        self.assertNotIn("search", result)
-        self.assertIn("官方页面文字", result["material_notice"])
+        self.assertEqual(result["search"]["status"], "needs_query")
 
     def test_duration_cannot_be_inferred_without_a_quote_from_the_message(self):
         client = client_with(turn(*COMPLETE_TERMS, months=3, duration_quote="想用三个月"))
@@ -133,8 +136,28 @@ class ChatTest(unittest.TestCase):
         client = client_with(turn(*COMPLETE_TERMS), ModelError("网页工具暂时不可用。"))
         result = submit(client, OFFER + TERMS + "\nhttps://example.org/terms").answer
         self.assertEqual(result["estimate"]["amount"], "1.00 元")
-        client.create.assert_called_once()
-        self.assertNotIn("search", result)
+        self.assertEqual(result["search"]["status"], "error")
+
+    def test_result_from_other_channel_does_not_replace_original_task(self):
+        client = client_with(
+            turn(observations=[finding("renewal_state", "active", "自动续费已开启")], channel="官网"),
+            turn(observations=[finding("renewal_state", "closed", "自动续费已关闭")],
+                 channel="App Store", same_subscription=False),
+        )
+        first = submit(client, "官网自动续费已开启")
+        result = submit(client, "App Store自动续费已关闭", previous=first.context, update_kind="result")
+        self.assertNotEqual(first.context["task_id"], result.context["task_id"])
+        self.assertEqual(result.context["scope"]["channel"], "App Store")
+        self.assertIn("scope_notice", result.answer)
+        self.assertEqual(first.context["observations"][0][1], "active")
+
+    def test_explicit_scope_conflict_requires_correction_before_updating(self):
+        for kind in ("result", "correction"):
+            with self.subTest(kind=kind):
+                client = client_with(turn(channel="App Store", same_subscription=False,
+                                          observations=[finding("renewal_state", "closed", "自动续费已关闭")]))
+                with self.assertRaisesRegex(ValueError, "范围不同"):
+                    submit(client, "App Store自动续费已关闭", scope={"channel": "官网"}, update_kind=kind)
 
     def test_model_is_required_at_the_chat_entry(self):
         with patch.dict(os.environ, {"OPENAI_API_KEY": ""}), self.assertRaises(ModelError) as raised:

@@ -16,8 +16,7 @@
 }
 
 * { box-sizing: border-box; }
-.session-actions { display: flex; gap: 6px; align-items: center; flex-wrap: wrap; margin: 4px 0; }
-.session-actions p { flex: 1 1 100%; margin: 0; }
+.session-actions { display: flex; justify-content: flex-end; margin: 4px 0; }
 #task-inputs { display: flex; align-items: start; flex-wrap: wrap; gap: 8px 16px; font-size: .85rem; padding-bottom: 6px; }
 #task-inputs select, #task-inputs input { border: 1px solid var(--line); border-radius: 6px; padding: 3px 6px; max-width: 100%; }
 .scope-inputs { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; }

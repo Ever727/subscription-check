@@ -1,4 +1,4 @@
-"""Temporary-by-default sessions and one-use, versioned outbound previews."""
+"""Automatically saved conversations and one-use, versioned outbound previews."""
 
 from copy import deepcopy
 from pathlib import PurePath
@@ -14,7 +14,7 @@ from model_api import turn_content
 
 SESSION_TTL = 60 * 60
 PREVIEW_TTL = 5 * 60
-MAX_SESSION_BYTES = 50 * 1024 * 1024
+MAX_PREVIEW_BYTES = 50 * 1024 * 1024
 
 
 class Sessions:
@@ -49,6 +49,10 @@ class Sessions:
         if identifier in self.retired:
             raise HistoryError(410, "这段会话已结束或过期，请新建会话。")
         state = self.sessions.get(identifier)
+        if state is not None and state["saved"] and self.history.revision(identifier) != state["revision"]:
+            self.sessions.pop(identifier)
+            self._invalidate(identifier)
+            state = None
         if state is None:
             try:
                 state = {**self.history.snapshot(identifier), "saved": True}
@@ -65,11 +69,6 @@ class Sessions:
             raise HistoryError(409, CONVERSATION_CHANGED)
         if "after_turn" in data and turn_number(data["after_turn"], minimum=0) != len(state["turns"]):
             raise HistoryError(409, CONVERSATION_CHANGED)
-
-    def _size(self, state):
-        return len(json.dumps(state["context"]).encode()) + sum(
-            len(item["message"].encode()) + len(json.dumps(item["answer"]).encode()) + sum(len(raw) for _, raw in item["files"])
-            for item in state["turns"])
 
     def preview(self, data, profile):
         identifier = conversation_id(data.get("conversation_id"))
@@ -91,8 +90,6 @@ class Sessions:
                     raise ValueError("附件格式有误。")
                 item["name"] = f"attachment-{index}" + PurePath(item["name"]).suffix.lower()
             message, materials, attachments = prepare_turn(normalized, len(state["turns"]) + 1)
-            if self._size(state) + len(message.encode()) + sum(len(raw) for _, raw in attachments) > MAX_SESSION_BYTES:
-                raise HistoryError(413, "会话材料累计超过 50 MiB，请结束后新建会话；不会自动保存到磁盘。")
             for material in materials:
                 if material.kind == "image" and not profile.images or material.suffix == ".pdf" and not profile.pdf:
                     raise ValueError("所选模型未启用对应的图片或 PDF 能力。")
@@ -110,6 +107,8 @@ class Sessions:
                     text = word_text(part["file_data"])
                     part.clear()
                     part.update(type="input_text", text=text)
+            if len(json.dumps(content).encode()) > MAX_PREVIEW_BYTES:
+                raise HistoryError(413, "本次待发送内容超过 50 MiB，请减少本轮材料。")
             token = token_urlsafe(32)
             self._invalidate(identifier)
             self.previews[token] = {"id": identifier, "state": state, "revision": state["revision"], "profile": profile,
@@ -151,10 +150,9 @@ class Sessions:
         updated["revision"] = state["revision"] + 1
         updated["context"]["_revision"] = updated["revision"]
         updated["touched"] = self.clock()
-        if self._size(updated) > MAX_SESSION_BYTES:
-            raise HistoryError(413, "会话内容超过 50 MiB，请新建会话。")
-        if state["saved"]:
-            self.history.write_snapshot(identifier, updated, state["revision"])
+        expected_revision = state["revision"] if state["saved"] else None
+        self.history.write_snapshot(identifier, updated, expected_revision)
+        updated["saved"] = True
         state.update(updated)
         self._invalidate(identifier)
 
@@ -181,7 +179,16 @@ class Sessions:
     def read(self, identifier):
         with self.lock:
             state = self._get(identifier)
-            return {"turns": [self._public_turn(identifier, item) for item in state["turns"]],
+            turns = [self._public_turn(identifier, item) for item in state["turns"]]
+            if turns and turns[-1]["answer"].get("needs_review") and "reviews" not in turns[-1]["answer"]:
+                # Older saved replies have a single confirmation gate and no evidence IDs.
+                # Rebuild the latest reply's review controls without rewriting its original result.
+                context = deepcopy(state["context"])
+                context["findings"] = unique(context.get("findings", []))
+                context["observations"] = unique(context.get("observations", []))
+                reviewed, _ = render_context(context)
+                turns[-1]["answer"]["reviews"] = reviewed["reviews"]
+            return {"turns": turns,
                     "revision": state["revision"], "saved": state["saved"],
                     "expires_in": None if state["saved"] else max(0, int(SESSION_TTL - (self.clock() - state["touched"])))}
 
@@ -192,7 +199,7 @@ class Sessions:
                 name, raw = state["turns"][turn - 1]["files"][position - 1]
             except IndexError as error:
                 raise HistoryError(404, "找不到这个附件。") from error
-            return name, FILE_TYPES[PurePath(name).suffix][1], raw
+            return name, FILE_TYPES[PurePath(name).suffix.lower()][1], raw
 
     def review(self, data):
         identifier = conversation_id(data.get("conversation_id"))
@@ -207,6 +214,9 @@ class Sessions:
             context = apply_review(context, data.get("decisions"))
             answer, pending = render_context(context)
             turns = deepcopy(state["turns"])
+            for key in ("search", "scope_notice", "material_notice"):
+                if key in turns[-1]["answer"]:
+                    answer[key] = turns[-1]["answer"][key]
             turns[-1].update(answer=answer, pending_estimate=pending)
             self._commit(identifier, state, {**state, "context": context, "turns": turns})
             return {"answer": answer, "revision": state["revision"]}

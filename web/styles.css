@@ -74,8 +74,9 @@ a { color: var(--brand); text-underline-offset: 3px; }
 .masthead { min-width: 0; display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 0 24px; background: var(--surface); }
 .header-title { display: flex; align-items: center; gap: 12px; min-width: 0; }
 #chat-title { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--muted); font-size: .9rem; }
-.brand { display: flex; gap: 10px; align-items: center; font-weight: 720; letter-spacing: .03em; }
-.brand-mark { display: grid; place-items: center; width: 30px; height: 30px; border-radius: 9px; background: var(--brand); color: white; font-size: .9375rem; }
+.brand { display: flex; align-items: center; }
+.brand-mark, .welcome-mark { display: inline-flex; align-items: center; justify-content: center; white-space: nowrap; font-weight: 700; letter-spacing: .08em; line-height: 1; }
+.brand-mark { min-height: 36px; padding: 8px 12px; border-radius: 10px; background: var(--brand); color: white; font-size: 1rem; }
 .icon-button { display: grid; place-items: center; width: 34px; height: 34px; padding: 0; border: 0; border-radius: 8px; background: transparent; color: var(--muted); font-size: 1.35rem; line-height: 1; }
 .icon-button:hover { background: var(--wash); color: var(--brand); }
 #history-toggle, #history-close { display: none; }
@@ -101,7 +102,7 @@ a { color: var(--brand); text-underline-offset: 3px; }
 .thread-status { margin-block: 24px; }
 
 .welcome { margin-block: auto; padding-block: 38px 54px; text-align: center; }
-.welcome-mark { display: grid; place-items: center; width: 48px; height: 48px; margin: 0 auto 22px; border-radius: 15px; background: var(--wash); color: var(--brand); font-size: 1.5rem; font-weight: 600; }
+.welcome-mark { min-height: 52px; padding: 12px 20px; margin: 0 auto 22px; border-radius: 15px; background: var(--wash); color: var(--brand); font-size: 1.5rem; }
 .welcome h1 { margin: 0 0 12px; font-size: clamp(1.65rem, 4vw, 2.25rem); letter-spacing: -.045em; line-height: 1.2; }
 .welcome p { max-width: 570px; margin: 0 auto; color: var(--muted); font-size: .9375rem; }
 .examples { display: flex; align-items: center; justify-content: center; gap: 8px; flex-wrap: wrap; margin-top: 24px; }
@@ -264,7 +265,6 @@ blockquote p { margin: 3px 0; font-size: .9375rem; }
 
 @media (max-width: 390px) {
   .model-grid { grid-template-columns: 1fr; }
-  .brand { letter-spacing: 0; gap: 6px; }
 }
 
 @media (prefers-reduced-motion: reduce) {

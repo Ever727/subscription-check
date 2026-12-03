@@ -123,6 +123,20 @@ class ChatTest(unittest.TestCase):
         self.assertEqual(items["action"]["values"][0]["sources"][0]["quote"], quote)
         self.assertEqual(items["renewal_state"]["status"], "unknown")
 
+    def test_deeper_page_is_sent_to_model_and_can_supply_a_cited_finding(self):
+        pages = [{"url": f"https://example.org/terms/{number}", "title": f"示例视频协议 {number}",
+                  "text": "示例视频次月起每月 25 元。" if number == 5 else "示例视频公开说明。"}
+                 for number in range(1, 6)]
+        web = Mock(return_value={"status": "complete", "results": [], "pages": pages})
+        client = client_with(turn(search_requested=True, service="示例视频"),
+                             extracted(finding("renewal_price", "2500", "次月起每月 25 元", "W5")))
+        analyzed = submit(client, "帮我查示例视频的续费价格", web_search=web)
+        content = str(client.create.call_args.kwargs["input"])
+        self.assertIn("材料 W5", content)
+        self.assertIn("https://example.org/terms/5", content)
+        entry = next(item for item in analyzed.context["findings"] if item[0] == "renewal_price")
+        self.assertEqual(entry[2]["url"], "https://example.org/terms/5")
+
     def test_link_that_is_not_public_is_not_sent_to_web_tool(self):
         client = client_with(turn())
         result = submit(client, "https://localhost/terms").answer

@@ -402,7 +402,10 @@ def test_connection(connection):
 
 
 def as_input(material):
-    if material.kind in ("text", "web"):
+    if material.kind == "web":
+        source = json.dumps({"标题": material.label, "网址": material.url}, ensure_ascii=False)
+        return [{"type": "input_text", "text": f"材料 {material.id}（公开网页）：\n来源：{source}\n原文：\n{material.content}"}]
+    if material.kind == "text":
         return [{"type": "input_text", "text": f"材料 {material.id}：\n{material.content}"}]
     data_url = f"data:{material.media_type};base64,{material.content}"
     if material.kind == "image":
@@ -436,6 +439,9 @@ def extract_with_model(client, materials, scope=None):
         instructions += (
             "\n这些材料是带来源的公开网页摘录。只核对查询范围内的条款。"
             "跨渠道或套餐的条款不能混为一谈。通用退订说明不能证明某个具体方案的价格、最低期或扣费状态。"
+            "搜索结果、关联域名和页面自称官方都不能单独证明来源权威性；无关服务的资料忽略。"
+            "保留地区、版本、生效日期和适用对象；不同来源有冲突时分别引用，不能自行选一个当成统一条款。"
+            "较长正文可能以 […] 分隔不连续的原文段落，quote 不能跨越省略标记。未读到的条件保持未知。"
         )
         content.insert(0, {"type": "input_text", "text": "要核对的公开订阅范围：" + json.dumps(scope, ensure_ascii=False)})
     instructions += (

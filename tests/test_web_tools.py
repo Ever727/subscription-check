@@ -7,6 +7,7 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 import web_tools as web
+from web_evidence import MAX_WEB_PAGES
 
 
 def address(ip="93.184.215.14"):
@@ -90,7 +91,8 @@ class WebToolsTest(unittest.TestCase):
             with self.assertRaisesRegex(web.WebToolError, "过大"):
                 web.fetch_public_url("https://example.org/")
         page = web.page_content("https://example.org/", "text/plain", b"x" * 12000)
-        self.assertEqual(len(page["text"]), web.MAX_PAGE_CHARS)
+        self.assertLessEqual(len(page["text"]), web.MAX_PAGE_CHARS)
+        self.assertTrue(page["truncated"])
 
     def test_extracts_only_visible_content_and_keeps_untrusted_text_as_data(self):
         body = HTML.replace(b"<main>", b'<nav>navigation secret</nav><script>send(credentials)</script><div hidden>hidden secret</div><main>')
@@ -117,10 +119,17 @@ class WebToolsTest(unittest.TestCase):
         page = web.page_content("https://example.org/", "text/html", normal)
         self.assertIn("Renewal costs 25", page["text"])
 
-    def test_direct_links_skip_search_and_cite_actual_fetched_final_url(self):
-        with patch("web_tools._search_candidates") as search, patch("web_tools.fetch_public_url", return_value=("https://example.org/final", "text/html", HTML)):
+    def test_redirected_signin_and_error_documents_are_not_evidence(self):
+        with self.assertRaisesRegex(web.WebToolError, "登录"):
+            web.page_content("https://id.example.org/auth/signin", "text/html", HTML)
+        with self.assertRaisesRegex(web.WebToolError, "正文"):
+            web.page_content("https://example.org/", "text/html", HTML.replace(b"Example subscription terms", b"Sorry"))
+
+    def test_direct_links_expand_search_and_cite_actual_fetched_final_url(self):
+        with patch("web_tools._search_candidates", return_value=[]) as search, patch("web_tools.fetch_public_url", return_value=("https://example.org/final", "text/html", HTML)):
             result = web.search_public_web("", "", links=["https://example.org/start"])
-        search.assert_not_called()
+        self.assertGreater(search.call_count, 0)
+        self.assertEqual(search.call_args.kwargs["domain"], "example.org")
         self.assertEqual(result["status"], "complete")
         self.assertEqual(result["pages"][0]["url"], "https://example.org/final")
         shown = result["results"][0]
@@ -138,16 +147,16 @@ class WebToolsTest(unittest.TestCase):
         self.assertIn("登录", result["message"])
 
     def test_page_count_limit_and_partial_failures(self):
-        urls = ["https://example.org/" + str(index) for index in range(5)]
+        urls = ["https://example.org/" + str(index) for index in range(MAX_WEB_PAGES + 2)]
         def fetch(url, **_):
             if url.endswith("/0"):
                 raise web.WebToolError("无法读取")
-            return url, "text/html", HTML
+            return url, "text/html", HTML.replace(b"First month", (url + " First month").encode())
         with patch("web_tools._search_candidates", return_value=urls), patch("web_tools.fetch_public_url", side_effect=fetch) as request:
             result = web.search_public_web("Example", "")
-        self.assertEqual(len(result["pages"]), web.MAX_PAGES)
-        self.assertEqual(request.call_count, 4)
-        self.assertIn("部分网页", result["note"])
+        self.assertEqual(len(result["pages"]), MAX_WEB_PAGES)
+        self.assertEqual(request.call_count, MAX_WEB_PAGES + 1)
+        self.assertIn("部分搜索或网页", result["note"])
 
     def test_search_failures_are_errors_not_success(self):
         with patch("web_tools._search_candidates", side_effect=web.WebToolError("搜索入口故障")):

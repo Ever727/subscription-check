@@ -35,6 +35,8 @@ def evidence_for(entry, sources):
     quote = quote.strip()
     if material.kind in ("text", "web") and quote not in material.content:
         return None
+    if material.kind == "web" and "[…]" in quote:
+        return None
     location = entry.get("location")
     return {
         "source": material.label,

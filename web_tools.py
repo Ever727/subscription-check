@@ -1,6 +1,5 @@
 """Small public-web tools, independent of the model provider and its credentials."""
 
-from datetime import datetime, timezone
 from email.message import Message
 from html.parser import HTMLParser
 import http.client
@@ -15,16 +14,16 @@ import time
 from urllib.parse import quote, urljoin, urlsplit, urlunsplit
 
 from web_evidence import PRIVATE_SUFFIXES, PUBLIC_DOMAIN, public_links
+from web_research import ACCOUNT_ACTION, related_links, run_research, search_query, select_passages
 
 
 MAX_BODY_BYTES = 1_500_000
 MAX_PAGE_CHARS = 10_000
 MAX_HTML_DEPTH = 256
-MAX_PAGES = 3
 MAX_CANDIDATES = 5
 MAX_REDIRECTS = 3
 REQUEST_TIMEOUT = 10
-TOTAL_TIMEOUT = 35
+TOTAL_TIMEOUT = 60
 SEARCH_URL = "https://mcp.exa.ai/mcp"
 DNS_SLOTS = threading.BoundedSemaphore(4)
 # Explicit exclusions also cover older Python ipaddress classifications. Being
@@ -218,15 +217,25 @@ class _PageText(HTMLParser):
         self.parts = []
         self.main_parts = []
         self.title_parts = []
+        self.anchors = []
+        self.anchor = None
 
     def handle_starttag(self, tag, attrs):
         attr = dict(attrs)
-        suppressed = (tag in self.excluded or "hidden" in attr or attr.get("aria-hidden") == "true"
-                      or bool(re.search(r"display\s*:\s*none|visibility\s*:\s*hidden", attr.get("style") or "", re.I)))
+        invisible = ("hidden" in attr or attr.get("aria-hidden") == "true"
+                     or bool(re.search(r"display\s*:\s*none|visibility\s*:\s*hidden", attr.get("style") or "", re.I)))
+        suppressed = tag in self.excluded or invisible
+        link_hidden = tag in self.excluded - {"nav", "header", "footer"} or invisible
         if tag not in self.void:
             if len(self.stack) >= MAX_HTML_DEPTH:
                 raise WebToolError("网页结构过于复杂，请粘贴相关条款或发送截图。")
-            self.stack.append((tag, suppressed))
+            self.stack.append((tag, suppressed, link_hidden))
+        if tag == "a":
+            self.anchor = None
+            if not any(hidden for _, _, hidden in self.stack) and len(self.anchors) < 1000:
+                tags = {name for name, _, _ in self.stack}
+                zone = "navigation" if tags.intersection(("nav", "header", "footer")) else "body"
+                self.anchor = {"href": attr.get("href", ""), "text": (attr.get("title") or "")[:300], "zone": zone}
         if tag in self.blocks:
             self._add("\n")
 
@@ -236,6 +245,9 @@ class _PageText(HTMLParser):
             self.handle_endtag(tag)
 
     def handle_endtag(self, tag):
+        if tag == "a" and self.anchor is not None:
+            self.anchors.append((self.anchor["href"], self.anchor["text"], self.anchor["zone"]))
+            self.anchor = None
         if tag in self.blocks:
             self._add("\n")
         for index in range(len(self.stack) - 1, -1, -1):
@@ -244,9 +256,9 @@ class _PageText(HTMLParser):
                 break
 
     def _add(self, data):
-        if any(hidden for _, hidden in self.stack):
+        if any(hidden for _, hidden, _ in self.stack):
             return
-        tags = {name for name, _ in self.stack}
+        tags = {name for name, _, _ in self.stack}
         if "title" in tags:
             self.title_parts.append(data)
         elif "head" not in tags:
@@ -255,6 +267,8 @@ class _PageText(HTMLParser):
                 self.main_parts.append(data)
 
     def handle_data(self, data):
+        if self.anchor is not None and not any(hidden for _, _, hidden in self.stack):
+            self.anchor["text"] = (self.anchor["text"] + data)[:600]
         self._add(re.sub(r"\s+", " ", data))
 
 
@@ -272,22 +286,33 @@ def _decode(content_type, body):
 
 
 def page_content(url, content_type, body):
+    if ACCOUNT_ACTION.search(urlsplit(url).path):
+        raise WebToolError("该页面需要登录或账户操作，不能作为公开条款读取。")
     kind = content_type.split(";", 1)[0].strip().lower()
     if kind not in ("text/html", "application/xhtml+xml", "text/plain"):
         raise WebToolError("该链接不是可读取的网页文字；可上传文件或粘贴内容。")
     source = _decode(content_type, body)
+    links = []
     if kind == "text/plain":
         title, text = urlsplit(url).hostname, source
     else:
         parser = _PageText()
         parser.feed(source)
+        links = related_links(url, parser.anchors)
         title = "".join(parser.title_parts).strip() or urlsplit(url).hostname
         main = "".join(parser.main_parts)
         text = main if len(main.strip()) >= 80 else "".join(parser.parts)
     text = "\n".join(line.strip() for line in text.splitlines() if line.strip())
-    if len(text) < 40 or re.search(r"^(?:Access Denied|Just a moment|Checking your browser)", title, re.I):
+    if (len(text) < 40 and not links) or re.search(r"^(?:Access Denied|Just a moment|Checking your browser|Sorry\b)", title, re.I):
         raise WebToolError("页面没有可读取的正文，可能需要登录、验证或浏览器加载。")
-    return {"url": url, "title": re.sub(r"\s+", " ", title)[:200], "text": text[:MAX_PAGE_CHARS]}
+    return {"url": url, "title": re.sub(r"\s+", " ", title)[:200],
+            "text": select_passages(text, MAX_PAGE_CHARS) if len(text) >= 40 else "",
+            "links": links, "truncated": len(text) > MAX_PAGE_CHARS}
+
+
+def read_public_page(url, *, deadline):
+    final, content_type, body = fetch_public_url(url, deadline=deadline)
+    return page_content(final, content_type, body)
 
 
 def _rpc_result(content_type, body, identifier):
@@ -334,7 +359,7 @@ def _mcp_call(method, params, identifier, deadline, session=""):
     return ({} if identifier is None else _rpc_result(response_headers.get("content-type", ""), body, identifier)), session_id
 
 
-def _search_candidates(service, channel, focus, deadline):
+def _search_candidates(service, channel, focus, deadline, *, domain="", keywords=""):
     # This public MCP endpoint is documented by Exa as usable without an API key.
     # The model's API credentials and user's original message are never included.
     _, session = _mcp_call("initialize", {
@@ -342,7 +367,7 @@ def _search_candidates(service, channel, focus, deadline):
         "clientInfo": {"name": "subscription-check", "version": "0.1"},
     }, 1, deadline)
     _mcp_call("notifications/initialized", {}, None, deadline, session)
-    query = " ".join(part for part in (service, channel, "subscription official terms", focus) if part)
+    query = search_query(service, channel, focus, domain=domain, keywords=keywords)
     result, _ = _mcp_call("tools/call", {
         "name": "web_search_exa",
         "arguments": {"query": query, "numResults": MAX_CANDIDATES,
@@ -377,40 +402,14 @@ def _display_result(page):
 
 
 def search_public_web(service, channel, *, links=(), focus=""):
-    """Search public scope or read supplied URLs; snippets never become evidence."""
-    result = {"status": "no_sources", "queried_at": datetime.now(timezone.utc).isoformat(timespec="seconds"),
-              "results": [], "pages": []}
+    """Follow public links and adapt queries; snippets never become evidence."""
     if any(not isinstance(value, str) or len(value) > limit for value, limit in
            ((service, 80), (channel, 80), (focus, 180))):
         raise WebToolError("公开查询范围有误。")
+    if not isinstance(links, (list, tuple)) or any(not isinstance(url, str) for url in links):
+        raise WebToolError("公开网页链接格式有误。")
     deadline = time.monotonic() + TOTAL_TIMEOUT
-    errors = []
-    try:
-        candidates = list(links)[:MAX_PAGES] if links else _search_candidates(service, channel, focus, deadline)
-        if not candidates:
-            result["message"] = "没有找到可读取的公开网页。可以贴官网订阅链接或页面文字。"
-            return result
-        seen = set()
-        for url in candidates[:MAX_CANDIDATES]:
-            try:
-                _remaining(deadline)
-                final, content_type, body = fetch_public_url(url, deadline=deadline)
-                if final in seen:
-                    continue
-                seen.add(final)
-                page = page_content(final, content_type, body)
-                result["pages"].append(page)
-                result["results"].append(_display_result(page))
-                if len(result["pages"]) >= MAX_PAGES:
-                    break
-            except WebToolError as error:
-                errors.append(str(error))
-        if result["pages"]:
-            result["status"] = "complete"
-            if errors:
-                result["note"] = "部分网页无法读取；以下仅包含实际读到的公开正文。"
-        else:
-            result["message"] = errors[0] if errors else "没有找到可读取的公开正文。"
-    except WebToolError as error:
-        result.update(status="error", message=str(error))
+    result = run_research(service, channel, links=links, focus=focus, deadline=deadline,
+                          search=_search_candidates, read=read_public_page)
+    result["results"] = [_display_result(page) for page in result["pages"]]
     return result

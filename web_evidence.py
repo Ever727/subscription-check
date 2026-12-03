@@ -1,4 +1,4 @@
-"""Bound public browsing to the user's links and cite returned excerpts."""
+"""Canonicalize public URLs and convert fetched excerpts into bounded evidence."""
 
 import re
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
@@ -11,6 +11,8 @@ PUBLIC_DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-
 EXCERPT = re.compile(r"「([^」\n]{2,500})」")
 PRIVATE_SUFFIXES = (".localhost", ".local", ".internal", ".test", ".invalid", ".onion")
 PUBLIC_QUERY_KEYS = {"plan", "product", "sku", "tier", "locale", "region", "lang"}
+MAX_WEB_PAGES = 8
+MAX_WEB_CHARS = 60_000
 
 
 def public_query(query):
@@ -60,14 +62,19 @@ def web_materials(search, turn):
         if not isinstance(pages, list):
             return []
         materials = []
-        for page in pages[:3]:
+        remaining = MAX_WEB_CHARS
+        for page in pages[:MAX_WEB_PAGES]:
             if not isinstance(page, dict) or not all(isinstance(page.get(key), str) for key in ("url", "title", "text")):
                 continue
             links, _ = public_links(page["url"])
             if not links or links[0] != page["url"] or not page["text"].strip():
                 continue
+            text = page["text"][:min(10000, remaining)]
+            if not text.strip():
+                break
             materials.append(Material(f"W{len(materials) + 1}", page["title"][:160] or page["url"], "web",
-                                      page["text"][:10000], url=page["url"], turn=turn))
+                                      text, url=page["url"], turn=turn))
+            remaining -= len(text)
         return materials
     excerpts = {}
     for part in search["results"]:

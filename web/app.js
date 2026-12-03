@@ -414,6 +414,37 @@ function webBlock(result) {
   } else {
     block.append(element("p", result.message || "这次没找到可引用的公开条款。可以贴原文、页面截图或协议。"));
   }
+  if (result.research) {
+    const research = result.research;
+    const queries = Array.isArray(research.queries) ? research.queries : [];
+    const reads = Array.isArray(research.reads) ? research.reads : [];
+    const details = element("details", "", "research-details");
+    details.append(element("summary", `查看查找过程 · ${queries.length} 次搜索 · ${research.source_count || 0} 页正文`));
+    if (queries.length) {
+      const list = element("ol");
+      for (const query of queries) {
+        list.append(element("li", query.query + (query.status === "error" ? "（本次搜索未完成）" : "")));
+      }
+      details.append(list);
+    }
+    if (research.followed_links) details.append(element("p", `已继续查找页面中的 ${research.followed_links} 个相关链接。`, "hint"));
+    const failed = reads.filter(item => item.status === "error");
+    if (failed.length) {
+      details.append(element("p", "以下页面未能读取：", "hint"));
+      const list = element("ul");
+      for (const item of failed) {
+        const row = element("li");
+        row.append(externalLink(item.url, item.url), element("span", " · " + item.message));
+        list.append(row);
+      }
+      details.append(list);
+    }
+    if (research.uncovered_topics?.length) {
+      details.append(element("p", "已读正文中仍未检索到相关内容：" + research.uncovered_topics.join("、") + "。这不表示相关条款不存在。", "hint"));
+    }
+    details.append(element("p", "关键词只用于选择继续查找的方向，是否适用仍以原文核对结果为准。", "hint"));
+    block.append(details);
+  }
   return block;
 }
 

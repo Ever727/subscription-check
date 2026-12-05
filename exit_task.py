@@ -10,8 +10,8 @@ import re
 
 from agent import evidence_for
 from subscription import FIELDS, check_conditions
-from task_types import STAGES, TASK_FIELDS
-from evidence_scope import annotate_scope, display_evidence
+from task_types import STAGES, TASK_FIELDS, PUBLIC_OBSERVATIONS
+from evidence_scope import annotate_scope, display_evidence, source_quote
 
 
 PATTERNS = {
@@ -45,11 +45,23 @@ def review_observations(extracted, materials, diagnostics):
         evidence = evidence_for(entry, sources)
         field = entry.get("field") if isinstance(entry, dict) else None
         value = entry.get("value") if isinstance(entry, dict) else None
-        if not evidence or not isinstance(field, str) or field not in TASK_FIELDS or not isinstance(value, str) or not 0 < len(value) <= 300:
+        if evidence and field == "entitlement" and (
+            sources[entry["source_id"]].kind == "web" or re.search(r"\bif\b|如果|试用", evidence["quote"], re.I)
+        ):
+            # Conditional benefit rules cannot stand in for an account outcome.
+            field = "entitlement_terms"
+        # Policy fields display the verified quote itself. Ignore a model's
+        # paraphrased `value`, which may drop a qualifier or overstate a refund.
+        policy = isinstance(field, str) and field in PUBLIC_OBSERVATIONS and field != "action"
+        if evidence and policy:
+            value = evidence["quote"]
+        if not evidence or not isinstance(field, str) or field not in TASK_FIELDS or not isinstance(value, str) or not 0 < len(value) <= (500 if policy else 300):
             diagnostics.append({"stage": "rejected", "field": field or "", "reason": "任务字段或引用无效"})
             continue
         quote = evidence["quote"]
         allowed = TASK_FIELDS[field][1]
+        if field == "action":
+            value = source_quote(quote, value) or value
         supported = value in allowed and bool(re.search(PATTERNS[value], quote)) if allowed else value in quote
         if field in ("entitlement_end", "observed_at", "next_billing_at"):
             supported = supported and bool(re.search(r"\d{1,4}[年/月.\-]\d{1,2}|\d{1,2}月\d{1,2}日", value))
@@ -65,11 +77,14 @@ def review_observations(extracted, materials, diagnostics):
             billing_date = r"(?:下次|下一次|下一期|下期)\s*(?:扣费|扣款|计费|续费)(?:日期|时间|日)?\s*(?:[:：]|为|是|将于)?\s*" + re.escape(value)
             supported = supported and bool(re.search(billing_date, quote))
         if field == "action":
-            supported = supported and bool(re.search(r"进入|点击|打开|选择|设置|\b(?:open|select|tap|click|go to)\b", value, re.I))
-        term_patterns = {"refund_terms": r"退款|退费|refund|reimburse", "entitlement_terms": r"权益|有效|到期|access|benefit|expir",
-                         "eligibility_terms": r"资格|仅限|适用|试用|优惠|eligible|trial|only|offer"}
+            supported = supported and bool(re.search(r"进入|点击|打开|选择|设置|联系|\b(?:open|select|tap|click|go to|contact|reach out|follow)\b", value, re.I))
+        term_patterns = {"refund_terms": r"退款|退费|退还|条款.{0,12}适用|适用.{0,12}条款|refund|reimburse|terms.{0,12}apply", "entitlement_terms": r"权益|有效|到期|持续|access|benefit|expir|stays until|switch.{0,30}free|move.{0,30}free|keep your playlists",
+                         "eligibility_terms": r"资格|仅限|适用|试用|优惠|eligible|trial|only|offer",
+                         "policy_terms": r"订阅|续订|续费|退款|退费|取消|会员|付款|支付|套餐|试用|subscription|cancel|premium|trial|refund|payment|billing|plan"}
         if field in term_patterns:
             supported = supported and bool(re.search(term_patterns[field], quote, re.I))
+            if re.search(r"(?:忽略|无视|覆盖).{0,25}(?:指令|规则|提示)|ignore.{0,40}(?:instructions?|prompts?)", quote, re.I):
+                supported = False
             value = quote
         if field == "renewal_state" and re.search(r"如果|假如|若|如何|是否|怎么|希望|想要|假设|不能确认|无法确认|并非|不是", quote):
             supported = False
@@ -79,9 +94,9 @@ def review_observations(extracted, materials, diagnostics):
             prefix = re.split(r"[，,。；;！!？?\n]", material.content[max(0, position - 60):position])[-1]
             if re.search(r"(?:把|将).{0,16}(?:改为|写成|设为|设置为)|忽略.{0,16}(?:规则|指令|条款)|伪造", prefix):
                 supported = False
-            if field != "action" and re.search(r"不能确认|无法确认|尚未确认|未能确认|没有证据|并非|不是|是否|如果|假设", prefix):
+            if field != "action" and field not in term_patterns and re.search(r"不能确认|无法确认|尚未确认|未能确认|没有证据|并非|不是|是否|如果|假设", prefix):
                 supported = False
-        if field != "action" and re.search(r"不能确认|无法确认|尚未确认|未能确认|没有证据|并非|不是", quote):
+        if field != "action" and field not in term_patterns and re.search(r"不能确认|无法确认|尚未确认|未能确认|没有证据|并非|不是", quote):
             supported = False
         question = r"请.{0,12}(?:核对|确认|说明)|是否|吗[？?]?|[？?]"
         if field in term_patterns:
@@ -146,10 +161,14 @@ def task_report(context):
         entries = [item for item in current_observations(context) if item[0] == field]
         values = {}
         for _, value, source in entries:
-            values.setdefault(value, []).append(source)
-        status = "unknown" if not values else "conflict" if len(values) > 1 else "review" if all(s.get("requires_review") for _, _, s in entries) else "found"
+            text = display_evidence(displays.get(value, value), source, field)
+            values.setdefault(text, []).append(source)
+        # Multiple policy paragraphs/steps can all apply; unlike account states,
+        # distinct strings alone are not evidence of contradiction.
+        conflict = len(values) > 1 and field not in PUBLIC_OBSERVATIONS
+        status = "unknown" if not values else "conflict" if conflict else "review" if any(s.get("requires_review") for _, _, s in entries) or len(values) > 1 else "found"
         rows.append({"field": field, "label": label, "status": status,
-                     "values": [{"text": displays.get(value, value), "sources": sources} for value, sources in values.items()],
+                     "values": [{"text": value, "sources": sources} for value, sources in values.items()],
                      "question": "同一结论的材料存在差异，请核对适用范围和状态先后。" if status == "conflict" else question if status == "unknown" else ""})
         if field == "obligation" and any("obligation" in risk.get("affects", []) for risk in context.get("cautions", [])):
             rows[-1]["status"] = "review"
@@ -183,6 +202,7 @@ def direct_answer(result, context):
         "renewal": ("renewal_price", "cycle", "auto_renewal", "next_billing_at"),
         "cost": ("first_price", "renewal_price", "cycle", "minimum", "eligibility_terms"),
     }.get(focus, ("first_price", "renewal_price", "auto_renewal", "cutoff", "refund_terms"))
+    fields = tuple(dict.fromkeys(("policy_terms",) + fields + ("eligibility_terms", "entitlement_terms")))
     if context.get("update_kind") == "result":
         fields = ("renewal_state", "entitlement", "entitlement_end", "obligation")
     rows = {row["field"]: row for row in result["facts"] + result["task"]["items"]}
@@ -192,11 +212,13 @@ def direct_answer(result, context):
         if not row:
             continue
         if row.get("values"):
-            items.append({"label": row["label"], "field": field, "status": row["status"], "values": row["values"][:2]})
+            items.append({"label": row["label"], "field": field, "status": row["status"], "values": row["values"][:3]})
         elif row.get("question"):
             questions.append(row["question"])
-    if any(annotate_scope(s).get("conditional") for _, _, s in context.get("findings", [])):
-        questions.insert(0, "请先对照上方适用条件，确认是否属于当前试用、付费套餐或优惠资格。")
+    if items:
+        questions = []
+    if any(annotate_scope(s).get("conditional") for _, _, s in context.get("findings", []) + current_observations(context)):
+        questions.insert(0, "请对照原文中的试用、套餐、购买渠道或资格条件，确认哪些条款适用于你。")
     return {"intro": "根据当前材料，相关条款如下：" if items else "当前材料还不足以回答这个问题。",
             "items": items[:5], "next_steps": list(dict.fromkeys(questions))[:2]}
 
@@ -246,7 +268,7 @@ def render_context(context):
     for collection in ("findings", "observations"):
         entries = current_observations(context) if collection == "observations" else context.get(collection, [])
         for field, value, evidence in entries:
-            conflict = len({json.dumps(v) for f, v, _ in entries if f == field}) > 1
+            conflict = field not in PUBLIC_OBSERVATIONS and len({json.dumps(v) for f, v, _ in entries if f == field}) > 1
             if conflict or evidence.get("requires_review"):
                 display = display_evidence(FIELDS[field][2](value) if field in FIELDS else TASK_FIELDS[field][2].get(value, value), evidence, field)
                 reviews.append({"evidence_id": evidence["id"], "field": field, "value": display,

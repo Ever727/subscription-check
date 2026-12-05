@@ -4,7 +4,20 @@ import re
 
 
 TRIAL = re.compile(r"试用|体验期|free trial|trial (?:period|subscription)", re.I)
-QUALIFIED = re.compile(r"试用|体验期|仅限|仅适用|新用户|新客|学生|指定地区|中国大陆|美国地区|free trial|trial period|new subscribers|students? only|only available", re.I)
+QUALIFIED = re.compile(r"如果|假如|若(?:您|你|用户)|试用|体验期|仅限|仅适用|新用户|新客|学生|指定地区|中国大陆|美国地区|\bif\b|\bwhen\b|free trial|trial period|new subscribers|students? only|only available", re.I)
+
+
+def source_quote(text, quote):
+    """Recover original whitespace; never join separated passages or rewrite words."""
+    if quote in text:
+        return quote
+    characters = [(index, char) for index, char in enumerate(text) if not char.isspace()]
+    needle = "".join(quote.split())
+    position = "".join(char for _, char in characters).find(needle) if needle else -1
+    if position < 0:
+        return None
+    start, end = characters[position][0], characters[position + len(needle) - 1][0] + 1
+    return text[start:end] if end - start <= 500 else None
 
 
 def surrounding_quote(text, quote):
@@ -12,9 +25,9 @@ def surrounding_quote(text, quote):
     position = text.find(quote)
     if position < 0:
         return quote
-    start = max(text.rfind(mark, 0, position) for mark in "。；;！!\n") + 1
+    start = max(text.rfind(mark, 0, position) for mark in "。！!\n") + 1
     end = position + len(quote)
-    stops = [text.find(mark, end) for mark in "。；;！!\n"]
+    stops = [text.find(mark, end) for mark in "。！!\n"]
     stops = [value for value in stops if value >= 0]
     end = min(stops) + 1 if stops else len(text)
     sentence = text[start:end].strip()
@@ -28,7 +41,7 @@ def annotate_scope(evidence):
     quote = evidence.get("quote", "")
     scope = evidence.get("scope_quote", "")
     text = scope + "\n" + quote
-    if QUALIFIED.search(text):
+    if scope or QUALIFIED.search(text):
         evidence["conditional"] = True
         evidence["scope_quote"] = scope or quote
     if TRIAL.search(text):
@@ -41,9 +54,13 @@ def display_evidence(default, evidence, field):
     if field == "cutoff" and evidence.get("cutoff_anchor") == "trial":
         # Use the whole supported sentence rather than changing a trial deadline
         # into a general next-charge deadline, even for previously saved turns.
-        return evidence.get("scope_quote") or evidence["quote"]
+        default = evidence["quote"]
     if evidence.get("conditional"):
-        return default + "（有适用条件）"
+        scope = evidence.get("scope_quote", "")
+        if scope and scope not in default:
+            return default + "\n适用条件原文：" + scope
+        if default != evidence.get("quote"):
+            return default + "（有适用条件）"
     return default
 
 

@@ -11,7 +11,7 @@ from urllib.error import URLError
 import app
 from chat_agent import analyze_chat
 from conversations import ConversationStore
-from model_api import ModelError, connect, test_connection as probe_connection
+from model_api import ModelError, connect, request_extraction, EXTRACTION_FORMAT, test_connection as probe_connection
 from model_profiles import ENV_ID, OPENAI_BASE, ProfileStore
 from sessions import Sessions
 from test_agent import COMPLETE_TERMS, OFFER, TERMS, client_with, extracted, finding, turn, upload
@@ -138,6 +138,19 @@ class ProfileTest(unittest.TestCase):
         body = json.loads(opener.open.call_args.args[0].data)
         self.assertEqual(body["max_tokens"], 12000)
         self.assertEqual(body["reasoning_effort"], "low")
+
+    def test_app_extraction_uses_the_selected_output_limit(self):
+        text = json.dumps({"findings": [], "cautions": []})
+        for protocol, reply, parameter in (
+            ("chat", {"choices": [{"finish_reason": "stop", "message": {"content": text}}]}, "max_tokens"),
+            ("responses", {"status": "completed", "output": [{"type": "message", "content": [{"type": "output_text", "text": text}]}]}, "max_output_tokens"),
+        ):
+            with self.subTest(protocol=protocol):
+                opener = opener_with(reply)
+                with patch("model_api.build_opener", return_value=opener):
+                    client = connect(self.store.build(profile(protocol=protocol, max_tokens=12000)))
+                    request_extraction(client, "Extract supported terms", [], EXTRACTION_FORMAT)
+                self.assertEqual(json.loads(opener.open.call_args.args[0].data)[parameter], 12000)
 
     def test_chat_completions_analyzes_word_text_using_selected_model(self):
         saved = self.store.save(profile(protocol="chat", model="specific-model", json_mode="schema"))

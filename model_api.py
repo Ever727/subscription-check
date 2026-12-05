@@ -422,7 +422,6 @@ def request_extraction(client, instructions, content, response_format):
         input=[{"role": "user", "content": content}],
         text={"format": response_format},
         reasoning={"effort": "low"},
-        max_output_tokens=6000,
     )
     try:
         extracted = structured_json(response)
@@ -446,8 +445,8 @@ def extract_with_model(client, materials, scope=None):
         )
         content.insert(0, {"type": "input_text", "text": "要核对的公开订阅范围：" + json.dumps(scope, ensure_ascii=False)})
     instructions += (
-        "\n另填写 observations 数组，可提取 action（操作指引）、refund_terms（退款条件）、entitlement_terms（取消后权益规则）、eligibility_terms（优惠资格）。"
-        "每类最多两条，value 原样复制 quote 中不超过300字的连续原文，保留适用设备、渠道、地区、试用/付费状态等条件；不得改写。"
+        "\n另填写 observations 数组，优先用 policy_terms 提取直接回答查询重点的原文（包括取消费用、试用例外、付款渠道），再按需提取 action（操作指引）、refund_terms（退款条件）、entitlement_terms（取消后权益规则）、eligibility_terms（优惠资格）。"
+        "每类最多两条，value 原样复制 quote 中不超过300字的连续原文，保留适用设备、渠道、地区、试用/付费状态等条件；不得改写。同一段不要重复放入多个字段。"
         "没有适用信息时填空数组。公开帮助页不是用户的账户页面，不能填账户续费状态、权益到期日或付款义务。"
     )
     return request_extraction(client, instructions, content, WEB_FORMAT)

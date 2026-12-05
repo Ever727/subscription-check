@@ -287,9 +287,8 @@ class MeasuredClient:
             if sum(counts) >= self.report["max_total_tokens"]:
                 raise BatchStopped("已达到累计 token 停止阈值。")
         entry = {"case": self.case_id, "turn": self.number, "status": "attempting", "started_at": now(), "usage": {}}
-        # The application extraction request normally asks for at most 6000.
-        # An explicitly reviewed batch can choose a different output ceiling;
-        # honour that ceiling here without changing normal app defaults.
+        # Keep the frozen batch ceiling explicit, even when the application
+        # delegates its ceiling to the selected model profile.
         approved_limit = self.report.get("profile", {}).get("max_tokens")
         if approved_limit is not None:
             options = {**options, "max_output_tokens": approved_limit}

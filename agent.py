@@ -3,7 +3,7 @@
 import re
 import unicodedata
 from decimal import Decimal
-from evidence_scope import annotate_scope, surrounding_quote
+from evidence_scope import annotate_scope, surrounding_quote, source_quote
 
 from materials import FILE_TYPES, MAX_FILES, MAX_FILE_SIZE, MAX_MESSAGE_CHARS, MAX_TOTAL_SIZE
 from model_api import CAUTIONS
@@ -34,8 +34,10 @@ def evidence_for(entry, sources):
     if material is None or not isinstance(quote, str) or not 0 < len(quote.strip()) <= 500:
         return None
     quote = quote.strip()
-    if material.kind in ("text", "web") and quote not in material.content:
-        return None
+    if material.kind in ("text", "web"):
+        quote = source_quote(material.content, quote)
+        if quote is None:
+            return None
     if material.kind == "web" and "[…]" in quote:
         return None
     if material.kind in ("text", "web"):
@@ -44,8 +46,10 @@ def evidence_for(entry, sources):
     if not isinstance(scope_quote, str) or len(scope_quote) > 500:
         return None
     scope_quote = scope_quote.strip()
-    if scope_quote and material.kind in ("text", "web") and (scope_quote not in material.content or "[…]" in scope_quote):
-        return None
+    if scope_quote and material.kind in ("text", "web"):
+        scope_quote = source_quote(material.content, scope_quote)
+        if scope_quote is None or "[…]" in scope_quote:
+            return None
     location = entry.get("location")
     return annotate_scope({
         "source": material.label,

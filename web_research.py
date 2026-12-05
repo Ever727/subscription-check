@@ -102,6 +102,8 @@ def search_query(service, channel, focus, *, domain="", keywords=""):
 
 
 def topic_order(focus):
+    if "退款条件" in focus:
+        return ["refund", "cancel", "terms", "renewal", "price"]
     if "取消" in focus:
         return ["cancel", "refund", "terms", "renewal", "price"]
     if "自动续费" in focus:
@@ -109,7 +111,7 @@ def topic_order(focus):
     return list(TOPICS)
 
 
-def run_research(service, channel, *, links, focus, deadline, search, read):
+def run_research(service, channel, *, links, focus, deadline, search, read, progress=None):
     """Interleave searches and linked-page reads, retaining partial successes."""
     research = {"queries": [], "reads": [], "followed_links": 0, "stop_reason": "finished",
                 "uncovered_topics": [], "limits": {"searches": MAX_SEARCHES, "pages": MAX_WEB_PAGES,
@@ -122,7 +124,7 @@ def run_research(service, channel, *, links, focus, deadline, search, read):
     mentioned, searched_topics = set(), set()
     reads_since_search, total_chars = 0, 0
     order = topic_order(focus)
-    focused = order[:2] if any(word in focus for word in ("取消", "自动续费", "费用", "计费")) else []
+    focused = order[:2] if any(word in focus for word in ("退款", "取消", "自动续费", "费用", "计费")) else []
 
     def enqueue(url, depth, via, parent="", score=0):
         url = canonical(url)
@@ -141,6 +143,8 @@ def run_research(service, channel, *, links, focus, deadline, search, read):
         enqueue(url, 0, "provided", score=100)
 
     while True:
+        if progress:
+            progress("searching", f"已搜索 {len(research['queries'])} 次，取得 {len(result['pages'])} 页正文…")
         if time.monotonic() >= deadline:
             research["stop_reason"] = "time_limit"
             break
@@ -170,6 +174,8 @@ def run_research(service, channel, *, links, focus, deadline, search, read):
             query = {"query": search_query(service, channel, focus, domain=domain, keywords=keywords),
                      "domain": domain, "topic": TOPICS[topic][0], "status": "complete", "found": 0}
             research["queries"].append(query)
+            if progress:
+                progress("searching", "正在查找" + query["topic"] + "…")
             reads_since_search = 0
             try:
                 candidates = search(service, channel, focus, deadline, domain=domain, keywords=keywords)
@@ -197,6 +203,8 @@ def run_research(service, channel, *, links, focus, deadline, search, read):
         reads_since_search += 1
         record = {"url": url, "via": item["via"], "parent": item["parent"],
                   "depth": item["depth"], "status": "read"}
+        if progress:
+            progress("reading", "正在读取 " + domain_of(url) + " 的相关页面…")
         research["reads"].append(record)
         if item["via"] == "link":
             research["followed_links"] += 1

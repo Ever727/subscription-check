@@ -1,0 +1,107 @@
+"""Local, bounded analysis jobs with progress and cooperative cancellation."""
+
+from copy import deepcopy
+from secrets import token_urlsafe
+from threading import RLock, Thread
+import time
+
+from conversations import HistoryError
+from model_api import ModelError
+
+
+class Cancelled(RuntimeError):
+    pass
+
+
+class Control:
+    def __init__(self, jobs, job):
+        self.jobs, self.job = jobs, job
+
+    def progress(self, stage, message):
+        with self.jobs.lock:
+            if self.job["cancel_requested"]:
+                raise Cancelled()
+            self.job.update(stage=stage, message=message, updated_at=self.jobs.clock())
+
+    def commit(self, callback):
+        # Cancellation and history commit are serialized: a cancelled job can
+        # never write a late result, nor can a committed job claim cancellation.
+        with self.jobs.lock:
+            if self.job["cancel_requested"]:
+                raise Cancelled()
+            result = callback()
+            self.job.update(status="complete", stage="complete", message="分析完成，已保存到历史。", result=result)
+            return result
+
+
+class AnalysisJobs:
+    def __init__(self, *, clock=time.monotonic, max_active=2, ttl=900):
+        self.clock, self.max_active, self.ttl = clock, max_active, ttl
+        self.lock = RLock()
+        self.jobs = {}
+
+    def reap(self):
+        with self.lock:
+            for token, job in list(self.jobs.items()):
+                if job["status"] in ("complete", "cancelled", "error") and self.clock() - job["updated_at"] >= self.ttl:
+                    del self.jobs[token]
+            completed = [key for key, value in self.jobs.items() if value["status"] in ("complete", "cancelled", "error")]
+            for key in completed[:-30]:
+                del self.jobs[key]
+
+    def submit(self, work):
+        with self.lock:
+            self.reap()
+            if sum(job["status"] in ("running", "cancelling") for job in self.jobs.values()) >= self.max_active:
+                raise HistoryError(429, "已有分析正在进行，请稍后重试。")
+            token = token_urlsafe(32)
+            job = {"status": "running", "stage": "queued", "message": "正在准备分析…",
+                   "cancel_requested": False, "updated_at": self.clock()}
+            self.jobs[token] = job
+
+        def run():
+            control = Control(self, job)
+            try:
+                result = work(control)
+                with self.lock:
+                    if job["status"] != "complete":
+                        if job["cancel_requested"]:
+                            raise Cancelled()
+                        job.update(status="complete", result=result, message="分析完成。")
+            except Cancelled:
+                with self.lock:
+                    job.update(status="cancelled", message="已停止，本轮结果未写入历史。")
+            except (ValueError, ModelError, HistoryError) as error:
+                with self.lock:
+                    if job["cancel_requested"]:
+                        job.update(status="cancelled", message="已停止，本轮结果未写入历史。")
+                    else:
+                        job.update(status="error", message=str(error), error_status=getattr(error, "status", 400))
+            except Exception:
+                with self.lock:
+                    if job["cancel_requested"]:
+                        job.update(status="cancelled", message="已停止，本轮结果未写入历史。")
+                    else:
+                        job.update(status="error", message="本轮分析未完成，请重试。", error_status=500)
+            finally:
+                with self.lock:
+                    job["updated_at"] = self.clock()
+
+        Thread(target=run, daemon=True).start()
+        return {"job_id": token}
+
+    def read(self, token):
+        with self.lock:
+            self.reap()
+            job = self.jobs.get(token) if isinstance(token, str) else None
+            if not job:
+                raise HistoryError(404, "分析记录已过期或服务已重启，请从历史会话查看结果。")
+            return deepcopy({key: value for key, value in job.items() if key not in ("cancel_requested", "updated_at")})
+
+    def cancel(self, token):
+        with self.lock:
+            self.read(token)
+            job = self.jobs[token]
+            if job["status"] in ("running", "cancelling"):
+                job.update(cancel_requested=True, status="cancelling", message="正在停止，等待已发出的请求结束…")
+            return self.read(token)

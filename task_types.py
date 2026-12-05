@@ -21,11 +21,19 @@ TASK_FIELDS = {
     "action": ("材料中的操作指引", None, {}, "请提供对应服务和购买渠道的关闭续费说明或设置页面。"),
     "observed_at": ("页面状态时间", None, {}, "材料未明确页面状态时间；上传时间不作为状态发生时间。"),
     "next_billing_at": ("下次扣费时间", None, {}, "请补充账户页面明确显示的下次扣费日期或时间。"),
+    "refund_terms": ("退款条件", None, {}, "请补充当前购买渠道的退款说明。"),
+    "entitlement_terms": ("取消后的权益规则", None, {}, "请补充取消后权益如何处理的条款。"),
+    "eligibility_terms": ("优惠与适用资格", None, {}, "请补充优惠适用的用户、套餐或地区条件。"),
 }
+
+PUBLIC_OBSERVATIONS = ("action", "refund_terms", "entitlement_terms", "eligibility_terms")
 
 TASK_INSTRUCTIONS = """
 从本轮材料提取有直接依据的信息，公开资料查询由程序按用户意图安排。操作按钮与日期都需要原文支持。
 另外填写 observations 数组，每项使用与 findings 相同的 source_id/quote/location，field 和 value 如下：
+- refund_terms：逐字复制退款的条件、申请渠道、限制或时限，保留“可能”“由审核决定”等限定，不能概括成一定能退款。
+- entitlement_terms：逐字复制取消后权益如何处理的通用条款，不能据此声称当前账户权益已保留或已终止。
+- eligibility_terms：逐字复制优惠的用户资格、套餐、地区等适用限制。
 - renewal_state: 具体账户页面明确显示已关闭填 closed，仍开启填 active，申请处理中填 processing。
   套餐默认自动续费属于 findings.auto_renewal，不能据此推断账户状态；“如果关闭”“如何关闭”不代表已经关闭。
 - entitlement: 明确说明关闭后本期权益保留填 retained，明确说明权益终止填 ends。

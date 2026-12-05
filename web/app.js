@@ -24,6 +24,16 @@ const mobileLayout = window.matchMedia("(max-width: 740px)");
 const draft = [];
 const filesByTurn = new Map();
 const pendingChats = new Set();
+const runningJobs = new Map();
+const retryReady = new Set();
+try {
+  for (const [id, token] of JSON.parse(sessionStorage.getItem("subscription-active-jobs") || "[]").slice(0, 2)) {
+    if (/^[a-f0-9]{32}$/.test(id) && /^[A-Za-z0-9_-]{30,64}$/.test(token)) {
+      runningJobs.set(id, { job_id: token, message: "正在恢复分析进度…", status: "running" });
+      pendingChats.add(id);
+    }
+  }
+} catch { /* Stored job tokens are optional; history remains on the server. */ }
 let active = { id: "", turn: 0, revision: 0, saved: false, load: null };
 let preparingFiles = false;
 let historyVersion = 0;
@@ -62,6 +72,47 @@ function updateComposer() {
   document.querySelector("#delete-chat").hidden = !active.saved;
   document.querySelector("#delete-chat").disabled = busy;
   for (const button of document.querySelectorAll("[data-review-turn]")) button.disabled = busy || Number(button.dataset.reviewTurn) !== active.turn;
+  const job = runningJobs.get(active.id);
+  document.querySelector("#analysis-progress").hidden = !job;
+  document.querySelector("#analysis-status").textContent = job?.message || "";
+  document.querySelector("#cancel-analysis").disabled = job?.status === "cancelling";
+  document.querySelector("#retry-analysis").hidden = busy || !retryReady.has(active.id) || (!message.value.trim() && !draft.length);
+}
+
+function storeJobs() {
+  try { sessionStorage.setItem("subscription-active-jobs", JSON.stringify([...runningJobs].map(([id, job]) => [id, job.job_id]))); }
+  catch { /* Saving opaque progress tokens is optional. */ }
+}
+
+async function pollAnalysis(id, pending) {
+  const job = runningJobs.get(id);
+  let failures = 0;
+  while (true) {
+    let result;
+    try {
+      result = await jsonRequest("/api/jobs/" + encodeURIComponent(job.job_id));
+      failures = 0;
+    } catch (error) {
+      if (error.status === 404) {
+        runningJobs.delete(id); pendingChats.delete(id); storeJobs();
+        throw error;
+      }
+      if (++failures >= 3) throw new Error("进度连接暂时中断。任务可能仍在运行，刷新页面可恢复进度，或稍后从历史查看结果。");
+      await new Promise(resolve => setTimeout(resolve, 1000));
+      continue;
+    }
+    Object.assign(job, { status: result.status, message: result.message });
+    if (pending) pending.textContent = result.message;
+    if (active.id === id) updateComposer();
+    if (["complete", "error", "cancelled"].includes(result.status)) {
+      runningJobs.delete(id); pendingChats.delete(id); storeJobs();
+      if (result.status === "complete") return result.result;
+      const error = new Error(result.message);
+      error.status = result.error_status;
+      throw error;
+    }
+    await new Promise(resolve => setTimeout(resolve, 750));
+  }
 }
 
 function externalLink(label, href) {
@@ -355,6 +406,33 @@ function quoteBlock(source) {
   const item = filesByTurn.get(source.turn)?.[index];
   if (item) byline.append(externalLink("查看附件", item.url));
   block.append(byline, element("p", source.quote));
+  if (source.scope_quote && source.scope_quote !== source.quote) block.append(element("p", "适用条件原文：" + source.scope_quote, "hint"));
+  return block;
+}
+
+function directAnswerBlock(answer) {
+  const block = element("section", "", "answer-brief");
+  block.append(element("p", answer.intro));
+  for (const item of answer.items || []) {
+    const section = element("div", "", "answer-point");
+    const label = element("p");
+    label.append(element("strong", item.label + (item.status === "conflict" ? "（存在差异）" : "")));
+    section.append(label);
+    for (const value of item.values) {
+      section.append(element("p", value.text));
+      const evidence = element("details");
+      evidence.append(element("summary", item.status === "review" ? "核对原文与适用条件" : "查看原文依据"));
+      for (const source of value.sources) evidence.append(quoteBlock(source));
+      section.append(evidence);
+    }
+    block.append(section);
+  }
+  if (answer.next_steps?.length) {
+    block.append(element("p", "还需确认：", "hint"));
+    const steps = element("ul");
+    for (const text of answer.next_steps) steps.append(element("li", text));
+    block.append(steps);
+  }
   return block;
 }
 
@@ -526,6 +604,7 @@ function taskCards(items) {
 function renderAnswer(body, data, id, number) {
   const nodes = [];
   const sections = {};
+  if (data.direct_answer) nodes.push(directAnswerBlock(data.direct_answer));
   const stage = data.presentation?.stage || "unknown";
   const lead = data.presentation?.lead || (data.estimate ? "cost" : data.search ? "search" : "terms");
   if (data.task?.title) nodes.push(element("h2", data.task.title));
@@ -570,13 +649,16 @@ function renderAnswer(body, data, id, number) {
     sections.terms.open = lead === "terms" || stage === "before" || stage === "unknown" || data.presentation?.focus === "renewal";
     sections.terms.append(element("summary", "价格、续费与退出条款"), facts);
   }
+  const more = data.direct_answer ? element("details", "", "answer-details") : null;
+  if (more) more.append(element("summary", "详细条款与查找过程"));
   for (const key of new Set([lead, "search", "terms", "task", "cost"])) {
-    if (sections[key]) nodes.push(sections[key]);
+    if (sections[key]) (more || { append: node => nodes.push(node) }).append(sections[key]);
   }
+  if (more) nodes.push(more);
   const taskQuestions = new Set((data.task?.items || []).map(item => item.question));
   if (sections.cost?.open) for (const question of data.cost_questions || []) taskQuestions.add(question);
   const questions = data.questions.filter(question => !taskQuestions.has(question));
-  if (questions.length) nodes.push(questionsBlock({ ...data, questions }));
+  if (questions.length && !data.direct_answer) nodes.push(questionsBlock({ ...data, questions }));
   for (const caution of data.cautions || []) {
     const details = element("details", "", "caution");
     details.append(element("summary", caution.message), quoteBlock(caution.evidence));
@@ -722,7 +804,11 @@ form.addEventListener("submit", async (event) => {
       return;
     }
     pending.textContent = "正在核对你已确认发送的材料…";
-    const saved = await post("/api/chat", { preview_id: preview.preview_id, consent: true, model_id: model.id });
+    retryReady.delete(id);
+    const started = await post("/api/chat/start", { preview_id: preview.preview_id, consent: true, model_id: model.id });
+    runningJobs.set(id, { job_id: started.job_id, status: "running", message: pending.textContent });
+    storeJobs();
+    const saved = await pollAnalysis(id, pending);
     if (active === view) {
       clearDraft();
       turn.user.remove();
@@ -738,6 +824,7 @@ form.addEventListener("submit", async (event) => {
     }
     loadHistory();
   } catch (error) {
+    if (!runningJobs.has(id)) retryReady.add(id);
     if (active === view) {
       turn.user.remove();
       turn.assistant.remove();
@@ -749,13 +836,24 @@ form.addEventListener("submit", async (event) => {
       if (active === current) errorMessage(error.message);
     }
   } finally {
-    pendingChats.delete(id);
+    if (!runningJobs.has(id)) pendingChats.delete(id);
     if (active.id === id) {
       updateComposer();
       renderDraft();
     }
   }
 });
+
+document.querySelector("#cancel-analysis").addEventListener("click", async () => {
+  const job = runningJobs.get(active.id);
+  if (!job) return;
+  try {
+    const result = await post("/api/jobs/cancel", { job_id: job.job_id });
+    Object.assign(job, { status: result.status, message: result.message });
+    updateComposer();
+  } catch (error) { errorMessage(error.message); }
+});
+document.querySelector("#retry-analysis").addEventListener("click", () => form.requestSubmit());
 
 attach.addEventListener("click", () => fileInput.click());
 fileInput.addEventListener("change", () => {
@@ -830,3 +928,10 @@ window.addEventListener("focus", loadHistory);
 openConversation(locationConversation(), false);
 loadHistory();
 loadSetup();
+for (const [id] of runningJobs) {
+  pollAnalysis(id).then(async () => {
+    if (active.id === id) await restoreConversation(active);
+    loadHistory();
+  }).catch(error => { if (active.id === id) errorMessage(error.message); })
+    .finally(() => { if (active.id === id) updateComposer(); });
+}

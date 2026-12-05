@@ -28,7 +28,7 @@ IMAGE_ROOT = ROOT / "docs" / "acceptance" / "images"
 VERSION = 1
 CODE_FILES = ("app.py", "agent.py", "chat_agent.py", "duration.py", "exit_task.py", "materials.py",
               "model_api.py", "model_profiles.py", "subscription.py", "task_types.py", "sessions.py", "conversations.py",
-              "web_tools.py", "web_research.py", "web_evidence.py", "tests/__init__.py")
+              "web_tools.py", "web_research.py", "web_evidence.py", "evidence_scope.py", "analysis_jobs.py", "tests/__init__.py")
 
 
 def digest(data):

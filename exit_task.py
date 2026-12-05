@@ -11,6 +11,7 @@ import re
 from agent import evidence_for
 from subscription import FIELDS, check_conditions
 from task_types import STAGES, TASK_FIELDS
+from evidence_scope import annotate_scope, display_evidence
 
 
 PATTERNS = {
@@ -64,7 +65,12 @@ def review_observations(extracted, materials, diagnostics):
             billing_date = r"(?:下次|下一次|下一期|下期)\s*(?:扣费|扣款|计费|续费)(?:日期|时间|日)?\s*(?:[:：]|为|是|将于)?\s*" + re.escape(value)
             supported = supported and bool(re.search(billing_date, quote))
         if field == "action":
-            supported = supported and bool(re.search(r"进入|点击|打开|选择|设置", value))
+            supported = supported and bool(re.search(r"进入|点击|打开|选择|设置|\b(?:open|select|tap|click|go to)\b", value, re.I))
+        term_patterns = {"refund_terms": r"退款|退费|refund|reimburse", "entitlement_terms": r"权益|有效|到期|access|benefit|expir",
+                         "eligibility_terms": r"资格|仅限|适用|试用|优惠|eligible|trial|only|offer"}
+        if field in term_patterns:
+            supported = supported and bool(re.search(term_patterns[field], quote, re.I))
+            value = quote
         if field == "renewal_state" and re.search(r"如果|假如|若|如何|是否|怎么|希望|想要|假设|不能确认|无法确认|并非|不是", quote):
             supported = False
         material = sources[entry["source_id"]]
@@ -77,7 +83,10 @@ def review_observations(extracted, materials, diagnostics):
                 supported = False
         if field != "action" and re.search(r"不能确认|无法确认|尚未确认|未能确认|没有证据|并非|不是", quote):
             supported = False
-        if field != "action" and re.search(r"请.{0,12}(?:核对|确认|说明)|是否|吗[？?]?|[？?]", quote):
+        question = r"请.{0,12}(?:核对|确认|说明)|是否|吗[？?]?|[？?]"
+        if field in term_patterns:
+            question = r"请.{0,12}(?:核对|确认|说明)|[？?]\s*$"
+        if field != "action" and re.search(question, quote):
             supported = False
         if value == "retained" and re.search(r"不再.{0,8}(?:有效|保留)|不(?:会)?(?:保留|继续)", quote):
             supported = False
@@ -86,7 +95,7 @@ def review_observations(extracted, materials, diagnostics):
         if not supported:
             diagnostics.append({"stage": "rejected", "field": field, "reason": "任务结论缺少直接支持，保留未知"})
             continue
-        evidence["requires_review"] = sources[entry["source_id"]].kind not in ("text", "web")
+        evidence["requires_review"] = sources[entry["source_id"]].kind not in ("text", "web") or bool(evidence.get("conditional"))
         observations.append(identify(field, value, evidence))
     proposed = {item.get("field") for item in extracted.get("observations", [])
                 if isinstance(item, dict) and isinstance(item.get("field"), str)}
@@ -121,7 +130,8 @@ def summary_for_model(context):
         "计划使用月数": context.get("months"),
         "使用时长待核实": bool(context.get("duration_conflict")),
         "已有依据": [{"字段": FIELDS[field][0] if field in FIELDS else TASK_FIELDS[field][0],
-                    "值": FIELDS[field][2](value) if field in FIELDS else TASK_FIELDS[field][2].get(value, value),
+                    "值": display_evidence(FIELDS[field][2](value) if field in FIELDS else TASK_FIELDS[field][2].get(value, value), source, field),
+                    "适用条件原文": annotate_scope(source).get("scope_quote", ""),
                     "待人工核对": bool(source.get("requires_review")),
                     "来源类型": {"user_confirmed": "用户已核对", "user_selected": "用户选定适用依据", "user_correction": "用户更正待核对", "post_operation_material": "操作后材料"}.get(source.get("provenance"), "提交材料")}
                    for field, value, source in context.get("findings", []) + current_observations(context)],
@@ -154,14 +164,41 @@ def task_report(context):
     visible.extend(row["field"] for row in rows if row["values"] and row["field"] not in visible)
     if context.get("update_kind") == "result":
         title, goal = "取消结果核对", "核对页面是否显示关闭，以及本期权益和后续付款义务"
-        if rows[0]["status"] == "unknown":
-            rows[0]["question"] = "请补充操作后的续费状态页面，核对本次操作结果。"
+        state_row = next(row for row in rows if row["field"] == "renewal_state")
+        if state_row["status"] == "unknown":
+            state_row["question"] = "请补充操作后的续费状态页面，核对本次操作结果。"
         visible = ["renewal_state"] + [field for field in visible if field != "renewal_state"]
     return {"title": title, "goal": goal, "scope": context.get("scope", {}),
             "visible_fields": visible,
             "phase": "待核对" if any(row["status"] != "found" for row in rows if row["field"] in visible) else "已有材料依据",
             "notice": "以上结论依据提供的材料及引用来源，账户状态以对应服务页面为准。",
             "items": rows}
+
+
+def direct_answer(result, context):
+    focus = context.get("focus", "overview")
+    fields = {
+        "refund": ("refund_terms", "entitlement_terms", "action"),
+        "cancel": ("cutoff", "after_cancel", "refund_terms", "entitlement_terms", "action"),
+        "renewal": ("renewal_price", "cycle", "auto_renewal", "next_billing_at"),
+        "cost": ("first_price", "renewal_price", "cycle", "minimum", "eligibility_terms"),
+    }.get(focus, ("first_price", "renewal_price", "auto_renewal", "cutoff", "refund_terms"))
+    if context.get("update_kind") == "result":
+        fields = ("renewal_state", "entitlement", "entitlement_end", "obligation")
+    rows = {row["field"]: row for row in result["facts"] + result["task"]["items"]}
+    items, questions = [], []
+    for field in fields:
+        row = rows.get(field)
+        if not row:
+            continue
+        if row.get("values"):
+            items.append({"label": row["label"], "field": field, "status": row["status"], "values": row["values"][:2]})
+        elif row.get("question"):
+            questions.append(row["question"])
+    if any(annotate_scope(s).get("conditional") for _, _, s in context.get("findings", [])):
+        questions.insert(0, "请先对照上方适用条件，确认是否属于当前试用、付费套餐或优惠资格。")
+    return {"intro": "根据当前材料，相关条款如下：" if items else "当前材料还不足以回答这个问题。",
+            "items": items[:5], "next_steps": list(dict.fromkeys(questions))[:2]}
 
 
 def render_context(context):
@@ -195,6 +232,7 @@ def render_context(context):
         "cost": ("first_price", "renewal_price", "cycle", "minimum"),
         "renewal": ("renewal_price", "cycle", "auto_renewal", "cutoff"),
         "cancel": ("cutoff", "after_cancel", "minimum", "auto_renewal"),
+        "refund": (),
     }.get(focus, ("first_price", "renewal_price", "auto_renewal", "minimum", "cutoff"))
     order = {field: index for index, field in enumerate(priority_fields)}
     result["facts"].sort(key=lambda fact: order.get(fact["field"], len(order)))
@@ -210,7 +248,7 @@ def render_context(context):
         for field, value, evidence in entries:
             conflict = len({json.dumps(v) for f, v, _ in entries if f == field}) > 1
             if conflict or evidence.get("requires_review"):
-                display = FIELDS[field][2](value) if field in FIELDS else TASK_FIELDS[field][2].get(value, value)
+                display = display_evidence(FIELDS[field][2](value) if field in FIELDS else TASK_FIELDS[field][2].get(value, value), evidence, field)
                 reviews.append({"evidence_id": evidence["id"], "field": field, "value": display,
                                 "label": FIELDS[field][0] if field in FIELDS else TASK_FIELDS[field][0],
                                 "replace": conflict, "evidence": evidence})
@@ -224,6 +262,8 @@ def render_context(context):
         for row in result["task"]["items"] if row["status"] in ("unknown", "review") and row["question"]]
     if not findings:
         result["facts"] = []
+    result["direct_answer"] = direct_answer(result, context)
+    result["answer_version"] = 3
     return result, pending
 
 

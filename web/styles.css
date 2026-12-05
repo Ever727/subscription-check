@@ -108,6 +108,12 @@ a { color: var(--brand); text-underline-offset: 3px; }
 .research-details { margin-block: 12px; overflow-wrap: anywhere; font-size: .875rem; }
 .research-details summary { cursor: pointer; color: var(--brand); }
 .research-details li + li { margin-top: 6px; }
+.answer-point { margin-block: 18px; }
+.answer-point > p { margin-block: 6px; }
+.answer-point summary, .answer-details > summary { cursor: pointer; color: var(--muted); font-size: .875rem; }
+.answer-details { margin-block: 20px; }
+.analysis-progress { display: flex; gap: 12px; align-items: center; justify-content: space-between; color: var(--muted); font-size: .8125rem; padding-top: 8px; }
+.analysis-progress button { flex: none; }
 .examples { display: flex; align-items: center; justify-content: center; gap: 8px; flex-wrap: wrap; margin-top: 24px; }
 .secondary, .example, .quiet {
   border: 1px solid var(--line);

@@ -4,6 +4,7 @@ import json
 from pathlib import Path
 import tempfile
 import threading
+import time
 import unittest
 from unittest.mock import patch
 
@@ -12,6 +13,7 @@ from conversations import ConversationStore
 from sessions import Sessions
 from model_profiles import ProfileStore
 from mock_app import MockClient
+from analysis_jobs import AnalysisJobs
 
 
 class HttpTest(unittest.TestCase):
@@ -24,7 +26,7 @@ class HttpTest(unittest.TestCase):
         profiles = ProfileStore(root / "models.json")
         profiles.save({"model": "fake", "base_url": "http://127.0.0.1:1/mock", "auth": "none", "protocol": "chat", "images": True})
         self.client = MockClient()
-        for target, value in (("app.HISTORY", history), ("app.SESSIONS", Sessions(history)), ("app.PROFILES", profiles)):
+        for target, value in (("app.HISTORY", history), ("app.SESSIONS", Sessions(history)), ("app.PROFILES", profiles), ("app.JOBS", AnalysisJobs())):
             patcher = patch(target, value)
             patcher.start()
             self.addCleanup(patcher.stop)
@@ -80,3 +82,46 @@ class HttpTest(unittest.TestCase):
         self.assertEqual(self.request("/api/preview", {"message": "sample"}, {"Content-Type": "application/json", "Origin": "https://example.invalid"})[0], 403)
         self.assertEqual(self.request("/api/chat", {"message": "sample", "consent": True})[0], 409)
         self.connect.assert_not_called()
+
+    def test_async_preview_progress_and_history(self):
+        identifier = "d" * 32
+        _, preview = self.request("/api/preview", {"conversation_id": identifier, "after_turn": 0, "revision": 0, "message": "首月 1 元。"})
+        status, started = self.request("/api/chat/start", {"preview_id": preview["preview_id"], "consent": True})
+        self.assertEqual(status, 200)
+        path = "/api/jobs/" + started["job_id"]
+        self.assertEqual(self.request(path, headers={"Origin": "https://example.invalid"})[0], 403)
+        for _ in range(100):
+            _, progress = self.request(path)
+            if progress["status"] == "complete":
+                break
+            time.sleep(.01)
+        self.assertEqual(progress["status"], "complete")
+        self.assertTrue(progress["result"]["saved"])
+        self.assertIn("direct_answer", self.request("/api/conversations/" + identifier)[1]["turns"][0]["answer"])
+        self.assertEqual(self.request("/api/chat/start", {"preview_id": preview["preview_id"], "consent": True})[0], 409)
+
+    def test_cancel_in_flight_does_not_save_and_allows_fresh_preview(self):
+        identifier = "e" * 32
+        entered, release = threading.Event(), threading.Event()
+        original = self.client.create
+        def delayed(**options):
+            entered.set()
+            release.wait(2)
+            return original(**options)
+        self.client.create = delayed
+        payload = {"conversation_id": identifier, "after_turn": 0, "revision": 0, "message": "首月 1 元。"}
+        _, preview = self.request("/api/preview", payload)
+        _, started = self.request("/api/chat/start", {"preview_id": preview["preview_id"], "consent": True})
+        try:
+            self.assertTrue(entered.wait(1))
+            self.assertEqual(self.request("/api/jobs/cancel", started)[1]["status"], "cancelling")
+        finally:
+            release.set()
+        for _ in range(100):
+            _, progress = self.request("/api/jobs/" + started["job_id"])
+            if progress["status"] not in ("running", "cancelling"):
+                break
+            time.sleep(.01)
+        self.assertEqual(progress["status"], "cancelled")
+        self.assertEqual(self.request("/api/conversations")[1]["conversations"], [])
+        self.assertEqual(self.request("/api/preview", payload)[0], 200)

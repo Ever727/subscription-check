@@ -18,6 +18,7 @@ from model_api import ModelError, connect, model_configured, test_connection
 from model_profiles import ENV_ID, ProfileStore
 from sessions import Sessions
 from web_tools import search_public_web
+from analysis_jobs import AnalysisJobs
 
 
 WEB = Path(__file__).resolve().parent / "web"
@@ -34,6 +35,7 @@ PRIVATE = WEB.parent / "private-data"
 PROFILES = ProfileStore(PRIVATE / "model-profiles.json")
 HISTORY = ConversationStore(PRIVATE / "conversations.sqlite3")
 SESSIONS = Sessions(HISTORY)
+JOBS = AnalysisJobs()
 HISTORY_PATH = "/api/conversations"
 CHAT_PATH = re.compile(rf"{HISTORY_PATH}/({ID_PATTERN})")
 FILE_PATH = re.compile(rf"{HISTORY_PATH}/({ID_PATTERN})/({TURN_PATTERN})/([1-9][0-9]{{0,2}})")
@@ -58,6 +60,20 @@ def preview_request(data):
 def chat_request(data):
     connection = PROFILES.resolve(data.get("model_id"))
     draft = SESSIONS.consume(data, connection.profile)
+    return run_chat(draft, connection)
+
+
+def start_chat(data):
+    connection = PROFILES.resolve(data.get("model_id"))
+    draft = SESSIONS.consume(data, connection.profile)
+    try:
+        return JOBS.submit(lambda control: run_chat(draft, connection, control))
+    except Exception:
+        SESSIONS.failed(draft)
+        raise
+
+
+def run_chat(draft, connection, control=None):
     try:
         client = connect(connection)
 
@@ -71,12 +87,14 @@ def chat_request(data):
 
         turn = analyze_chat({**draft["payload"], "consent": True}, lambda: client, preview_web_client,
                             previous=draft["previous"], prepared_content=draft["content"],
-                            web_search=search_public_web if draft.get("web_connection") is None else None)
+                            web_search=search_public_web if draft.get("web_connection") is None else None,
+                            progress=control.progress if control else None)
         # Context separation must not reset the conversation's monotonically increasing turn number.
         number = len(draft["state"]["turns"]) + 1
         turn.answer["turn"] = number
         turn.context["turn"] = number
-        return SESSIONS.append(draft, turn, connection.profile.label)
+        save = lambda: SESSIONS.append(draft, turn, connection.profile.label)
+        return control.commit(save) if control else save()
     finally:
         SESSIONS.failed(draft)
 
@@ -101,6 +119,8 @@ POST_HANDLERS = {
     "/api/preview": preview_request,
     "/api/preview/cancel": lambda data: SESSIONS.cancel_preview(data.get("preview_id")),
     "/api/chat": chat_request,
+    "/api/chat/start": start_chat,
+    "/api/jobs/cancel": lambda data: JOBS.cancel(data.get("job_id")),
     "/api/confirm": confirm_request,
     "/api/conversations/save": lambda data: SESSIONS.save(data),
     "/api/conversations/end": lambda data: SESSIONS.end(data),
@@ -151,6 +171,15 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         path = self.path.partition("?")[0]
+        if path.startswith("/api/jobs/"):
+            if not self.local_origin():
+                self.send_json(403, {"error": "请在本机查看分析进度。"})
+                return
+            try:
+                self.send_json(200, JOBS.read(path.removeprefix("/api/jobs/")))
+            except HistoryError as error:
+                self.send_json(error.status, {"error": str(error)})
+            return
         if path == "/api/config":
             if not self.local_origin():
                 self.send_json(403, {"error": "请在本机打开配置页面。"})
@@ -240,6 +269,7 @@ class Handler(BaseHTTPRequestHandler):
 class LocalServer(ThreadingHTTPServer):
     def service_actions(self):
         SESSIONS.reap()
+        JOBS.reap()
 
 
 def main():

@@ -11,7 +11,7 @@ from exit_task import PAGE_OBSERVATIONS, identify, unique, review_observations, 
 from materials import prepare_turn
 from model_api import ModelError, ResponsesClient, extract_with_model, plan_turn, search_public_terms
 from web_evidence import public_links, web_materials
-from task_types import STAGES
+from task_types import STAGES, PUBLIC_OBSERVATIONS
 
 CHANNELS = ("官网", "App Store", "安卓应用内", "微信", "支付宝")
 FOCUS = {
@@ -19,6 +19,7 @@ FOCUS = {
     "cost": "订阅费用和计费周期",
     "renewal": "续费价格和自动续费",
     "cancel": "取消步骤、截止时间和扣费后果",
+    "refund": "退款条件、申请方式、处理时间和取消后的权益",
 }
 OFFLINE_REQUEST = re.compile(r"(?:^|[\n。！？；，,])\s*(?:请)?(?:不要联网|别联网|不要搜索|只看我发的材料)")
 
@@ -62,8 +63,10 @@ def conversation_stage(plan, active, kind, observations):
     return "unknown"
 
 
-def look_up(client, web_client, links, scope, focus, turn, search_tool=None):
+def look_up(client, web_client, links, scope, focus, turn, search_tool=None, progress=None):
     query = {"links": links, "focus": FOCUS[focus]}
+    if search_tool is not None and progress:
+        query["progress"] = progress
     result = (search_tool(scope["service"], scope["channel"], **query) if search_tool is not None
               else search_public_terms(web_client, scope["service"], scope["channel"], **query))
     if links and result["status"] != "complete":
@@ -71,6 +74,8 @@ def look_up(client, web_client, links, scope, focus, turn, search_tool=None):
     materials = web_materials(result, turn)
     if not materials:
         return result, [], [], []
+    if progress:
+        progress("checking_sources", f"已取得 {len(materials)} 页正文，正在核对条款与适用条件…")
     try:
         extraction = extract_with_model(client, materials, {
             "服务": scope["service"], "渠道": scope["channel"], "套餐": scope["plan"],
@@ -79,8 +84,8 @@ def look_up(client, web_client, links, scope, focus, turn, search_tool=None):
         findings, cautions = review_extraction(extraction, materials, scope=scope)
         # Public instructions can support a suggested path, never this user's account state.
         entries = extraction.get("observations", [])
-        entries = [item for item in entries[:20] if isinstance(item, dict) and item.get("field") == "action"] if isinstance(entries, list) else []
-        actions = review_observations({"observations": entries[:1]}, materials, [])
+        entries = [item for item in entries[:20] if isinstance(item, dict) and item.get("field") in PUBLIC_OBSERVATIONS] if isinstance(entries, list) else []
+        actions = review_observations({"observations": entries[:8]}, materials, [])
         for _, _, evidence in actions:
             evidence["requires_review"] = True
     except ModelError:
@@ -90,7 +95,7 @@ def look_up(client, web_client, links, scope, focus, turn, search_tool=None):
 
 
 def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None, *, previous=None, prepared_content=None,
-                 web_search=None):
+                 web_search=None, progress=None):
     if data.get("consent") is not True:
         raise ValueError("请先预览并确认要发送给模型的材料。")
     previous = previous or {}
@@ -103,7 +108,11 @@ def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None, 
     if not isinstance(explicit, dict) or any(not isinstance(v, str) or len(v) > 80 for v in explicit.values()):
         raise ValueError("服务、渠道或套餐名称过长。")
     client = client_factory()
+    if progress:
+        progress("understanding", "正在理解问题和已提交的材料…")
     intake = plan_turn(client, materials, previous_for_model(previous), prepared_content=prepared_content)
+    if progress:
+        progress("checking_materials", "正在核对材料中的条件与来源…")
     plan = intake["plan"]
     identified = {"service": public_service(plan.get("service"), message),
                   "channel": plan.get("channel") if plan.get("channel") in CHANNELS else ""}
@@ -125,12 +134,16 @@ def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None, 
     focus = focus if isinstance(focus, str) and focus in FOCUS else "overview"
     links, saw_link = public_links(message)
     search_requested = bool(message.strip()) and plan.get("search_requested") is True
+    if search_requested and not links and active:
+        links = active.get("web_links", [])[:3]
     should_browse = plan.get("allow_web") is not False and not OFFLINE_REQUEST.search(message)
     search = None
     if should_browse and (links or (search_requested and scope["service"])):
         try:
             web_client = None if web_search is not None else client if web_client_factory is None else web_client_factory(client)
-            search, more_findings, more_cautions, web_actions = look_up(client, web_client, links, scope, focus, turn, web_search)
+            if progress:
+                progress("searching", "正在查找相关订阅条款…")
+            search, more_findings, more_cautions, web_actions = look_up(client, web_client, links, scope, focus, turn, web_search, progress)
             current += more_findings
             cautions += more_cautions
             observations += web_actions
@@ -140,6 +153,8 @@ def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None, 
         search = {"status": "no_sources", "message": "这条链接无法作为公开网页读取，可以发页面文字或截图。"}
     elif should_browse and search_requested:
         search = {"status": "needs_query", "message": "告诉我服务名，或贴上订阅页面链接，我就能查公开条款。"}
+    if progress:
+        progress("composing", "正在整理回答、引用与待确认条件…")
     current = [identify(*item) for item in current]
     if kind in ("correction", "result"):
         for field, _, source in current + observations:
@@ -158,6 +173,7 @@ def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None, 
         "service": scope["service"], "channel": scope["channel"], "scope": scope,
         "focus": focus, "stage": conversation_stage(plan, active, kind, observations), "update_kind": kind,
         "has_search": search is not None,
+        "web_links": links or active.get("web_links", []),
         "findings": unique(active.get("findings", []) + current),
         "observations": unique(active.get("observations", []) + observations),
         "cautions": list(risks.values()), "audit": active.get("audit", []),

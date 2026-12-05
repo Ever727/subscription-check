@@ -11,6 +11,7 @@ from conversations import HistoryError, CONVERSATION_CHANGED, attachment_info, c
 from exit_task import apply_review, render_context, summary_for_model, task_report, unique
 from materials import prepare_turn, FILE_TYPES, word_text
 from model_api import turn_content
+from evidence_scope import annotate_scope, display_evidence
 
 SESSION_TTL = 60 * 60
 PREVIEW_TTL = 5 * 60
@@ -174,6 +175,16 @@ class Sessions:
         if not public["answer"].get("task"):
             public["answer"]["task"] = task_report({"scope": {"service": public["answer"].get("service", "")}})
             public["answer"]["scope_notice"] = "这是旧版本记录，尚无独立的页面状态、权益和付款义务结论；新增项目按未知展示。"
+        if public["answer"].get("answer_version", 0) < 3:
+            for fact in public["answer"].get("facts", []):
+                for value in fact.get("values", []):
+                    value["sources"] = [annotate_scope(source) for source in value.get("sources", [])]
+                    conditional = next((source for source in value["sources"] if source.get("conditional")), None)
+                    if conditional:
+                        value["text"] = display_evidence(value["text"], conditional, fact.get("field"))
+            for review in public["answer"].get("reviews", []):
+                review["evidence"] = annotate_scope(review["evidence"])
+                review["value"] = display_evidence(review["value"], review["evidence"], review.get("field"))
         return public
 
     def read(self, identifier):

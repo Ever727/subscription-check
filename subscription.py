@@ -2,6 +2,7 @@
 
 import re
 from decimal import Decimal
+from evidence_scope import display_evidence, cost_scope_questions
 
 
 MAX_TEXT = 8000
@@ -104,7 +105,12 @@ def extract(field, clauses):
 
 def summarize(field, candidates):
     label, question, format_value, _ = FIELDS[field]
-    values = [{"text": format_value(value), "sources": sources[:5]} for value, sources in candidates.items()]
+    values = []
+    for value, sources in candidates.items():
+        groups = {}
+        for source in sources:
+            groups.setdefault(display_evidence(format_value(value), source, field), []).append(source)
+        values.extend({"text": text, "sources": group[:5]} for text, group in groups.items())
     if len(candidates) == 1:
         value, sources = next(iter(candidates.items()))
         status = "review" if all(source.get("requires_review") for source in sources) else "found"
@@ -178,6 +184,7 @@ def check_conditions(text_materials, months, extracted=(), cautions=(), *, examp
             optional.add("renewal_price")
 
     questions = []
+    questions.extend(cost_scope_questions(extracted))
     for field, (result, _) in readings.items():
         result["field"] = field
         if result["status"] in ("found", "review"):

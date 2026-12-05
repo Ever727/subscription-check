@@ -3,6 +3,7 @@
 import re
 import unicodedata
 from decimal import Decimal
+from evidence_scope import annotate_scope, surrounding_quote
 
 from materials import FILE_TYPES, MAX_FILES, MAX_FILE_SIZE, MAX_MESSAGE_CHARS, MAX_TOTAL_SIZE
 from model_api import CAUTIONS
@@ -37,17 +38,26 @@ def evidence_for(entry, sources):
         return None
     if material.kind == "web" and "[…]" in quote:
         return None
+    if material.kind in ("text", "web"):
+        quote = surrounding_quote(material.content, quote)
+    scope_quote = entry.get("scope_quote", "")
+    if not isinstance(scope_quote, str) or len(scope_quote) > 500:
+        return None
+    scope_quote = scope_quote.strip()
+    if scope_quote and material.kind in ("text", "web") and (scope_quote not in material.content or "[…]" in scope_quote):
+        return None
     location = entry.get("location")
-    return {
+    return annotate_scope({
         "source": material.label,
         "source_id": material.id,
         "quote": quote,
+        "scope_quote": scope_quote,
         "location": location[:80].strip() if isinstance(location, str) and material.kind in ("image", "file") else "",
         "requires_review": True,
         "method": {"text": "模型提取", "image": "模型读图", "file": "模型读文档", "web": "公开网页摘录"}[material.kind],
         **({"turn": material.turn} if material.turn else {}),
         **({"url": material.url} if material.url else {}),
-    }
+    })
 
 
 def backed_amount(value, quote):
@@ -151,6 +161,8 @@ def review_extraction(extracted, materials, *, corroborate=False, diagnostics=No
                         diagnostics.append({"stage": "reanchored", "field": field, "reason": "已改引同一材料内匹配任务范围的明确套餐声明"})
                     elif evidence["requires_review"]:
                         diagnostics.append({"stage": "blocked", "field": field, "reason": "引文尚不足以确认套餐续费规则，需核对原材料"})
+            if evidence.get("conditional"):
+                evidence["requires_review"] = True
             findings.append((field, value, evidence))
         else:
             diagnostics.append({"stage": "rejected", "field": field, "reason": "值与支持范围或引文不符"})

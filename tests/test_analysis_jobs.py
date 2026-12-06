@@ -40,6 +40,23 @@ class AnalysisJobsTest(unittest.TestCase):
         self.assertEqual(self.finished(jobs, token)["result"], {"saved": True})
         self.assertEqual(jobs.cancel(token)["status"], "complete")
 
+    def test_progress_log_is_ordered_deduplicated_bounded_and_copied(self):
+        jobs = AnalysisJobs(clock=lambda: 10)
+        def work(control):
+            for index in range(80):
+                control.progress("reading", "正在读取页面 " + str(index))
+                control.progress("reading", "正在读取页面 " + str(index))
+            snapshot = control.events()
+            snapshot[0]["message"] = "changed copy"
+            return control.commit(lambda: {"events": control.events()})
+        result = self.finished(jobs, jobs.submit(work)["job_id"])
+        self.assertEqual(len(result["events"]), 64)
+        self.assertEqual(result["events"][0]["message"], "正在读取页面 16")
+        self.assertEqual(result["events"][-1], {"stage": "reading", "message": "正在读取页面 79", "seconds": 0})
+        self.assertEqual(result["events"], result["result"]["events"])
+        self.assertNotIn("started_at", result)
+        self.assertNotIn("updated_at", result)
+
     def test_capacity_includes_requests_waiting_for_cancellation(self):
         jobs, entered, release = AnalysisJobs(max_active=1), threading.Event(), threading.Event()
         def work(control):

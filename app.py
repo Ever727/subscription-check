@@ -93,7 +93,10 @@ def run_chat(draft, connection, control=None):
         number = len(draft["state"]["turns"]) + 1
         turn.answer["turn"] = number
         turn.context["turn"] = number
-        save = lambda: SESSIONS.append(draft, turn, connection.profile.label)
+        def save():
+            if control:
+                turn.answer["analysis_process"] = control.events()
+            return SESSIONS.append(draft, turn, connection.profile.label)
         return control.commit(save) if control else save()
     finally:
         SESSIONS.failed(draft)

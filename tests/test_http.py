@@ -97,7 +97,11 @@ class HttpTest(unittest.TestCase):
             time.sleep(.01)
         self.assertEqual(progress["status"], "complete")
         self.assertTrue(progress["result"]["saved"])
-        self.assertIn("direct_answer", self.request("/api/conversations/" + identifier)[1]["turns"][0]["answer"])
+        answer = self.request("/api/conversations/" + identifier)[1]["turns"][0]["answer"]
+        self.assertIn("direct_answer", answer)
+        self.assertEqual([event["stage"] for event in answer["analysis_process"]],
+                         ["queued", "understanding", "checking_materials", "composing"])
+        self.assertEqual(answer["analysis_process"], progress["events"])
         self.assertEqual(self.request("/api/chat/start", {"preview_id": preview["preview_id"], "consent": True})[0], 409)
 
     def test_cancel_in_flight_does_not_save_and_allows_fresh_preview(self):

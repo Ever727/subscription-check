@@ -112,8 +112,12 @@ a { color: var(--brand); text-underline-offset: 3px; }
 .answer-point > p { margin-block: 6px; }
 .answer-point summary, .answer-details > summary { cursor: pointer; color: var(--muted); font-size: .875rem; }
 .answer-details { margin-block: 20px; }
-.analysis-progress { display: flex; gap: 12px; align-items: center; justify-content: space-between; color: var(--muted); font-size: .8125rem; padding-top: 8px; }
-.analysis-progress button { flex: none; }
+.analysis-process { margin-block: 6px 18px; color: var(--muted); font-size: .875rem; }
+.analysis-process > summary { cursor: pointer; padding-block: 6px; overflow-wrap: anywhere; }
+.process-steps { margin: 10px 0; padding-left: 22px; border-left: 2px solid var(--line); list-style: none; }
+.process-steps li { margin-block: 9px; overflow-wrap: anywhere; }
+.process-steps time { display: inline-block; min-width: 3.5em; font-variant-numeric: tabular-nums; color: var(--muted); }
+.process-actions { display: flex; gap: 10px; margin-block: 10px; }
 .examples { display: flex; align-items: center; justify-content: center; gap: 8px; flex-wrap: wrap; margin-top: 24px; }
 .secondary, .example, .quiet {
   border: 1px solid var(--line);

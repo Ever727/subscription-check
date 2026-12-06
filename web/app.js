@@ -25,11 +25,13 @@ const draft = [];
 const filesByTurn = new Map();
 const pendingChats = new Set();
 const runningJobs = new Map();
-const retryReady = new Set();
+const pendingTurns = new Map();
+const monitoringJobs = new Map();
 try {
-  for (const [id, token] of JSON.parse(sessionStorage.getItem("subscription-active-jobs") || "[]").slice(0, 2)) {
+  for (const [id, token, nextTurn] of JSON.parse(sessionStorage.getItem("subscription-active-jobs") || "[]").slice(0, 2)) {
     if (/^[a-f0-9]{32}$/.test(id) && /^[A-Za-z0-9_-]{30,64}$/.test(token)) {
-      runningJobs.set(id, { job_id: token, message: "正在恢复分析进度…", status: "running" });
+      runningJobs.set(id, { job_id: token, message: "正在恢复分析进度…", status: "running",
+        expectedNumber: Number.isInteger(nextTurn) && nextTurn > 0 ? nextTurn : null });
       pendingChats.add(id);
     }
   }
@@ -72,19 +74,14 @@ function updateComposer() {
   document.querySelector("#delete-chat").hidden = !active.saved;
   document.querySelector("#delete-chat").disabled = busy;
   for (const button of document.querySelectorAll("[data-review-turn]")) button.disabled = busy || Number(button.dataset.reviewTurn) !== active.turn;
-  const job = runningJobs.get(active.id);
-  document.querySelector("#analysis-progress").hidden = !job;
-  document.querySelector("#analysis-status").textContent = job?.message || "";
-  document.querySelector("#cancel-analysis").disabled = job?.status === "cancelling";
-  document.querySelector("#retry-analysis").hidden = busy || !retryReady.has(active.id) || (!message.value.trim() && !draft.length);
 }
 
 function storeJobs() {
-  try { sessionStorage.setItem("subscription-active-jobs", JSON.stringify([...runningJobs].map(([id, job]) => [id, job.job_id]))); }
+  try { sessionStorage.setItem("subscription-active-jobs", JSON.stringify([...runningJobs].map(([id, job]) => [id, job.job_id, job.expectedNumber]))); }
   catch { /* Saving opaque progress tokens is optional. */ }
 }
 
-async function pollAnalysis(id, pending) {
+async function pollAnalysis(id) {
   const job = runningJobs.get(id);
   let failures = 0;
   while (true) {
@@ -101,18 +98,149 @@ async function pollAnalysis(id, pending) {
       await new Promise(resolve => setTimeout(resolve, 1000));
       continue;
     }
-    Object.assign(job, { status: result.status, message: result.message });
-    if (pending) pending.textContent = result.message;
+    Object.assign(job, { status: result.status, message: result.message, events: result.events || [] });
+    const record = pendingTurns.get(id);
+    if (record) Object.assign(record, { status: result.status, message: result.message, events: result.events || [] });
+    paintPendingTurn(id);
     if (active.id === id) updateComposer();
     if (["complete", "error", "cancelled"].includes(result.status)) {
       runningJobs.delete(id); pendingChats.delete(id); storeJobs();
       if (result.status === "complete") return result.result;
       const error = new Error(result.message);
       error.status = result.error_status;
+      error.jobStatus = result.status;
       throw error;
     }
     await new Promise(resolve => setTimeout(resolve, 750));
   }
+}
+
+function processSteps(events) {
+  const list = element("ol", "", "process-steps");
+  for (const event of events || []) {
+    const step = element("li");
+    if (Number.isFinite(event.seconds)) step.append(element("time", Math.round(event.seconds) + " 秒"));
+    step.append(document.createTextNode(event.message));
+    list.append(step);
+  }
+  return list;
+}
+
+function analysisProcess(events = [], search) {
+  const details = element("details", "", "analysis-process");
+  details.append(element("summary", "分析过程" + (events.length ? ` · ${events.length} 个步骤` : "")));
+  if (events.length) details.append(processSteps(events));
+  if (search) details.append(webBlock(search));
+  return details;
+}
+
+function discardPendingTurn(id) {
+  const record = pendingTurns.get(id);
+  if (!record) return;
+  record.turn?.user.remove(); record.turn?.assistant.remove();
+  for (const file of record.files || []) URL.revokeObjectURL(file.url);
+  pendingTurns.delete(id);
+}
+
+async function stopAnalysis(id) {
+  const job = runningJobs.get(id);
+  if (!job) return;
+  try {
+    const result = await post("/api/jobs/cancel", { job_id: job.job_id });
+    Object.assign(job, { status: result.status, message: result.message });
+    const record = pendingTurns.get(id);
+    if (record) Object.assign(record, { status: result.status, message: result.message });
+    paintPendingTurn(id);
+  } catch (error) {
+    const record = pendingTurns.get(id);
+    if (record) { record.error = error.message; paintPendingTurn(id); }
+  }
+}
+
+function retryAnalysis(id) {
+  const record = pendingTurns.get(id);
+  if (!record || active.id !== id || conversationBusy()) return;
+  if (message.value.trim() || draft.length) {
+    record.error = "输入框里还有新草稿，请先处理草稿再重试这一轮。";
+    paintPendingTurn(id);
+    return;
+  }
+  message.value = record.text;
+  draft.push(...record.files.map(file => ({ ...file, url: URL.createObjectURL(file.file) })));
+  document.querySelector("#update-kind").value = record.updateKind;
+  for (const key of ["service", "channel", "plan"]) document.querySelector("#scope-" + key).value = record.scope[key] || "";
+  discardPendingTurn(id);
+  renderDraft(); updateComposer();
+  form.requestSubmit();
+}
+
+function paintPendingTurn(id) {
+  const record = pendingTurns.get(id);
+  if (!record || active.id !== id) return;
+  welcome.hidden = true;
+  if (!record.turn) record.turn = appendTurn(record.text || "", record.files || [], record.modelLabel || "正在恢复的任务");
+  else if (!record.turn.assistant.isConnected) thread.append(record.turn.user, record.turn.assistant);
+  if (!record.ui) {
+    const details = element("details", "", "analysis-process");
+    const summary = element("summary");
+    summary.setAttribute("role", "status");
+    const steps = element("div");
+    details.append(summary, steps);
+    const failure = element("p", "", "error");
+    const actions = element("div", "", "process-actions");
+    const stop = element("button", "停止", "quiet");
+    const retry = element("button", "重新预览并重试", "secondary");
+    const resume = element("button", "重新连接进度", "secondary");
+    for (const button of [stop, retry, resume]) button.type = "button";
+    stop.addEventListener("click", () => stopAnalysis(id));
+    retry.addEventListener("click", () => retryAnalysis(id));
+    resume.addEventListener("click", () => monitorAnalysis(id));
+    actions.append(stop, retry, resume);
+    record.turn.body.replaceChildren(details, failure, actions);
+    record.ui = { summary, steps, failure, stop, retry, resume };
+  }
+  const { summary, steps, failure, stop, retry, resume } = record.ui;
+  summary.textContent = "分析过程 · " + ({ error: "分析未完成", cancelled: "已停止", disconnected: "连接中断" }[record.status] || record.message || "正在准备分析…");
+  const signature = JSON.stringify(record.events || []);
+  if (record.eventSignature !== signature) {
+    steps.replaceChildren(processSteps(record.events));
+    record.eventSignature = signature;
+  }
+  failure.textContent = record.error || (["error", "cancelled", "disconnected"].includes(record.status) ? record.message : "");
+  failure.hidden = !failure.textContent;
+  stop.hidden = !runningJobs.has(id);
+  stop.disabled = record.status === "cancelling";
+  retry.hidden = runningJobs.has(id) || !(record.text || record.files?.length);
+  resume.hidden = record.status !== "disconnected";
+}
+
+function monitorAnalysis(id) {
+  if (monitoringJobs.has(id)) return monitoringJobs.get(id);
+  const record = pendingTurns.get(id);
+  if (record) record.error = "";
+  const promise = (async () => {
+    try {
+      await pollAnalysis(id);
+      discardPendingTurn(id);
+      if (active.id === id) await restoreConversation(active);
+      loadHistory();
+    } catch (error) {
+      const record = pendingTurns.get(id);
+      if (record) {
+        record.status = runningJobs.has(id) ? "disconnected" : error.jobStatus || "error";
+        record.message = error.message;
+        paintPendingTurn(id);
+      }
+      // A restarted service may have committed the answer before its job token
+      // disappeared. Read history before offering another paid request.
+      if ([404, 409].includes(error.status) && active.id === id) await restoreConversation(active);
+    } finally {
+      monitoringJobs.delete(id);
+      if (active.id === id) { updateComposer(); renderDraft(); paintPendingTurn(id); }
+    }
+  })();
+  monitoringJobs.set(id, promise);
+  return promise;
 }
 
 function externalLink(label, href) {
@@ -350,6 +478,8 @@ async function restoreConversation(view) {
     view.turn = turns.at(-1)?.number || 0;
     view.revision = snapshot.revision;
     view.saved = snapshot.saved;
+    const pending = pendingTurns.get(view.id);
+    if (pending?.expectedNumber && view.turn >= pending.expectedNumber) discardPendingTurn(view.id);
     let last;
     for (const saved of turns) last = appendSavedTurn(saved, view.id);
     last?.assistant.scrollIntoView({ block: "start" });
@@ -363,6 +493,7 @@ async function restoreConversation(view) {
       threadStatus.hidden = true;
       updateComposer();
       renderDraft();
+      paintPendingTurn(view.id);
     }
   }
 }
@@ -413,6 +544,7 @@ function quoteBlock(source) {
 function directAnswerBlock(answer) {
   const block = element("section", "", "answer-brief");
   block.append(element("p", answer.intro));
+  if (answer.source_notice) block.append(element("p", answer.source_notice, "notice"));
   for (const item of answer.items || []) {
     const section = element("div", "", "answer-point");
     const label = element("p");
@@ -604,6 +736,7 @@ function taskCards(items) {
 function renderAnswer(body, data, id, number) {
   const nodes = [];
   const sections = {};
+  if (data.analysis_process?.length || data.search) nodes.push(analysisProcess(data.analysis_process, data.search));
   if (data.direct_answer) nodes.push(directAnswerBlock(data.direct_answer));
   const stage = data.presentation?.stage || "unknown";
   const lead = data.presentation?.lead || (data.estimate ? "cost" : data.search ? "search" : "terms");
@@ -642,7 +775,6 @@ function renderAnswer(body, data, id, number) {
     for (const question of data.cost_questions) list.append(element("li", question));
     sections.cost.append(list);
   }
-  if (data.search) sections.search = webBlock(data.search);
   const facts = factsList(data.facts);
   if (facts.children.length) {
     sections.terms = element("details", "", "terms-result");
@@ -650,7 +782,7 @@ function renderAnswer(body, data, id, number) {
     sections.terms.append(element("summary", "价格、续费与退出条款"), facts);
   }
   const more = data.direct_answer ? element("details", "", "answer-details") : null;
-  if (more) more.append(element("summary", "详细条款与查找过程"));
+  if (more) more.append(element("summary", "详细条款与核对结果"));
   for (const key of new Set([lead, "search", "terms", "task", "cost"])) {
     if (sections[key]) (more || { append: node => nodes.push(node) }).append(sections[key]);
   }
@@ -740,6 +872,7 @@ function appendTurn(text, files, modelLabel) {
     list.append(...files.map(attachmentTile));
     user.append(list);
   }
+  user.hidden = !text.trim() && !files.length;
   assistant.append(element("p", "订阅有数 · " + modelLabel, "assistant-name"), body);
   welcome.hidden = true;
   thread.append(user, assistant);
@@ -803,28 +936,27 @@ form.addEventListener("submit", async (event) => {
       if (active === view) welcome.hidden = Boolean(thread.children.length);
       return;
     }
-    pending.textContent = "正在核对你已确认发送的材料…";
-    retryReady.delete(id);
+    pending.textContent = "正在提交已确认的材料…";
     const started = await post("/api/chat/start", { preview_id: preview.preview_id, consent: true, model_id: model.id });
-    runningJobs.set(id, { job_id: started.job_id, status: "running", message: pending.textContent });
+    // The accepted message owns separate attachment URLs. Clearing the composer
+    // must not revoke images that are now visible in the conversation.
+    const sentFiles = files.map(file => ({ ...file, url: URL.createObjectURL(file.file) }));
+    discardPendingTurn(id);
+    turn.user.remove(); turn.assistant.remove();
+    const record = { text, files: sentFiles, modelLabel: model.label, updateKind, scope,
+      expectedNumber: view.turn + 1, status: "running", message: "正在准备分析…", events: [] };
+    pendingTurns.set(id, record);
+    runningJobs.set(id, { job_id: started.job_id, status: "running", message: record.message, expectedNumber: record.expectedNumber });
     storeJobs();
-    const saved = await pollAnalysis(id, pending);
     if (active === view) {
       clearDraft();
-      turn.user.remove();
-      turn.assistant.remove();
-      view.turn = saved.number;
-      view.revision = saved.revision;
-      view.saved = saved.saved;
       document.querySelector("#update-kind").value = "supplement";
       for (const field of document.querySelectorAll("#task-inputs input")) field.value = "";
-      appendSavedTurn(saved, id).assistant.scrollIntoView({ block: "start" });
-    } else if (active.id === id) {
-      await restoreConversation(active);
     }
-    loadHistory();
+    paintPendingTurn(id);
+    updateComposer();
+    await monitorAnalysis(id);
   } catch (error) {
-    if (!runningJobs.has(id)) retryReady.add(id);
     if (active === view) {
       turn.user.remove();
       turn.assistant.remove();
@@ -843,17 +975,6 @@ form.addEventListener("submit", async (event) => {
     }
   }
 });
-
-document.querySelector("#cancel-analysis").addEventListener("click", async () => {
-  const job = runningJobs.get(active.id);
-  if (!job) return;
-  try {
-    const result = await post("/api/jobs/cancel", { job_id: job.job_id });
-    Object.assign(job, { status: result.status, message: result.message });
-    updateComposer();
-  } catch (error) { errorMessage(error.message); }
-});
-document.querySelector("#retry-analysis").addEventListener("click", () => form.requestSubmit());
 
 attach.addEventListener("click", () => fileInput.click());
 fileInput.addEventListener("change", () => {
@@ -897,6 +1018,7 @@ document.querySelector("#delete-chat").addEventListener("click", async () => {
   updateComposer();
   try {
     await post("/api/conversations/delete", { conversation_id: view.id, revision: view.revision });
+    discardPendingTurn(view.id);
     if (active === view) openConversation("");
     loadHistory();
   } catch (error) {
@@ -928,10 +1050,9 @@ window.addEventListener("focus", loadHistory);
 openConversation(locationConversation(), false);
 loadHistory();
 loadSetup();
-for (const [id] of runningJobs) {
-  pollAnalysis(id).then(async () => {
-    if (active.id === id) await restoreConversation(active);
-    loadHistory();
-  }).catch(error => { if (active.id === id) errorMessage(error.message); })
-    .finally(() => { if (active.id === id) updateComposer(); });
+for (const [id, job] of runningJobs) {
+  pendingTurns.set(id, { text: "", files: [], status: "running", message: job.message,
+    expectedNumber: job.expectedNumber, events: [] });
+  paintPendingTurn(id);
+  monitorAnalysis(id);
 }

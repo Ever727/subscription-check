@@ -21,7 +21,12 @@ class Control:
         with self.jobs.lock:
             if self.job["cancel_requested"]:
                 raise Cancelled()
+            self.jobs.record(self.job, stage, message)
             self.job.update(stage=stage, message=message, updated_at=self.jobs.clock())
+
+    def events(self):
+        with self.jobs.lock:
+            return deepcopy(self.job["events"])
 
     def commit(self, callback):
         # Cancellation and history commit are serialized: a cancelled job can
@@ -40,6 +45,14 @@ class AnalysisJobs:
         self.lock = RLock()
         self.jobs = {}
 
+    def record(self, job, stage, message):
+        events = job["events"]
+        if events and events[-1]["stage"] == stage and events[-1]["message"] == message:
+            return
+        events.append({"stage": stage, "message": message,
+                       "seconds": round(max(0, self.clock() - job["started_at"]), 1)})
+        del events[:-64]
+
     def reap(self):
         with self.lock:
             for token, job in list(self.jobs.items()):
@@ -56,7 +69,8 @@ class AnalysisJobs:
                 raise HistoryError(429, "已有分析正在进行，请稍后重试。")
             token = token_urlsafe(32)
             job = {"status": "running", "stage": "queued", "message": "正在准备分析…",
-                   "cancel_requested": False, "updated_at": self.clock()}
+                   "cancel_requested": False, "updated_at": self.clock(), "started_at": self.clock(), "events": []}
+            self.record(job, "queued", job["message"])
             self.jobs[token] = job
 
         def run():
@@ -96,7 +110,7 @@ class AnalysisJobs:
             job = self.jobs.get(token) if isinstance(token, str) else None
             if not job:
                 raise HistoryError(404, "分析记录已过期或服务已重启，请从历史会话查看结果。")
-            return deepcopy({key: value for key, value in job.items() if key not in ("cancel_requested", "updated_at")})
+            return deepcopy({key: value for key, value in job.items() if key not in ("cancel_requested", "updated_at", "started_at")})
 
     def cancel(self, token):
         with self.lock:

@@ -37,7 +37,7 @@ async function boot(t, options = {}) {
   const state = { previews: [], starts: 0, previewCancelled: 0, stopCalls: 0, previewOK: true,
     startStatus: 200, progress: { status: 'running', message: event.message, events: [event] },
     gate: deferred(), saved: options.saved || [], id: identifier, revoked: new Set(), blobCount: 0,
-    pollFailures: 0, pollCalls: 0, previewGate: null };
+    pollFailures: 0, pollCalls: 0, previewGate: null, confirmations: [] };
   window.matchMedia = () => ({ matches: false, addEventListener() {} });
   window.HTMLElement.prototype.scrollIntoView = function () {};
   window.HTMLElement.prototype.scrollTo = function () {};
@@ -56,6 +56,11 @@ async function boot(t, options = {}) {
     if (url.startsWith('/api/conversations/')) return response({ turns: state.saved, revision: state.saved.length, saved: Boolean(state.saved.length) });
     if (url === '/api/preview') { state.previews.push(body); state.id = body.conversation_id; return response({ preview_id: 'preview-' + state.previews.length }); }
     if (url === '/api/preview/cancel') { state.previewCancelled++; return response({}); }
+    if (url === '/api/confirm') {
+      state.confirmations.push(body);
+      state.saved = state.saved.map(turn => turn.number === body.turn ? { ...turn, answer: { ...turn.answer, reviews: [] } } : turn);
+      return response({ revision: 2 });
+    }
     if (url === '/api/chat/start') {
       state.starts++;
       return response(state.startStatus === 200 ? { job_id: token } : { error: '提交失败，请重试。' }, state.startStatus);
@@ -230,3 +235,143 @@ test('reconnecting interrupted progress does not resend a paid request', async t
   assert.equal(h.state.starts, 1);
   assert.equal(h.state.previews.length, 1);
 });
+
+function formatFixture() {
+  const evidence = { id: 'policy-evidence', source: '示例视频会员协议', source_id: 'W1', turn: 1,
+    url: 'https://example.org/terms', quote: '取消自动续费后，本期权益保留至到期日。',
+    scope_quote: '适用于已支付本期费用的用户。', conditional: true, requires_review: true };
+  const value = { text: evidence.quote, sources: [evidence] };
+  const specific = { field: 'entitlement_terms', label: '取消后的权益规则', status: 'review', values: [value] };
+  const generic = { ...specific, field: 'policy_terms', label: '与你的问题相关的条款' };
+  return { evidence, specific, data: {
+    direct_answer: { intro: '根据当前材料，相关条款如下：', items: [generic, specific], next_steps: ['请确认购买渠道。'] },
+    facts: [], questions: [], presentation: { focus: 'refund', lead: 'terms' },
+    task: { title: '订阅条件核对', scope: { service: '示例视频' }, items: [generic, specific] },
+    reviews: [{ evidence_id: evidence.id, field: specific.field, label: specific.label, value: evidence.quote, evidence }],
+    analysis_process: [event], search: { status: 'complete', results: [
+      { text: '搜索摘要不是经过核对的回答', citations: [{ title: evidence.source, url: evidence.url }] },
+      { text: '同一页面的另一条搜索摘要', citations: [{ title: evidence.source, url: evidence.url }] },
+    ], research: { queries: [{ query: '示例视频取消条件', status: 'complete' }], reads: [], source_count: 1 } },
+  } };
+}
+
+test('reply has one reading flow, deduplicated citations, and a single evidence panel', async t => {
+  const fixture = formatFixture();
+  const h = await boot(t, { restore: true, saved: [{ ...savedTurn, answer: fixture.data }] });
+  await waitFor(() => h.q('.answer-evidence'));
+  assert.equal(h.q('.answer-brief').querySelectorAll('.answer-paragraph').length, 1);
+  assert.equal(h.q('.answer-brief h3').textContent, '取消后的权益规则');
+  assert.equal(h.q('.assistant-body > h2'), null);
+  assert.equal(h.q('.task-cards'), null);
+  assert.equal(h.q('.assistant-body details details'), null);
+  assert.equal(h.q('.assistant-body').querySelectorAll(':scope > details').length, 2);
+  assert.equal(h.q('.evidence-list').children.length, 1);
+  assert.equal(h.q('.process-sources').children.length, 1);
+  assert.equal(h.q('.analysis-process').textContent.includes('搜索摘要不是经过核对的回答'), false);
+  const details = h.q('.answer-evidence');
+  assert.equal(details.open, false);
+  h.q('.answer-brief .reference-link').click();
+  assert.equal(details.open, true);
+  assert.equal(h.window.document.activeElement, h.q('.evidence-list li'));
+  assert.match(h.q('.evidence-list').textContent, /适用于已支付本期费用的用户/);
+  assert.equal(h.state.starts, 0);
+});
+
+test('equal prices stay separate and conflicting qualifications retain distinct references', async t => {
+  const fixture = formatFixture();
+  const first = { field: 'first_price', label: '首期价格', status: 'found', values: [{ text: '10 元', sources: [fixture.evidence] }] };
+  const renewal = { ...first, field: 'renewal_price', label: '续费价格' };
+  const cutoff = { field: 'cutoff', label: '取消截止时间', status: 'conflict', values: [
+    { text: '24 小时', sources: [{ ...fixture.evidence, quote: '请提前 24 小时取消。', scope_quote: '仅适用于试用期。' }] },
+    { text: '24 小时', sources: [{ ...fixture.evidence, quote: '请提前 24 小时取消。', scope_quote: '仅适用于指定套餐。' }] },
+  ] };
+  const data = { ...fixture.data, direct_answer: { intro: '核对结果', items: [first, renewal, cutoff], next_steps: [] },
+    facts: [first, renewal, cutoff], task: { items: [], scope: {} }, reviews: [] };
+  const h = await boot(t, { restore: true, saved: [{ ...savedTurn, answer: data }] });
+  await waitFor(() => h.q('.answer-evidence'));
+  assert.equal(h.q('.answer-brief [data-field="first_price"] .answer-paragraph').textContent, '10 元[1]');
+  assert.equal(h.q('.answer-brief [data-field="renewal_price"] .answer-paragraph').textContent, '10 元[1]');
+  assert.match(h.q('[data-field="cutoff"] h3').textContent, /依据存在差异/);
+  assert.equal(h.q('[data-field="cutoff"]').querySelectorAll('.answer-paragraph').length, 2);
+  assert.equal(h.q('.evidence-list').children.length, 3);
+  assert.match(h.q('.evidence-list').textContent, /仅适用于试用期/);
+  assert.match(h.q('.evidence-list').textContent, /仅适用于指定套餐/);
+  assert.equal(h.q('.answer-evidence .answer-sections'), null);
+});
+
+test('cost questions show the available estimate in the main reply', async t => {
+  const fixture = formatFixture();
+  const data = { ...fixture.data, presentation: { focus: 'cost', lead: 'cost' }, duration_explicit: true, months: 3,
+    estimate: { months: 3, amount: '51.00 元', formula: '1 + 25 × 2', notes: ['费用示例不代表账户剩余账单。'] } };
+  const h = await boot(t, { restore: true, saved: [{ ...savedTurn, answer: data }] });
+  await waitFor(() => h.q('.answer-brief .estimate'));
+  assert.equal(h.q('.answer-brief .amount').textContent, '51.00 元');
+  assert.equal(h.q('.estimate').closest('details'), null);
+  assert.match(h.q('.estimate').textContent, /费用示例不代表账户剩余账单/);
+});
+
+test('moving review controls preserves explicit confirmation and latest-turn protection', async t => {
+  const fixture = formatFixture();
+  const turns = [1, 2].map(number => ({ ...savedTurn, number, answer: fixture.data }));
+  const h = await boot(t, { restore: true, saved: turns });
+  await waitFor(() => h.q('[data-review-turn="2"]'));
+  const old = h.q('[data-review-turn="1"]');
+  const latest = h.q('[data-review-turn="2"]');
+  assert.equal(old.disabled, true);
+  assert.equal(latest.disabled, false);
+  assert.equal(latest.closest('details').className, 'answer-evidence');
+  latest.closest('details').open = true;
+  h.window.confirm = () => false;
+  latest.click();
+  assert.equal(h.state.confirmations.length, 0);
+  h.window.confirm = () => true;
+  latest.click();
+  await waitFor(() => h.state.confirmations.length === 1 && !h.q('[data-review-turn="2"]'));
+  assert.equal(h.state.confirmations[0].turn, 2);
+  assert.deepEqual(h.state.confirmations[0].decisions, [{ evidence_id: 'policy-evidence', action: 'confirm' }]);
+  assert.equal(h.state.starts, 0);
+});
+
+test('a failed search does not display empty result sections or unrelated price prompts', async t => {
+  const data = { facts: [], questions: [], cost_questions: ['请补充首期价格'], task: { title: '订阅条件核对', items: [], scope: {} },
+    direct_answer: { intro: '这次联网查找没有取得可引用的条款。', items: [], next_steps: ['来源页面暂时无法读取。'] },
+    presentation: { focus: 'refund', lead: 'search' }, search: { status: 'no_sources', message: '来源页面暂时无法读取。' } };
+  const h = await boot(t, { restore: true, saved: [{ ...savedTurn, answer: data }] });
+  await waitFor(() => h.q('.answer-brief'));
+  assert.match(h.q('.answer-brief').textContent, /来源页面暂时无法读取/);
+  assert.equal(h.q('.answer-evidence'), null);
+  assert.equal(h.q('.assistant-body > h2'), null);
+  assert.equal(h.q('.assistant-body').textContent.includes('请补充首期价格'), false);
+});
+
+test('legacy results still render and source markup remains inert text', async t => {
+  const fixture = formatFixture();
+  const literal = '<img src=x onerror="window.sourceExecuted=true"> **原文中的符号**';
+  const evidence = { ...fixture.evidence, quote: literal };
+  const data = { service: '示例视频', facts: [{ field: 'policy_terms', label: '相关条款', status: 'review',
+    values: [{ text: literal, sources: [evidence] }] }], questions: [] };
+  const h = await boot(t, { restore: true, saved: [{ ...savedTurn, answer: data }] });
+  await waitFor(() => h.q('.answer-evidence'));
+  assert.match(h.q('.answer-brief').textContent, /示例视频/);
+  assert.equal(h.q('.answer-brief .answer-paragraph').textContent, literal + '[1]');
+  assert.equal(h.q('.assistant-body img'), null);
+  assert.equal(h.window.sourceExecuted, undefined);
+  assert.equal(h.q('.evidence-list blockquote p').textContent, literal);
+});
+
+if (process.env.SUBSCRIPTION_REPLY_SAMPLE) {
+  test('the locally saved reply renders without repeated main clauses or nested accordions', async t => {
+    const sample = JSON.parse(fs.readFileSync(process.env.SUBSCRIPTION_REPLY_SAMPLE, 'utf8'));
+    const h = await boot(t, { restore: true, saved: [sample] });
+    await waitFor(() => h.q('.answer-evidence'));
+    const paragraphs = [...h.q('.answer-brief').querySelectorAll('.answer-paragraph')].map(node => node.textContent);
+    assert.ok(paragraphs.length > 0);
+    assert.equal(new Set(paragraphs).size, paragraphs.length);
+    assert.equal(h.q('.assistant-body details details'), null);
+    for (const item of sample.answer.direct_answer.items) for (const value of item.values) {
+      assert.ok(h.q('.answer-brief').textContent.includes(value.text));
+      for (const source of value.sources) assert.ok(h.q('.evidence-list').textContent.includes(source.quote));
+    }
+    assert.equal(h.state.starts, 0);
+  });
+}

@@ -541,85 +541,98 @@ function quoteBlock(source) {
   return block;
 }
 
-function directAnswerBlock(answer) {
-  const block = element("section", "", "answer-brief");
-  block.append(element("p", answer.intro));
-  if (answer.source_notice) block.append(element("p", answer.source_notice, "notice"));
-  for (const item of answer.items || []) {
-    const section = element("div", "", "answer-point");
-    const label = element("p");
-    label.append(element("strong", item.label + (item.status === "conflict" ? "（存在差异）" : "")));
-    section.append(label);
-    for (const value of item.values) {
-      section.append(element("p", value.text));
-      const evidence = element("details");
-      evidence.append(element("summary", item.status === "review" ? "核对原文与适用条件" : "查看原文依据"));
-      for (const source of value.sources) evidence.append(quoteBlock(source));
-      section.append(evidence);
+function evidenceKey(source) {
+  return JSON.stringify([source.source, source.url, source.source_id, source.turn, source.quote,
+    source.scope_quote, source.location, source.provenance, source.validity]);
+}
+
+function evidencePanel(id, number) {
+  const node = element("details", "", "answer-evidence");
+  const summary = element("summary", "查看依据与详情");
+  const sources = element("section", "", "evidence-section");
+  const list = element("ol", "", "evidence-list");
+  sources.append(element("h3", "引用原文"), list);
+  node.append(summary, sources);
+  const entries = new Map();
+  return { node, summary, sources, entries,
+    cite(records = []) {
+      const refs = element("span", "", "inline-references");
+      const seen = new Set();
+      for (const source of records) {
+        const key = evidenceKey(source);
+        if (seen.has(key)) continue;
+        seen.add(key);
+        if (!entries.has(key)) {
+          const item = element("li");
+          const index = entries.size + 1;
+          item.id = "evidence-" + id + "-" + number + "-" + index;
+          item.tabIndex = -1;
+          item.append(quoteBlock(source));
+          list.append(item);
+          entries.set(key, { item, index });
+        }
+        const { item, index } = entries.get(key);
+        const link = element("a", "[" + index + "]", "reference-link");
+        link.href = "#" + item.id;
+        link.setAttribute("aria-label", "查看引用 " + index + "：" + (source.source || "原文"));
+        link.addEventListener("click", event => {
+          event.preventDefault();
+          node.open = true;
+          item.scrollIntoView({ block: "nearest" });
+          item.focus({ preventScroll: true });
+        });
+        refs.append(link);
+      }
+      return refs;
+    },
+  };
+}
+
+function answerRows(items, evidence, seen) {
+  const block = element("div", "", "answer-sections");
+  // Prefer a specific topic label when a generic policy row repeats it.
+  const ordered = [...items.filter(item => item.field !== "policy_terms"), ...items.filter(item => item.field === "policy_terms")];
+  for (const item of ordered) {
+    const section = element("section", "", "answer-section");
+    section.dataset.field = item.field;
+    const label = { policy_terms: "相关条款", action: "操作说明" }[item.field] || item.label;
+    for (const value of item.values || []) {
+      // A generic policy can repeat a specific topic, but equal values for
+      // different fields (e.g. first and renewal prices) are distinct facts.
+      const key = JSON.stringify([value.text, item.status, (value.sources || []).map(evidenceKey).sort()]);
+      const fields = seen.get(key) || new Set();
+      if (fields.has(item.field) || fields.has("policy_terms") || (item.field === "policy_terms" && fields.size)) continue;
+      fields.add(item.field);
+      seen.set(key, fields);
+      const paragraph = element("p", value.text, "answer-paragraph");
+      paragraph.append(evidence.cite(value.sources));
+      section.append(paragraph);
     }
+    if (!section.children.length) continue;
+    section.prepend(element("h3", label + (item.status === "conflict" ? "（依据存在差异）" : "")));
+    if (item.status === "conflict" && item.question) section.append(element("p", item.question, "answer-note"));
     block.append(section);
   }
-  if (answer.next_steps?.length) {
-    block.append(element("p", "还需确认：", "hint"));
-    const steps = element("ul");
-    for (const text of answer.next_steps) steps.append(element("li", text));
-    block.append(steps);
+  if (block.children.length === 1 && block.firstElementChild.dataset.field === "policy_terms") {
+    block.firstElementChild.querySelector("h3").remove();
   }
   return block;
-}
-
-function factsList(facts) {
-  const list = element("div", "", "facts");
-  for (const fact of facts) {
-    if (!fact.values.length) continue;
-    const details = element("details", "", "fact");
-    details.open = fact.status === "conflict" || fact.status === "review";
-    const summary = element("summary");
-    summary.append(element("span", fact.label, "fact-label"));
-    if (fact.status === "conflict") summary.append(element("span", "有差异", "flag"));
-    if (fact.status === "review") summary.append(element("span", "待核对", "flag"));
-    summary.append(element("span", fact.values.map((item) => item.text).join(" / "), "fact-value"));
-    details.append(summary);
-    for (const value of fact.values) for (const source of value.sources) details.append(quoteBlock(source));
-    list.append(details);
-  }
-  return list;
-}
-
-function citedText(part) {
-  const paragraph = element("p", "", "web-text");
-  const chars = Array.from(part.text);
-  const citations = [...part.citations].sort((a, b) => (a.start ?? Infinity) - (b.start ?? Infinity));
-  let offset = 0;
-  const trailing = [];
-  function link(citation) {
-    const node = externalLink(citation.title, citation.url);
-    node.className = "citation";
-    return node;
-  }
-  for (const citation of citations) {
-    const { start, end } = citation;
-    if (!Number.isInteger(start) || !Number.isInteger(end) || start < offset || end <= start || end > chars.length) {
-      trailing.push(citation);
-      continue;
-    }
-    const cited = chars.slice(start, end).join("");
-    paragraph.append(chars.slice(offset, start).join(""));
-    if (!cited.includes("://")) paragraph.append(cited);
-    paragraph.append(" ", link(citation));
-    offset = end;
-  }
-  paragraph.append(chars.slice(offset).join(""));
-  for (const citation of trailing) paragraph.append(" ", link(citation));
-  return paragraph;
 }
 
 function webBlock(result) {
   const block = element("section", "", "web");
   if (result.status === "complete") {
-    block.append(element("h3", "查到的公开资料"));
+    block.append(element("h3", "查到的网页"));
     if (result.queried_at) block.append(element("p", "查询于 " + new Date(result.queried_at).toLocaleString("zh-CN"), "hint"));
-    block.append(...result.results.map(citedText));
+    const links = new Map();
+    for (const part of result.results || []) for (const citation of part.citations || []) links.set(citation.url, citation.title);
+    const list = element("ul", "", "process-sources");
+    for (const [url, title] of links) {
+      const row = element("li");
+      row.append(externalLink(title || url, url));
+      list.append(row);
+    }
+    if (list.children.length) block.append(list);
     if (result.note) block.append(element("p", result.note, "hint"));
   } else {
     block.append(element("p", result.message || "这次没找到可引用的公开条款。可以贴原文、页面截图或协议。"));
@@ -628,8 +641,8 @@ function webBlock(result) {
     const research = result.research;
     const queries = Array.isArray(research.queries) ? research.queries : [];
     const reads = Array.isArray(research.reads) ? research.reads : [];
-    const details = element("details", "", "research-details");
-    details.append(element("summary", `查看查找过程 · ${queries.length} 次搜索 · ${research.source_count || 0} 页正文`));
+    const details = element("section", "", "research-details");
+    details.append(element("h3", `查找记录 · ${queries.length} 次搜索 · ${research.source_count || 0} 页正文`));
     if (queries.length) {
       const list = element("ol");
       for (const query of queries) {
@@ -696,136 +709,133 @@ function estimateBlock(data) {
   return block;
 }
 
-function questionsBlock(data) {
-  const block = element("div", "", "guidance");
-  block.append(element("p", "还有条件待核实。"));
-  const list = element("ul");
-  for (const text of data.questions.slice(0, 2)) list.append(element("li", text));
-  block.append(list);
-  if (data.questions.length > 2) {
-    const rest = element("details", "", "remaining");
-    rest.append(element("summary", "查看其余待核实条件"));
-    const more = element("ul");
-    for (const text of data.questions.slice(2)) more.append(element("li", text));
-    rest.append(more);
-    block.append(rest);
-  }
-  return block;
-}
-
-function taskCards(items) {
-  const cards = element("div", "", "task-cards");
-  const flags = { unknown: "尚未核实", review: "请对照材料核对", conflict: "依据存在差异", found: "已有材料依据" };
-  for (const item of items) {
-    const card = element("section", "", "task-card");
-    card.append(element("h3", item.label), element("span", flags[item.status], "status-" + item.status));
-    for (const value of item.values) {
-      card.append(element("p", value.text));
-      const sources = element("details");
-      sources.open = item.status === "conflict" || item.status === "review";
-      sources.append(element("summary", "查看依据"));
-      for (const source of value.sources) sources.append(quoteBlock(source));
-      card.append(sources);
-    }
-    if (item.question) card.append(element("p", item.question, "hint"));
-    cards.append(card);
-  }
-  return cards;
-}
-
 function renderAnswer(body, data, id, number) {
   const nodes = [];
-  const sections = {};
+  const evidence = evidencePanel(id, number);
+  const seen = new Map();
+  const allRows = [...(data.facts || []), ...(data.task?.items || [])];
+  const direct = data.direct_answer;
+  const focus = data.presentation?.focus || "overview";
+  const lead = data.presentation?.lead || (data.estimate ? "cost" : "terms");
   if (data.analysis_process?.length || data.search) nodes.push(analysisProcess(data.analysis_process, data.search));
-  if (data.direct_answer) nodes.push(directAnswerBlock(data.direct_answer));
-  const stage = data.presentation?.stage || "unknown";
-  const lead = data.presentation?.lead || (data.estimate ? "cost" : data.search ? "search" : "terms");
-  if (data.task?.title) nodes.push(element("h2", data.task.title));
-  if (data.service && !data.task?.scope?.service) nodes.push(element("p", data.service, "hint"));
-  if (data.scope_notice) nodes.push(element("p", data.scope_notice, "notice"));
-  if (data.material_notice) nodes.push(element("p", data.material_notice, "notice"));
-  if (data.task) {
-    const visibleFields = data.task.visible_fields;
-    const items = data.task.items.filter(item => Array.isArray(visibleFields)
-      ? visibleFields.includes(item.field) : item.values.length > 0);
-    const otherItems = data.task.items.filter(item => !items.includes(item) && item.values.length > 0);
-    const task = element("section", "", "task-report");
-    const scope = Object.values(data.task.scope || {}).filter(Boolean);
-    if (scope.length) nodes.push(element("p", "适用范围 · " + scope.join(" · "), "hint"));
-    if (items.length) task.append(taskCards(items));
-    if (otherItems.length) {
-      const other = element("details");
-      other.append(element("summary", "其他材料依据"), taskCards(otherItems));
-      task.append(other);
-    }
-    if (task.children.length) {
-      if (data.task.notice) task.append(element("p", data.task.notice, "hint"));
-      sections.task = task;
-    }
+
+  const main = element("section", "", "answer-brief");
+  if (direct?.intro) main.append(element("p", direct.intro, "answer-intro"));
+  else if (!direct && !data.estimate && !allRows.some(row => row.values?.length)) {
+    main.append(element("p", "当前材料还不足以给出结论。", "answer-intro"));
   }
-  if (data.estimate) {
-    sections.cost = element("details", "", "cost-result");
-    sections.cost.open = lead === "cost";
-    sections.cost.append(element("summary", "从首期开始的费用示例"), estimateBlock(data));
-  } else if (data.cost_questions?.length) {
-    sections.cost = element("details", "", "cost-result");
-    sections.cost.open = lead === "cost";
-    sections.cost.append(element("summary", "费用测算仍需哪些条件"));
+  const scope = Object.values(data.task?.scope || {}).filter(Boolean);
+  if (!scope.length && data.service) scope.push(data.service);
+  if (scope.length) main.append(element("p", scope.join(" · "), "answer-meta"));
+  for (const notice of [data.scope_notice, data.material_notice, direct?.source_notice].filter(Boolean)) {
+    main.append(element("p", notice, "answer-note"));
+  }
+  if (data.estimate && lead === "cost") main.append(estimateBlock(data));
+  main.append(answerRows(direct?.items || allRows, evidence, seen));
+
+  const cautions = data.cautions || [];
+  const important = cautions.filter(caution => focus === "cost" || focus === "overview" || (caution.affects || []).includes("obligation"));
+  if (important.length) {
+    const section = element("section", "", "answer-cautions");
+    section.append(element("h3", "需要留意"));
     const list = element("ul");
-    for (const question of data.cost_questions) list.append(element("li", question));
-    sections.cost.append(list);
+    for (const caution of important) {
+      const row = element("li", caution.message);
+      if (caution.evidence) row.append(evidence.cite([caution.evidence]));
+      list.append(row);
+    }
+    section.append(list);
+    main.append(section);
   }
-  const facts = factsList(data.facts);
-  if (facts.children.length) {
-    sections.terms = element("details", "", "terms-result");
-    sections.terms.open = lead === "terms" || stage === "before" || stage === "unknown" || data.presentation?.focus === "renewal";
-    sections.terms.append(element("summary", "价格、续费与退出条款"), facts);
+  const questions = [...new Set([
+    ...(direct?.next_steps || (!direct ? data.questions || [] : [])),
+    ...(lead === "cost" && !data.estimate ? data.cost_questions || [] : []),
+  ])];
+  if (questions.length) {
+    const section = element("section", "", "answer-followup");
+    section.append(element("h3", "下一步"));
+    if (questions.length === 1) section.append(element("p", questions[0]));
+    else {
+      const list = element("ul");
+      for (const question of questions) list.append(element("li", question));
+      section.append(list);
+    }
+    main.append(section);
   }
-  const more = data.direct_answer ? element("details", "", "answer-details") : null;
-  if (more) more.append(element("summary", "详细条款与核对结果"));
-  for (const key of new Set([lead, "search", "terms", "task", "cost"])) {
-    if (sections[key]) (more || { append: node => nodes.push(node) }).append(sections[key]);
+  nodes.push(main);
+
+  // Details contain only additional values; the main reply is not rendered again.
+  const additional = answerRows(allRows, evidence, seen);
+  if (additional.children.length) {
+    const section = element("section", "", "evidence-section");
+    section.append(element("h3", "补充条款"), additional);
+    evidence.node.append(section);
   }
-  if (more) nodes.push(more);
-  const taskQuestions = new Set((data.task?.items || []).map(item => item.question));
-  if (sections.cost?.open) for (const question of data.cost_questions || []) taskQuestions.add(question);
-  const questions = data.questions.filter(question => !taskQuestions.has(question));
-  if (questions.length && !data.direct_answer) nodes.push(questionsBlock({ ...data, questions }));
-  for (const caution of data.cautions || []) {
-    const details = element("details", "", "caution");
-    details.append(element("summary", caution.message), quoteBlock(caution.evidence));
-    details.append(element("p", "影响：" + (caution.affects || ["cost"]).map(value => value === "cost" ? "费用测算" : "付款义务判断").join("、") + "。其他结论分别核对。", "hint"));
-    if (caution.id) details.append(reviewButton(body, id, number, caution.id, "dismiss_risk", "已核对：此条件不适用"));
-    nodes.push(details);
+  if (data.estimate && lead !== "cost") {
+    const section = element("section", "", "evidence-section");
+    section.append(estimateBlock(data));
+    evidence.node.append(section);
   }
-  if (data.reviews?.length) {
-    const section = element("section", "", "notice");
-    section.append(element("h3", "逐项核对或更正"), element("p", "选择前请对照以上新旧依据，并确认属于同一服务、购买渠道及本次任务。旧依据会保留在记录中。", "hint"));
-    for (const review of data.reviews) {
+  const reviews = data.reviews || [];
+  if (reviews.length || cautions.length) {
+    const section = element("section", "", "evidence-section review-section");
+    section.append(element("h3", "核对提取结果"),
+      element("p", "请对照引用原文，确认服务、购买渠道和适用条件后再选择。", "hint"));
+    for (const review of reviews) {
       const row = element("div", "", "review-item");
-      row.append(element("p", review.label + "：" + review.value), quoteBlock(review.evidence));
-      row.append(reviewButton(body, id, number, review.evidence_id, review.replace ? "replace" : "confirm", review.replace ? "本项以这条依据为准" : "已对照原材料核对"));
+      const label = { policy_terms: "相关条款", action: "操作说明" }[review.field] || review.label;
+      const title = element("p");
+      title.append(element("strong", label), evidence.cite([review.evidence]));
+      row.append(title);
+      // Verbatim policy text already appears in the referenced original.
+      if (review.value !== review.evidence.quote) row.append(element("p", review.value, "answer-paragraph"));
+      row.append(reviewButton(body, id, number, review.evidence_id, review.replace ? "replace" : "confirm",
+        review.replace ? "本项以这条依据为准" : "已对照原材料核对"));
       section.append(row);
     }
-    nodes.push(section);
+    for (const caution of cautions) {
+      const row = element("div", "", "review-item");
+      const message = element("p", caution.message);
+      if (caution.evidence) message.append(evidence.cite([caution.evidence]));
+      row.append(message, element("p", "影响范围：" + (caution.affects || ["cost"])
+        .map(value => value === "cost" ? "费用测算" : "付款义务判断").join("、") + "。", "hint"));
+      if (caution.id) row.append(reviewButton(body, id, number, caution.id, "dismiss_risk", "已核对：此条件不适用"));
+      section.append(row);
+    }
+    evidence.node.append(section);
+  }
+  if (data.review_history?.length) {
+    const audit = element("section", "", "evidence-section");
+    audit.append(element("h3", "核对与更正记录"));
+    for (const record of data.review_history) {
+      const entry = element("div", "", "review-item");
+      entry.append(element("p", { user_resolved_risk: "用户确认该风险不适用",
+        user_selected_applicable_evidence: "用户选定适用依据，旧依据已归档", user_confirmed: "用户核对识别结果" }[record.action] || "核对记录"));
+      for (const [label, source] of [
+        ["核对的依据", record.record?.evidence],
+        ["选定的依据", record.selected_record?.[2]],
+        ...(record.superseded || []).map(old => ["此前依据（已归档）", old[2]]),
+      ]) {
+        if (!source) continue;
+        const paragraph = element("p", label);
+        paragraph.append(evidence.cite([source]));
+        entry.append(paragraph);
+      }
+      audit.append(entry);
+    }
+    evidence.node.append(audit);
+  }
+  evidence.sources.hidden = !evidence.entries.size;
+  if (evidence.entries.size || evidence.node.children.length > 2) {
+    evidence.summary.textContent += reviews.length ? " · " + reviews.length + " 项待核对"
+      : evidence.entries.size ? " · " + evidence.entries.size + " 处引用" : "";
+    nodes.push(evidence.node);
   }
   if (new URLSearchParams(location.search).get("diagnostics") === "1") {
     const diagnostic = element("details");
-    diagnostic.append(element("summary", "验收诊断（无完整请求或密钥）"), element("pre", JSON.stringify(data.diagnostics || [], null, 2), "preview-text"));
+    diagnostic.append(element("summary", "验收诊断（无完整请求或密钥）"),
+      element("pre", JSON.stringify(data.diagnostics || [], null, 2), "preview-text"));
     nodes.push(diagnostic);
-  }
-  if (data.review_history?.length) {
-    const audit = element("details");
-    audit.append(element("summary", "查看核对与更正记录"));
-    for (const record of data.review_history) {
-      const entry = element("div", "", "review-item");
-      entry.append(element("p", { user_resolved_risk: "用户确认该风险不适用", user_selected_applicable_evidence: "用户选定适用依据，旧依据已归档", user_confirmed: "用户核对识别结果" }[record.action] || "核对记录"));
-      if (record.record) entry.append(quoteBlock(record.record.evidence));
-      if (record.selected_record) entry.append(element("p", "选定／核对的依据：", "hint"), quoteBlock(record.selected_record[2]));
-      for (const old of record.superseded || []) entry.append(element("p", "此前依据（不再用于当前判断）：", "hint"), quoteBlock(old[2]));
-      audit.append(entry);
-    }
-    nodes.push(audit);
   }
   body.replaceChildren(...nodes);
 }

@@ -161,6 +161,8 @@ class ConversationTest(unittest.TestCase):
             with patch("app.connect", return_value=client):
                 sent = app.chat_request({"preview_id": preview["preview_id"], "consent": True})
         self.assertEqual(sent["answer"]["search"]["status"], "complete")
+        process = [{"stage": "reading", "message": "正在读取公开条款", "seconds": 2}]
+        self.sessions.sessions[FIRST_CHAT]["turns"][-1]["answer"]["analysis_process"] = process
         decisions = [{"evidence_id": item["evidence_id"], "action": "confirm"} for item in sent["answer"]["reviews"]]
         self.assertTrue(decisions)
         reviewed = app.confirm_request({
@@ -169,9 +171,11 @@ class ConversationTest(unittest.TestCase):
         })
         self.assertEqual(reviewed["answer"]["search"], sent["answer"]["search"])
         self.assertEqual(reviewed["answer"]["scope_notice"], sent["answer"]["scope_notice"])
+        self.assertEqual(reviewed["answer"]["analysis_process"], process)
         restored = Sessions(self.store).read(FIRST_CHAT)["turns"][0]["answer"]
         self.assertEqual(restored["search"], sent["answer"]["search"])
         self.assertEqual(restored["scope_notice"], sent["answer"]["scope_notice"])
+        self.assertEqual(restored["analysis_process"], process)
 
     def test_isolation_and_scope_change_keep_source_turn_numbers(self):
         self.send(scope={"service": "示例", "channel": "官网"})

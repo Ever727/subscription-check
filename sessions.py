@@ -8,7 +8,7 @@ import json
 import time
 
 from conversations import HistoryError, CONVERSATION_CHANGED, attachment_info, conversation_id, turn_number
-from exit_task import apply_review, render_context, summary_for_model, task_report, unique
+from exit_task import apply_review, render_context, summary_for_model, task_report, unique, explain_search_outcome
 from materials import prepare_turn, FILE_TYPES, word_text
 from model_api import turn_content
 from evidence_scope import annotate_scope, display_evidence
@@ -185,6 +185,7 @@ class Sessions:
             for review in public["answer"].get("reviews", []):
                 review["evidence"] = annotate_scope(review["evidence"])
                 review["value"] = display_evidence(review["value"], review["evidence"], review.get("field"))
+        explain_search_outcome(public["answer"])
         return public
 
     def read(self, identifier):
@@ -225,9 +226,10 @@ class Sessions:
             context = apply_review(context, data.get("decisions"))
             answer, pending = render_context(context)
             turns = deepcopy(state["turns"])
-            for key in ("search", "scope_notice", "material_notice"):
+            for key in ("search", "scope_notice", "material_notice", "analysis_process"):
                 if key in turns[-1]["answer"]:
                     answer[key] = turns[-1]["answer"][key]
+            explain_search_outcome(answer)
             turns[-1].update(answer=answer, pending_estimate=pending)
             self._commit(identifier, state, {**state, "context": context, "turns": turns})
             return {"answer": answer, "revision": state["revision"]}

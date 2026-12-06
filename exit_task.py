@@ -197,7 +197,7 @@ def task_report(context):
 def direct_answer(result, context):
     focus = context.get("focus", "overview")
     fields = {
-        "refund": ("refund_terms", "entitlement_terms", "action"),
+        "refund": ("refund_terms", "cutoff", "after_cancel", "entitlement_terms", "action"),
         "cancel": ("cutoff", "after_cancel", "refund_terms", "entitlement_terms", "action"),
         "renewal": ("renewal_price", "cycle", "auto_renewal", "next_billing_at"),
         "cost": ("first_price", "renewal_price", "cycle", "minimum", "eligibility_terms"),
@@ -221,6 +221,26 @@ def direct_answer(result, context):
         questions.insert(0, "请对照原文中的试用、套餐、购买渠道或资格条件，确认哪些条款适用于你。")
     return {"intro": "根据当前材料，相关条款如下：" if items else "当前材料还不足以回答这个问题。",
             "items": items[:5], "next_steps": list(dict.fromkeys(questions))[:2]}
+
+
+def explain_search_outcome(answer):
+    """Keep a missing target or failed tool call visible in the main answer."""
+    direct, search = answer.get("direct_answer"), answer.get("search")
+    if not direct or not search:
+        return
+    reads = search.get("research", {}).get("reads", [])
+    if direct.get("items"):
+        if any(item.get("status") == "error" for item in reads):
+            direct["source_notice"] = "部分网页未能读取，以下仅依据已读到的资料。展开分析过程可查看来源和未能读取的页面。"
+        return
+    status = search.get("status")
+    if status == "needs_query":
+        direct.update(intro="这次还没能确定要查询的应用或服务。", next_steps=[search.get("message") or "请告诉我应用或服务名。"])
+    elif status in ("error", "no_sources"):
+        direct.update(intro="这次联网查找没有取得可引用的条款。", next_steps=[search.get("message") or "可以提供公开链接、页面文字或截图继续核对。"])
+    elif status == "complete":
+        direct.update(intro="已找到公开资料，但还没有提取出能回答本轮问题的条款。",
+                      next_steps=[search.get("note") or "展开分析过程可查看已找到的来源，也可以补充更具体的套餐或购买渠道。"])
 
 
 def render_context(context):

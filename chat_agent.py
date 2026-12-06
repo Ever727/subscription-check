@@ -1,13 +1,14 @@
 """Analyze submitted materials and requested public sources across turns."""
 
 import re
+import unicodedata
 from dataclasses import dataclass
 from typing import Optional
 from uuid import uuid4
 
 from agent import review_extraction
 from duration import goal_months
-from exit_task import PAGE_OBSERVATIONS, identify, unique, review_observations, render_context, summary_for_model
+from exit_task import PAGE_OBSERVATIONS, identify, unique, review_observations, render_context, summary_for_model, explain_search_outcome
 from materials import prepare_turn
 from model_api import ModelError, ResponsesClient, extract_with_model, plan_turn, search_public_terms
 from web_evidence import public_links, web_materials
@@ -19,9 +20,29 @@ FOCUS = {
     "cost": "订阅费用和计费周期",
     "renewal": "续费价格和自动续费",
     "cancel": "取消步骤、截止时间和扣费后果",
-    "refund": "退款条件、申请方式、处理时间和取消后的权益",
+    "refund": "退款条件、申请方式、处理时间、取消步骤和截止时间、取消后的权益",
 }
-OFFLINE_REQUEST = re.compile(r"(?:^|[\n。！？；，,])\s*(?:请)?(?:不要联网|别联网|不要搜索|只看我发的材料)")
+OFFLINE_REQUEST = re.compile(r"(?:不要|别|无需|不用|不必|不需要|禁止)\s*(?:(?:再|去|额外|进行|使用)\s*)*(?:联网|上网|访问网络|网络搜索|搜索|浏览网页)|(?:只|仅)(?:看|用|分析|根据).{0,16}(?:材料|已有内容|提供的内容)|(?:do not|don't)\s+(?:search|browse|go online)", re.I)
+SEARCH_REQUEST = re.compile(r"^(?:请|麻烦|可以|能不能|能否)?\s*(?:(?:帮|替)我)?\s*(?:联网|上网|在网上)?\s*(?:搜索|搜一下|搜一搜|搜|查询|查一下|查一查|查找|查|找一下|找找)\s*")
+QUERY_TOPIC = re.compile(r"(?:的)?(?:取消|退订|退款|退费|续费|自动续费|会员协议|订阅协议|服务协议|价格|费用|条款|权益|扣费|计费|最低期限|优惠|能否|是否|怎么|如何|什么时候)")
+PRIVATE_QUERY = re.compile(r"账号|帐号|订单|手机号码|手机号|身份证|密码|密钥|api.?key|\d{6,}|[a-z0-9_-]{24,}", re.I)
+GENERIC_TARGETS = {"", "吗", "一下", "一下吗", "会员", "订阅", "这个", "这个会员", "这项订阅", "这个订阅", "这个服务", "该服务", "它"}
+
+
+def normalized_name(value):
+    return "".join(unicodedata.normalize("NFKC", value).casefold().split())
+
+
+def requested_search(message):
+    # Only a request at the start of the user's message can provide this
+    # fallback. Quoted examples, pasted instructions and attachments cannot.
+    first = re.split(r"[\n。！？!?；;]", message.strip(), maxsplit=1)[0]
+    match = SEARCH_REQUEST.match(first)
+    if not match or OFFLINE_REQUEST.search(message):
+        return False, ""
+    target = QUERY_TOPIC.split(first[match.end():], maxsplit=1)[0].strip(" 的，,：:？?。")
+    target = re.sub(r"^(?:我的|我在用的|我使用的)", "", target).strip()
+    return True, public_service(target, message)
 
 
 @dataclass(frozen=True)
@@ -36,7 +57,9 @@ class AnalyzedTurn:
 def public_service(name, message):
     if isinstance(name, str):
         name = name.strip()
-        if re.fullmatch(r"[\w .+&·（）()\-]{1,48}", name) and any(c.isalpha() for c in name) and name in message:
+        if (re.fullmatch(r"[\w .+&·（）()\-]{1,48}", name) and any(c.isalpha() for c in name)
+                and normalized_name(name) not in GENERIC_TARGETS and not PRIVATE_QUERY.search(name)
+                and normalized_name(name) in normalized_name(message)):
             return name
     return ""
 
@@ -114,16 +137,17 @@ def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None, 
     if progress:
         progress("checking_materials", "正在核对材料中的条件与来源…")
     plan = intake["plan"]
-    identified = {"service": public_service(plan.get("service"), message),
+    explicit_search, requested_service = requested_search(message)
+    identified = {"service": public_service(plan.get("service"), message) or requested_service,
                   "channel": plan.get("channel") if plan.get("channel") in CHANNELS else ""}
-    if any(explicit.get(key, "").strip() and value and explicit[key].strip().casefold() != value.casefold()
+    if any(explicit.get(key, "").strip() and value and normalized_name(explicit[key]) != normalized_name(value)
            for key, value in identified.items()):
         raise ValueError("材料识别到的服务或渠道与填写的范围不同，请核对范围后重新发送。")
     named = {"service": explicit.get("service", "").strip() or identified["service"],
              "channel": explicit.get("channel", "").strip() or identified["channel"],
              "plan": explicit.get("plan", "").strip()}
     old_scope = previous.get("scope", {"service": previous.get("service", ""), "channel": previous.get("channel", "")})
-    changed = any(value and old_scope.get(key) and value.casefold() != old_scope[key].casefold() for key, value in named.items())
+    changed = any(value and old_scope.get(key) and normalized_name(value) != normalized_name(old_scope[key]) for key, value in named.items())
     model_new_task = plan.get("same_subscription") is False
     active = previous if previous and kind != "new_task" and not changed and not model_new_task else {}
     scope = {key: value or active.get("scope", old_scope if active else {}).get(key, "") for key, value in named.items()}
@@ -133,7 +157,7 @@ def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None, 
     focus = plan.get("focus")
     focus = focus if isinstance(focus, str) and focus in FOCUS else "overview"
     links, saw_link = public_links(message)
-    search_requested = bool(message.strip()) and plan.get("search_requested") is True
+    search_requested = explicit_search or bool(message.strip()) and plan.get("search_requested") is True
     if search_requested and not links and active:
         links = active.get("web_links", [])[:3]
     should_browse = plan.get("allow_web") is not False and not OFFLINE_REQUEST.search(message)
@@ -142,6 +166,7 @@ def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None, 
         try:
             web_client = None if web_search is not None else client if web_client_factory is None else web_client_factory(client)
             if progress:
+                progress("routing", "查询对象：" + (scope["service"] or "提供的公开链接"))
                 progress("searching", "正在查找相关订阅条款…")
             search, more_findings, more_cautions, web_actions = look_up(client, web_client, links, scope, focus, turn, web_search, progress)
             current += more_findings
@@ -186,6 +211,7 @@ def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None, 
     answer, pending = render_context(context)
     if search:
         answer["search"] = search
+        explain_search_outcome(answer)
     if changed or kind == "new_task" or (previous and model_new_task):
         answer["scope_notice"] = "已按新的服务、渠道或套餐建立任务，未沿用上一项订阅的依据。"
     return AnalyzedTurn(message, attachments, answer, context, pending)

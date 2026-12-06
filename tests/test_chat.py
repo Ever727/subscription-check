@@ -113,7 +113,8 @@ class ChatTest(unittest.TestCase):
     def test_public_steps_are_cited_but_cannot_verify_the_users_account(self):
         quote = "在 iPhone 上，打开设置，选择订阅，点击取消订阅。"
         web = Mock(return_value={"status": "complete", "results": [], "pages": [{
-            "url": "https://example.org/help", "title": "官方帮助", "text": quote + "\n示例：自动续费已关闭。"}]})
+            "url": "https://example.org/help", "title": "官方帮助", "text": quote + "\n示例：自动续费已关闭。"}],
+            "research": {"reads": [{"url": "https://example.org/refund", "status": "error", "message": "HTTP 412"}]}})
         client = client_with(turn(search_requested=True, service="示例视频", focus="cancel", stage="exit"),
                              extracted(observations=[finding("action", quote, quote, "W1"),
                                                      finding("renewal_state", "closed", "自动续费已关闭。", "W1")]))
@@ -122,6 +123,8 @@ class ChatTest(unittest.TestCase):
         self.assertEqual(items["action"]["status"], "review")
         self.assertEqual(items["action"]["values"][0]["sources"][0]["quote"], quote)
         self.assertEqual(items["renewal_state"]["status"], "unknown")
+        self.assertIn("部分网页未能读取", answer["direct_answer"]["source_notice"])
+        self.assertTrue(answer["direct_answer"]["items"])
 
     def test_deeper_page_is_sent_to_model_and_can_supply_a_cited_finding(self):
         pages = [{"url": f"https://example.org/terms/{number}", "title": f"示例视频协议 {number}",
@@ -169,6 +172,63 @@ class ChatTest(unittest.TestCase):
         result = submit(client, "可以帮我联网查一下吗？").answer
         client.create.assert_called_once()
         self.assertEqual(result["search"]["status"], "needs_query")
+        self.assertIn("应用或服务", result["direct_answer"]["intro"])
+        self.assertEqual(result["direct_answer"]["next_steps"], [result["search"]["message"]])
+
+    def test_explicit_bilibili_query_survives_missing_or_aliased_model_target(self):
+        message = "帮我查一下 B 站大会员的取消和退款条件"
+        for target in ("", "B站大会员", "哔哩哔哩大会员"):
+            with self.subTest(target=target):
+                web = Mock(return_value={"status": "no_sources", "pages": []})
+                client = client_with(turn(service=target, search_requested=False, focus="refund"))
+                result = submit(client, message, web_search=web)
+                self.assertIn(web.call_args.args[0], ("B站大会员", "B 站大会员"))
+                self.assertIn("退款", web.call_args.kwargs["focus"])
+                self.assertIn("取消", web.call_args.kwargs["focus"])
+                self.assertEqual(result.answer["search"]["status"], "no_sources")
+
+    def test_service_spacing_and_case_do_not_reset_existing_evidence(self):
+        client = client_with(turn(service="spotify"), turn(service="SPOTIFY", search_requested=True))
+        first = submit(client, "ＳＰＯＴＩＦＹ")
+        web = Mock(return_value={"status": "no_sources", "pages": []})
+        next_turn = submit(client, "帮我查 Spotify 的取消条件", previous=first.context,
+                           scope={"service": "ＳＰＯＴＩＦＹ"}, web_search=web)
+        self.assertEqual(first.context["task_id"], next_turn.context["task_id"])
+        self.assertNotIn("scope_notice", next_turn.answer)
+        web.assert_called_once()
+
+    def test_explicit_query_does_not_override_offline_instruction(self):
+        for instruction in ("不要联网", "不需要上网", "不要再去搜索", "仅根据提供的材料", "don't browse"):
+            with self.subTest(instruction=instruction):
+                web = Mock()
+                result = submit(client_with(turn(service="B站大会员", search_requested=True)),
+                                "帮我查一下 B站大会员的取消条件，" + instruction, web_search=web)
+                web.assert_not_called()
+                self.assertNotIn("search", result.answer)
+
+    def test_fallback_does_not_turn_private_or_quoted_text_into_queries(self):
+        for message in ("帮我查订单123456的退款条件", "帮我查账号private-account-note的退款条件",
+                        "帮我查这个会员的退款条件", "下面是示例：帮我查 B站大会员的取消条件"):
+            with self.subTest(message=message):
+                web = Mock()
+                submit(client_with(turn(search_requested=False)), message, web_search=web)
+                web.assert_not_called()
+
+    def test_search_fallback_preserves_the_models_offline_decision(self):
+        web = Mock()
+        client = client_with(turn(service="B站大会员", search_requested=False, allow_web=False))
+        result = submit(client, "帮我查 B站大会员的退款条件，全部依据我贴的内容。", web_search=web)
+        web.assert_not_called()
+        self.assertNotIn("search", result.answer)
+
+    def test_search_failures_explain_the_actual_problem_in_the_main_answer(self):
+        for status in ("error", "no_sources"):
+            with self.subTest(status=status):
+                web = Mock(return_value={"status": status, "message": "来源页面暂时无法读取。", "pages": []})
+                result = submit(client_with(turn(focus="refund")), "帮我查 B站大会员的退款条件", web_search=web).answer
+                self.assertIn("联网查找", result["direct_answer"]["intro"])
+                self.assertEqual(result["direct_answer"]["next_steps"], ["来源页面暂时无法读取。"])
+                self.assertNotIn("补充与本轮问题有关的原文", str(result["direct_answer"]))
 
     def test_duration_cannot_be_inferred_without_a_quote_from_the_message(self):
         client = client_with(turn(*COMPLETE_TERMS, months=3, duration_quote="想用三个月"))

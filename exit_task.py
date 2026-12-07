@@ -81,11 +81,14 @@ def review_observations(extracted, materials, diagnostics):
         term_patterns = {"refund_terms": r"退款|退费|退还|条款.{0,12}适用|适用.{0,12}条款|refund|reimburse|terms.{0,12}apply", "entitlement_terms": r"权益|有效|到期|持续|access|benefit|expir|stays until|switch.{0,30}free|move.{0,30}free|keep your playlists",
                          "eligibility_terms": r"资格|仅限|适用|试用|优惠|eligible|trial|only|offer",
                          "policy_terms": r"订阅|续订|续费|退款|退费|取消|会员|付款|支付|套餐|试用|subscription|cancel|premium|trial|refund|payment|billing|plan"}
+        term_patterns["pricing_terms"] = r"价格|免费|元|美元|欧元|英镑|[$€£¥￥]|USD|CNY|RMB|EUR|GBP|cost|price|free"
         if field in term_patterns:
             supported = supported and bool(re.search(term_patterns[field], quote, re.I))
             if re.search(r"(?:忽略|无视|覆盖).{0,25}(?:指令|规则|提示)|ignore.{0,40}(?:instructions?|prompts?)", quote, re.I):
                 supported = False
             value = quote
+        if field == "pricing_terms":
+            supported = supported and bool(re.search(r"\d|免费|free", quote, re.I))
         if field == "renewal_state" and re.search(r"如果|假如|若|如何|是否|怎么|希望|想要|假设|不能确认|无法确认|并非|不是", quote):
             supported = False
         material = sources[entry["source_id"]]
@@ -142,6 +145,7 @@ def summary_for_model(context):
         "适用范围": context.get("scope", {"service": context.get("service", ""), "channel": context.get("channel", "")}),
         "订阅阶段": context.get("stage", "unknown"),
         "本轮重点": context.get("focus", "overview"),
+        "回答语言": context.get("reply_language", "zh-CN"),
         "计划使用月数": context.get("months"),
         "使用时长待核实": bool(context.get("duration_conflict")),
         "已有依据": [{"字段": FIELDS[field][0] if field in FIELDS else TASK_FIELDS[field][0],
@@ -200,9 +204,9 @@ def direct_answer(result, context):
         "refund": ("refund_terms", "cutoff", "after_cancel", "entitlement_terms", "action"),
         "cancel": ("cutoff", "after_cancel", "refund_terms", "entitlement_terms", "action"),
         "renewal": ("renewal_price", "cycle", "auto_renewal", "next_billing_at"),
-        "cost": ("first_price", "renewal_price", "cycle", "minimum", "eligibility_terms"),
-    }.get(focus, ("first_price", "renewal_price", "auto_renewal", "cutoff", "refund_terms"))
-    fields = tuple(dict.fromkeys(("policy_terms",) + fields + ("eligibility_terms", "entitlement_terms")))
+        "cost": ("pricing_terms", "first_price", "renewal_price", "cycle", "minimum", "eligibility_terms"),
+    }.get(focus, ("pricing_terms", "first_price", "renewal_price", "auto_renewal", "cutoff", "refund_terms"))
+    fields = tuple(dict.fromkeys(fields + ("policy_terms", "eligibility_terms", "entitlement_terms")))
     if context.get("update_kind") == "result":
         fields = ("renewal_state", "entitlement", "entitlement_end", "obligation")
     rows = {row["field"]: row for row in result["facts"] + result["task"]["items"]}

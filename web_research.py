@@ -14,7 +14,7 @@ MAX_FETCHES = 16
 MAX_DEPTH = 2
 MAX_FRONTIER = 60
 TOPICS = {
-    "price": ("价格与优惠", r"价格|优惠|首月|首期|[0-9]+\s*元|pric(?:e|es|ing)|cost|trial", "订阅价格 优惠 试用 subscription pricing trial"),
+    "price": ("价格与优惠", r"价格|优惠|首月|首期|[0-9]+\s*元|pric(?:e|es|ing)|cost|trial", "订阅价格 套餐 subscription pricing plans"),
     "renewal": ("续费与扣费", r"续费|扣费|计费|renew|billing|recurring", "自动续费 扣费周期 auto renewal billing"),
     "cancel": ("取消与截止时间", r"取消|退订|截止|cancel|terminat", "取消订阅 截止时间 cancel subscription deadline"),
     "refund": ("退款与权益", r"退款|退费|权益|refund|reimburse|entitlement", "退款 取消后权益 refund subscription benefits"),

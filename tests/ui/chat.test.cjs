@@ -359,6 +359,107 @@ test('legacy results still render and source markup remains inert text', async t
   assert.equal(h.q('.evidence-list blockquote p').textContent, literal);
 });
 
+function writtenFixture(language = 'zh-CN') {
+  const fixture = formatFixture();
+  const source = { ...fixture.evidence, quote: 'Example Plus costs USD 20 per month, billed monthly.',
+    scope_quote: 'Personal subscriptions only.' };
+  fixture.data.reply = { status: 'complete', language, sources: { R1: source }, follow_up: '', paragraphs: [
+    { text: language === 'en' ? 'Example Plus costs USD 20 per month, billed monthly.' : 'Example Plus 每月 20 美元，按月付费。', citations: ['R1'] },
+    { text: language === 'en' ? 'This price applies to personal subscriptions.' : '这一价格适用于个人订阅。', citations: ['R1'] },
+  ] };
+  return fixture;
+}
+
+test('written replies show price and all conclusions immediately; only original evidence is collapsed', async t => {
+  const fixture = writtenFixture();
+  const h = await boot(t, { restore: true, saved: [{ ...savedTurn, answer: fixture.data }] });
+  await waitFor(() => h.q('.answer-written'));
+  const main = h.q('.answer-brief');
+  assert.match(main.firstElementChild.textContent, /每月 20 美元/);
+  assert.equal(main.querySelectorAll('.answer-paragraph').length, 2);
+  assert.equal(main.querySelector('details'), null);
+  assert.doesNotMatch(main.textContent, /USD|Personal subscriptions|适用条件原文|待核对/);
+  assert.equal(h.q('.review-section'), null);
+  assert.equal(h.q('.evidence-list').children.length, 1);
+  assert.equal(h.q('.answer-evidence').open, false);
+  assert.doesNotMatch(h.q('.answer-evidence > summary').textContent, /待核对/);
+  assert.equal(h.q('.answer-evidence .answer-sections'), null);
+  main.querySelector('.reference-link').click();
+  assert.equal(h.q('.answer-evidence').open, true);
+  assert.match(h.q('.evidence-list').textContent, /Personal subscriptions only/);
+  assert.equal(h.state.starts, 0);
+});
+
+test('English reply body stays English even with Chinese extraction labels', async t => {
+  const fixture = writtenFixture('en');
+  fixture.data.search.research = { reads: [{ status: 'error' }] };
+  const h = await boot(t, { restore: true, saved: [{ ...savedTurn, answer: fixture.data }] });
+  await waitFor(() => h.q('.answer-written'));
+  assert.equal(h.q('.answer-brief').lang, 'en');
+  assert.doesNotMatch(h.q('.answer-brief').textContent, /[\u3400-\u9fff]/);
+  assert.match(h.q('.answer-brief').textContent, /Some pages could not be read/);
+});
+
+test('calculation confirmations remain explicit, visible, and limited to calculation data', async t => {
+  const fixture = writtenFixture();
+  fixture.data.presentation = { focus: 'cost' };
+  fixture.data.reviews.push({ evidence_id: 'price-id', field: 'first_price', label: '首期价格', evidence: fixture.evidence });
+  const h = await boot(t, { restore: true, saved: [{ ...savedTurn, answer: fixture.data }] });
+  await waitFor(() => h.q('.review-section button'));
+  assert.equal(h.q('.review-section').querySelectorAll('button').length, 1);
+  assert.equal(h.q('.review-section').closest('details'), null);
+  h.window.confirm = () => false;
+  h.q('.review-section button').click();
+  assert.equal(h.state.confirmations.length, 0);
+  h.window.confirm = () => true;
+  h.q('.review-section button').click();
+  await waitFor(() => h.state.confirmations.length === 1 && !h.q('.review-section button'));
+  assert.equal(h.state.confirmations[0].decisions[0].evidence_id, 'price-id');
+});
+
+test('written replies retain genuine obligation decisions and evidence audit history', async t => {
+  const fixture = writtenFixture();
+  fixture.data.presentation = { focus: 'cancel' };
+  fixture.data.task.items.push({ field: 'obligation', values: [{ text: '仍有付款义务', sources: [fixture.evidence] }] });
+  fixture.data.cautions = [{ id: 'fee-risk', message: '材料提到了额外费用。', affects: ['obligation'], evidence: fixture.evidence }];
+  fixture.data.review_history = [{ action: 'user_confirmed', selected_record: ['entitlement', 'retained', fixture.evidence] }];
+  const h = await boot(t, { restore: true, saved: [{ ...savedTurn, answer: fixture.data }] });
+  await waitFor(() => h.q('.answer-written'));
+  assert.equal(h.q('.review-section').querySelectorAll('button').length, 1);
+  assert.equal(h.q('.review-section').closest('details'), null);
+  assert.match(h.q('.review-history').textContent, /用户核对识别结果/);
+  assert.equal(h.q('.review-history').closest('details'), h.q('.answer-evidence'));
+});
+
+test('written markup remains plain text and a failed editor preserves references', async t => {
+  const fixture = writtenFixture();
+  fixture.data.reply.status = 'unavailable';
+  fixture.data.reply.paragraphs = [{ text: '<img src=x onerror=alert(1)> 回答未完成。', citations: [] }];
+  const h = await boot(t, { restore: true, saved: [{ ...savedTurn, answer: fixture.data }] });
+  await waitFor(() => h.q('.answer-written'));
+  assert.equal(h.q('.answer-written img'), null);
+  assert.match(h.q('.answer-written').textContent, /<img/);
+  assert.equal(h.q('.evidence-list').children.length, 1);
+  assert.equal(h.q('.answer-written').textContent.includes(fixture.evidence.quote), false);
+});
+
+if (process.env.SUBSCRIPTION_WRITTEN_SAMPLE) {
+  test('saved real GPT policy reply keeps its price, Chinese prose and citations on restore', async t => {
+    const sample = JSON.parse(fs.readFileSync(process.env.SUBSCRIPTION_WRITTEN_SAMPLE, 'utf8'));
+    const h = await boot(t, { restore: true, saved: [sample] });
+    await waitFor(() => h.q('.answer-written'));
+    assert.match(h.q('.answer-written').textContent, /20\s*美元/);
+    assert.doesNotMatch(h.q('.answer-written').textContent, /适用条件原文|待核对/);
+    assert.equal(h.q('.answer-written details'), null);
+    assert.equal(h.q('.review-section'), null);
+    for (const paragraph of sample.answer.reply.paragraphs) {
+      assert.ok(h.q('.answer-written').textContent.includes(paragraph.text));
+      for (const ref of paragraph.citations) assert.ok(h.q('.evidence-list').textContent.includes(sample.answer.reply.sources[ref].quote));
+    }
+    assert.equal(h.state.starts, 0);
+  });
+}
+
 if (process.env.SUBSCRIPTION_REPLY_SAMPLE) {
   test('the locally saved reply renders without repeated main clauses or nested accordions', async t => {
     const sample = JSON.parse(fs.readFileSync(process.env.SUBSCRIPTION_REPLY_SAMPLE, 'utf8'));

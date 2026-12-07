@@ -76,6 +76,8 @@ def write_report(directory, report, secret=""):
     if data.get("continuation"):
         mode = "补测准备 · 历史响应离线核对" if data["continuation"]["preflight_only"] else "补测 · 历史响应回放加新的 API 追问"
     content = f'<p class="note">{mode}。模拟核对由脚本执行，不是人工验收。浏览器遮盖与理解体验仍需少量人工抽查。</p>'
+    if data.get("evaluation_scope") == "evidence_extraction_and_state":
+        content += '<p class="note">本批次仅评估取证、计算及状态维护；不调用最终回答编辑器，不评价自然语言回答质量。</p>'
     content += f'<p>运行状态：<strong>{state}</strong>；范围：{len(data["cases"])} 个用例 / {data["planned_turns"]} 轮；模型调用尝试：{len(calls)} / {data["max_calls"]}。</p>'
     if data["mode"] == "offline":
         content += '<p>以上调用均为固定响应回放；外部 API 调用：<strong>0 次</strong>。</p>'

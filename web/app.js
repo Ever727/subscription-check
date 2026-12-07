@@ -526,18 +526,18 @@ async function loadSetup() {
   }
 }
 
-function quoteBlock(source) {
+function quoteBlock(source, english = false) {
   const block = element("blockquote");
   const byline = element("div", "", "source");
   const provenance = { user_confirmed: "用户已核对", user_selected: "用户选定的适用依据", user_correction: "用户更正（待核对）", post_operation_material: "本次操作后材料" };
-  byline.append(element("span", [source.source, source.method, source.location,
+  byline.append(element("span", [source.source, english ? "" : source.method, source.location,
     source.original_provenance === "user_correction" ? "来自用户更正" : "", provenance[source.provenance]].filter(Boolean).join(" · ")));
-  if (source.url) byline.append(externalLink("打开网页", source.url));
+  if (source.url) byline.append(externalLink(english ? "Open source" : "打开网页", source.url));
   const index = /^F\d+$/.test(source.source_id || "") ? Number(source.source_id.slice(1)) - 1 : -1;
   const item = filesByTurn.get(source.turn)?.[index];
-  if (item) byline.append(externalLink("查看附件", item.url));
+  if (item) byline.append(externalLink(english ? "Open attachment" : "查看附件", item.url));
   block.append(byline, element("p", source.quote));
-  if (source.scope_quote && source.scope_quote !== source.quote) block.append(element("p", "适用条件原文：" + source.scope_quote, "hint"));
+  if (source.scope_quote && source.scope_quote !== source.quote) block.append(element("p", (english ? "Scope (original): " : "适用条件原文：") + source.scope_quote, "hint"));
   return block;
 }
 
@@ -546,12 +546,12 @@ function evidenceKey(source) {
     source.scope_quote, source.location, source.provenance, source.validity]);
 }
 
-function evidencePanel(id, number) {
+function evidencePanel(id, number, english = false) {
   const node = element("details", "", "answer-evidence");
-  const summary = element("summary", "查看依据与详情");
+  const summary = element("summary", english ? "Sources" : "查看引用");
   const sources = element("section", "", "evidence-section");
   const list = element("ol", "", "evidence-list");
-  sources.append(element("h3", "引用原文"), list);
+  sources.append(element("h3", english ? "Original evidence" : "引用原文"), list);
   node.append(summary, sources);
   const entries = new Map();
   return { node, summary, sources, entries,
@@ -567,14 +567,14 @@ function evidencePanel(id, number) {
           const index = entries.size + 1;
           item.id = "evidence-" + id + "-" + number + "-" + index;
           item.tabIndex = -1;
-          item.append(quoteBlock(source));
+          item.append(quoteBlock(source, english));
           list.append(item);
           entries.set(key, { item, index });
         }
         const { item, index } = entries.get(key);
         const link = element("a", "[" + index + "]", "reference-link");
         link.href = "#" + item.id;
-        link.setAttribute("aria-label", "查看引用 " + index + "：" + (source.source || "原文"));
+        link.setAttribute("aria-label", (english ? "Read reference " : "查看引用 ") + index + "：" + (source.source || "原文"));
         link.addEventListener("click", event => {
           event.preventDefault();
           node.open = true;
@@ -710,6 +710,10 @@ function estimateBlock(data) {
 }
 
 function renderAnswer(body, data, id, number) {
+  if (data.reply?.paragraphs?.length) {
+    renderWrittenAnswer(body, data, id, number);
+    return;
+  }
   const nodes = [];
   const evidence = evidencePanel(id, number);
   const seen = new Map();
@@ -827,8 +831,7 @@ function renderAnswer(body, data, id, number) {
   }
   evidence.sources.hidden = !evidence.entries.size;
   if (evidence.entries.size || evidence.node.children.length > 2) {
-    evidence.summary.textContent += reviews.length ? " · " + reviews.length + " 项待核对"
-      : evidence.entries.size ? " · " + evidence.entries.size + " 处引用" : "";
+    evidence.summary.textContent += evidence.entries.size ? " · " + evidence.entries.size + " 处引用" : "";
     nodes.push(evidence.node);
   }
   if (new URLSearchParams(location.search).get("diagnostics") === "1") {
@@ -836,6 +839,95 @@ function renderAnswer(body, data, id, number) {
     diagnostic.append(element("summary", "验收诊断（无完整请求或密钥）"),
       element("pre", JSON.stringify(data.diagnostics || [], null, 2), "preview-text"));
     nodes.push(diagnostic);
+  }
+  body.replaceChildren(...nodes);
+}
+
+function renderWrittenAnswer(body, data, id, number) {
+  const reply = data.reply;
+  const english = reply.language?.startsWith("en");
+  const evidence = evidencePanel(id, number, english);
+  const nodes = [];
+  if (data.analysis_process?.length || data.search) nodes.push(analysisProcess(data.analysis_process, data.search));
+  const main = element("section", "", "answer-brief answer-written");
+  main.lang = reply.language || "zh-CN";
+  for (const paragraph of reply.paragraphs) {
+    const row = element("p", paragraph.text, "answer-paragraph");
+    row.append(evidence.cite((paragraph.citations || []).map(ref => reply.sources?.[ref]).filter(Boolean)));
+    main.append(row);
+  }
+  if (reply.follow_up) main.append(element("p", reply.follow_up, "answer-followup"));
+  const partial = data.search?.research?.reads?.some(read => read.status === "error");
+  if (partial) main.append(element("p", english
+    ? "Some pages could not be read. This answer covers only the retrieved evidence."
+    : "部分网页未能读取，回答仅覆盖已取得的资料。", "answer-note"));
+  if (data.scope_notice || data.material_notice) main.append(element("p", english
+    ? "The evidence scope has changed. Check the current references."
+    : [data.scope_notice, data.material_notice].filter(Boolean).join(" "), "answer-note"));
+  // Ordinary source reading needs no manual approval. Keep confirmation only
+  // where it affects an account observation, correction, or requested calculation.
+  const accountFields = new Set(["renewal_state", "entitlement", "entitlement_end", "obligation", "observed_at", "next_billing_at"]);
+  const costFields = new Set(["first_price", "renewal_price", "cycle", "minimum", "auto_renewal", "cutoff", "after_cancel"]);
+  const calculating = data.presentation?.focus === "cost";
+  const reviews = (data.reviews || []).filter(review => accountFields.has(review.field)
+    || (calculating && costFields.has(review.field))
+    || ["user_correction", "post_operation_material"].includes(review.evidence?.provenance));
+  const hasObligation = data.task?.items?.some(item => item.field === "obligation" && item.values?.length);
+  const actionableCautions = (data.cautions || []).filter(caution => caution.id
+    && (calculating || (hasObligation && caution.affects?.includes("obligation"))));
+  if (reviews.length || actionableCautions.length) {
+    const section = element("section", "", "answer-followup review-section");
+    section.append(element("h3", english ? "Confirm the relevant evidence" : calculating ? "用于测算的数据" : "页面识别结果"));
+    for (const review of reviews) {
+      const row = element("div", "", "review-item");
+      const label = element("p", english ? review.field.replaceAll("_", " ") : review.label);
+      label.append(evidence.cite([review.evidence]));
+      row.append(label, reviewButton(body, id, number, review.evidence_id, review.replace ? "replace" : "confirm",
+        english ? (review.replace ? "Use this evidence" : "Confirm extraction")
+          : review.replace ? "选用这条依据" : "识别正确"));
+      section.append(row);
+    }
+    for (const caution of actionableCautions) {
+      const row = element("div", "", "review-item");
+      const note = element("p", english ? "A condition affects this conclusion." : caution.message);
+      if (caution.evidence) note.append(evidence.cite([caution.evidence]));
+      row.append(note, reviewButton(body, id, number, caution.id, "dismiss_risk",
+        english ? "This condition does not apply" : "已核对：此条件不适用"));
+      section.append(row);
+    }
+    main.append(section);
+  }
+  if (data.review_history?.length) {
+    const audit = element("section", "", "evidence-section review-history");
+    audit.append(element("h3", english ? "Evidence updates" : "依据更新记录"));
+    for (const record of data.review_history) {
+      const text = english ? { user_resolved_risk: "A condition was marked inapplicable.",
+        user_selected_applicable_evidence: "Applicable evidence was selected; earlier evidence is archived.",
+        user_confirmed: "An extraction was confirmed." }[record.action]
+        : { user_resolved_risk: "用户确认该条件不适用", user_selected_applicable_evidence: "用户选定适用依据，旧依据已归档",
+          user_confirmed: "用户核对识别结果" }[record.action];
+      const row = element("p", text || (english ? "Evidence updated." : "依据已更新"));
+      row.append(evidence.cite([record.record?.evidence, record.selected_record?.[2],
+        ...(record.superseded || []).map(entry => entry[2])].filter(Boolean)));
+      audit.append(row);
+    }
+    evidence.node.append(audit);
+  }
+  // A failed editor still preserves every source, without displaying its raw
+  // extraction as a successful answer or hiding useful conclusions in details.
+  if (reply.status !== "complete") {
+    evidence.cite(Object.values(reply.sources || {}));
+    if (data.estimate) {
+      if (english) main.append(element("p", "Cost example from the first billing period: "
+        + data.estimate.amount.replace("元", "CNY") + " over " + data.estimate.months
+        + " month(s). This is not an outstanding account balance.", "answer-paragraph"));
+      else main.append(estimateBlock(data));
+    }
+  }
+  nodes.push(main);
+  if (evidence.entries.size || data.review_history?.length) {
+    evidence.summary.textContent += " · " + evidence.entries.size + (english ? " references" : " 处引用");
+    nodes.push(evidence.node);
   }
   body.replaceChildren(...nodes);
 }

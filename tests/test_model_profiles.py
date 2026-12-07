@@ -30,6 +30,9 @@ def opener_with(*responses):
 
 class ProfileTest(unittest.TestCase):
     def setUp(self):
+        writer = patch("app.compose_answer", return_value=None)
+        writer.start()
+        self.addCleanup(writer.stop)
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.path = Path(directory.name) / "profiles.json"

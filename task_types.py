@@ -22,16 +22,18 @@ TASK_FIELDS = {
     "observed_at": ("页面状态时间", None, {}, "材料未明确页面状态时间；上传时间不作为状态发生时间。"),
     "next_billing_at": ("下次扣费时间", None, {}, "请补充账户页面明确显示的下次扣费日期或时间。"),
     "refund_terms": ("退款条件", None, {}, "请补充当前购买渠道的退款说明。"),
+    "pricing_terms": ("套餐价格", None, {}, "现有资料中还没有这个套餐的明确价格。"),
     "entitlement_terms": ("取消后的权益规则", None, {}, "请补充取消后权益如何处理的条款。"),
     "eligibility_terms": ("优惠与适用资格", None, {}, "请补充优惠适用的用户、套餐或地区条件。"),
     "policy_terms": ("与你的问题相关的条款", None, {}, "请补充与本轮问题有关的原文说明。"),
 }
 
-PUBLIC_OBSERVATIONS = ("action", "refund_terms", "entitlement_terms", "eligibility_terms", "policy_terms")
+PUBLIC_OBSERVATIONS = ("action", "pricing_terms", "refund_terms", "entitlement_terms", "eligibility_terms", "policy_terms")
 
 TASK_INSTRUCTIONS = """
 从本轮材料提取有直接依据的信息，公开资料查询由程序按用户意图安排。操作按钮与日期都需要原文支持。
 另外填写 observations 数组，每项使用与 findings 相同的 source_id/quote/location，field 和 value 如下：
+- pricing_terms：优先提取明确的套餐名称、价格、原币种、计费周期和按人/席位等单位，人民币以外的价格也必须保留。多个套餐分别提取，不换汇，不把年付折合月价当成月付扣款。价格资格和税费条件放在 scope_quote。不能因不适合人民币计算器而漏掉价格。
 - policy_terms：优先选择直接回答本轮问题的 1–3 段连续原文，尤其是取消费用、付款渠道、预付费、试用和家庭成员规则；保留其条件，不改写成个人账户结果。
 - refund_terms：逐字复制退款的条件、申请渠道、限制或时限，保留“可能”“由审核决定”等限定，不能概括成一定能退款。
 - entitlement_terms：逐字复制取消后权益如何处理的通用条款，不能据此声称当前账户权益已保留或已终止。

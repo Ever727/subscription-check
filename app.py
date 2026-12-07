@@ -12,6 +12,7 @@ from urllib.parse import quote
 
 from agent import capabilities
 from chat_agent import analyze_chat
+from answer_writer import compose_answer
 from conversations import ID_PATTERN, TURN_PATTERN, ConversationStore, HistoryError, conversation_id, turn_number
 from materials import MAX_TOTAL_SIZE
 from model_api import ModelError, connect, model_configured, test_connection
@@ -89,6 +90,8 @@ def run_chat(draft, connection, control=None):
                             previous=draft["previous"], prepared_content=draft["content"],
                             web_search=search_public_web if draft.get("web_connection") is None else None,
                             progress=control.progress if control else None)
+        compose_answer(client, turn.message, turn.answer, turn.context,
+                       progress=control.progress if control else None)
         # Context separation must not reset the conversation's monotonically increasing turn number.
         number = len(draft["state"]["turns"]) + 1
         turn.answer["turn"] = number

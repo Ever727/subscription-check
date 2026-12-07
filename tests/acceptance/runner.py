@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parents[2]
 OUTPUT = ROOT / "myworkspace" / "acceptance"
 IMAGE_ROOT = ROOT / "docs" / "acceptance" / "images"
 VERSION = 1
-CODE_FILES = ("app.py", "agent.py", "chat_agent.py", "duration.py", "exit_task.py", "materials.py",
+CODE_FILES = ("app.py", "agent.py", "answer_writer.py", "chat_agent.py", "duration.py", "exit_task.py", "materials.py",
               "model_api.py", "model_profiles.py", "subscription.py", "task_types.py", "sessions.py", "conversations.py",
               "web_tools.py", "web_research.py", "web_evidence.py", "evidence_scope.py", "analysis_jobs.py", "tests/__init__.py")
 
@@ -82,6 +82,7 @@ def build_plan(cases, *, base_url="https://api.deepseek.com", model="deepseek-fl
     plan = {"version": VERSION, "batch_id": uuid4().hex, "created_at": now(), "profile": asdict(profile), "code_digest": code_digest(),
             "definitions_digest": digest(cases), "cases": material_manifest(cases, images), "planned_turns": turns,
             "planned_api_calls": api_calls, "planned_replay_turns": replay_count,
+            "evaluation_scope": "evidence_extraction_and_state",
             "limits": {"max_calls": max_calls, "max_total_tokens": max_total_tokens, "timeout_seconds": timeout,
                        "retries": 0}, "data_kind": "public_synthetic_only"}
     if continuation:
@@ -363,6 +364,7 @@ def run_batch(cases, images, profile, directory, *, mode="offline", key="", limi
     limits = limits or {"max_calls": sum(len(c["steps"]) for c in cases), "max_total_tokens": 100000, "timeout_seconds": 85}
     report = {"version": VERSION, "mode": mode, "started_at": now(), "status": "running", "code_digest": code_digest(),
               "profile": asdict(profile), "planned_turns": sum(len(c["steps"]) for c in cases),
+              "evaluation_scope": "evidence_extraction_and_state",
               "max_calls": limits["max_calls"], "max_total_tokens": limits["max_total_tokens"],
               "unit_tests": unit_tests, "calls": [], "cases": [
                   {"id": c["id"], "title": c["title"], "frozen": c["frozen"], "planned_turns": len(c["steps"]),
@@ -388,6 +390,7 @@ def run_batch(cases, images, profile, directory, *, mode="offline", key="", limi
         sessions = Sessions(history)
         network_guard = patch.object(socket.socket, "connect", side_effect=AssertionError("offline network denied"))
         with patch.multiple(app, HISTORY=history, SESSIONS=sessions, PROFILES=Profiles(connection)), \
+                patch.object(app, "compose_answer", return_value=None), \
                 patch.object(app, "connect", return_value=measured), \
                 patch.object(app, "search_public_web", side_effect=ModelError("此材料验收批次不包含公开网页查询。")):
             if not live:

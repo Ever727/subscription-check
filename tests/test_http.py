@@ -14,6 +14,7 @@ from sessions import Sessions
 from model_profiles import ProfileStore
 from mock_app import MockClient
 from analysis_jobs import AnalysisJobs
+from test_agent import PNG, upload
 
 
 class HttpTest(unittest.TestCase):
@@ -64,6 +65,8 @@ class HttpTest(unittest.TestCase):
         status, sent = self.request("/api/chat", {"preview_id": preview["preview_id"], "consent": True})
         self.assertEqual(status, 200)
         self.assertTrue(sent["saved"])
+        self.assertEqual(sent["answer"]["reply"]["status"], "complete")
+        self.assertIn("固定模拟", sent["answer"]["reply"]["paragraphs"][0]["text"])
         self.assertEqual([row["id"] for row in self.request("/api/conversations")[1]["conversations"]], [identifier])
         status, saved = self.request("/api/conversations/save", {"conversation_id": identifier, "revision": sent["revision"], "confirmed": True})
         self.assertEqual(status, 200)
@@ -71,6 +74,22 @@ class HttpTest(unittest.TestCase):
         self.assertEqual(self.request("/api/conversations/delete", {"conversation_id": identifier, "revision": saved["revision"]})[0], 200)
         self.assertEqual(self.request("/api/conversations/" + identifier)[0], 410)
         self.assertEqual(self.request("/api/conversations")[1]["conversations"], [])
+
+    def test_review_invalidates_written_answer_without_another_model_request(self):
+        identifier = "d" * 32
+        status, preview = self.request("/api/preview", {"conversation_id": identifier, "after_turn": 0, "revision": 0,
+                                      "message": "核对截图中的状态。", "attachments": [upload("test.png", PNG)]})
+        self.assertEqual(status, 200)
+        status, sent = self.request("/api/chat", {"preview_id": preview["preview_id"], "consent": True})
+        self.assertEqual(sent["answer"]["reply"]["status"], "complete")
+        evidence_id = sent["answer"]["reviews"][0]["evidence_id"]
+        calls = self.connect.call_count
+        status, updated = self.request("/api/confirm", {"conversation_id": identifier, "revision": sent["revision"],
+                                      "turn": 1, "confirmed": True, "decisions": [{"evidence_id": evidence_id, "action": "confirm"}]})
+        self.assertEqual(status, 200)
+        self.assertEqual(updated["answer"]["reply"]["status"], "outdated")
+        self.assertEqual(self.connect.call_count, calls)
+        self.assertTrue(updated["answer"]["reply"]["sources"])
 
     def test_thirty_wrong_content_types_return_415_not_connection_reset(self):
         for _ in range(30):
@@ -100,7 +119,7 @@ class HttpTest(unittest.TestCase):
         answer = self.request("/api/conversations/" + identifier)[1]["turns"][0]["answer"]
         self.assertIn("direct_answer", answer)
         self.assertEqual([event["stage"] for event in answer["analysis_process"]],
-                         ["queued", "understanding", "checking_materials", "composing"])
+                         ["queued", "understanding", "checking_materials", "composing", "writing_answer"])
         self.assertEqual(answer["analysis_process"], progress["events"])
         self.assertEqual(self.request("/api/chat/start", {"preview_id": preview["preview_id"], "consent": True})[0], 409)
 

@@ -22,6 +22,11 @@ PROFILE = Profile("test", "模拟模型", "https://example.invalid", "fake-model
 
 class ConversationTest(unittest.TestCase):
     def setUp(self):
+        # These tests isolate history/preview semantics. The full writer path
+        # is exercised by test_http and test_answer_writer.
+        writer = patch("app.compose_answer", return_value=None)
+        writer.start()
+        self.addCleanup(writer.stop)
         directory = tempfile.TemporaryDirectory()
         self.addCleanup(directory.cleanup)
         self.store = ConversationStore(Path(directory.name) / "history.sqlite3")

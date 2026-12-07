@@ -12,6 +12,7 @@ from exit_task import apply_review, render_context, summary_for_model, task_repo
 from materials import prepare_turn, FILE_TYPES, word_text
 from model_api import turn_content
 from evidence_scope import annotate_scope, display_evidence
+from answer_writer import invalidate_reply
 
 SESSION_TTL = 60 * 60
 PREVIEW_TTL = 5 * 60
@@ -226,6 +227,7 @@ class Sessions:
             context = apply_review(context, data.get("decisions"))
             answer, pending = render_context(context)
             turns = deepcopy(state["turns"])
+            invalidate_reply(answer, turns[-1]["answer"])
             for key in ("search", "scope_notice", "material_notice", "analysis_process"):
                 if key in turns[-1]["answer"]:
                     answer[key] = turns[-1]["answer"][key]

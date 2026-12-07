@@ -108,7 +108,7 @@ def look_up(client, web_client, links, scope, focus, turn, search_tool=None, pro
         # Public instructions can support a suggested path, never this user's account state.
         entries = extraction.get("observations", [])
         entries = [item for item in entries[:20] if isinstance(item, dict) and item.get("field") in PUBLIC_OBSERVATIONS] if isinstance(entries, list) else []
-        actions = review_observations({"observations": entries[:8]}, materials, [])
+        actions = review_observations({"observations": entries[:20]}, materials, [])
         for _, _, evidence in actions:
             evidence["requires_review"] = True
     except ModelError:
@@ -179,7 +179,7 @@ def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None, 
     elif should_browse and search_requested:
         search = {"status": "needs_query", "message": "告诉我服务名，或贴上订阅页面链接，我就能查公开条款。"}
     if progress:
-        progress("composing", "正在整理回答、引用与待确认条件…")
+        progress("composing", "正在整理已取得的条款与引用…")
     current = [identify(*item) for item in current]
     if kind in ("correction", "result"):
         for field, _, source in current + observations:
@@ -197,6 +197,7 @@ def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None, 
         "turn": turn, "months": months, "duration_conflict": duration_conflict,
         "service": scope["service"], "channel": scope["channel"], "scope": scope,
         "focus": focus, "stage": conversation_stage(plan, active, kind, observations), "update_kind": kind,
+        "reply_language": plan.get("reply_language") or active.get("reply_language", "zh-CN"),
         "has_search": search is not None,
         "web_links": links or active.get("web_links", []),
         "findings": unique(active.get("findings", []) + current),

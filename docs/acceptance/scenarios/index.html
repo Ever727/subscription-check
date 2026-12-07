@@ -18,7 +18,7 @@
 <aside><p class="brand">订阅有数</p><div class="subtle">场景测试手册 · 2026.12.07<br>离线可用 · 手动执行</div><nav class="nav" id="nav" aria-label="案例目录"></nav></aside>
 <main>
 <header class="hero"><div class="eyebrow">从真实问题出发，检查真实结果</div><h1>给 Agent 一套有依据的测试</h1><p>覆盖订阅前、使用中、取消与退款，也检查附件、上下文和隐私流程。复制问题到应用里；核对标准留在手册中。</p><div class="stats"><div><b>12</b><span>必测案例</span></div><div><b>2</b><span>拓展案例</span></div><div><b>3</b><span>文件格式</span></div></div></header>
-<div class="notice"><strong>案例已准备，Agent 实际运行均待测试。</strong>官方来源核对日期为 2026-12-07，不等于政策生效日期。手册不连接模型；在应用确认发送后才会使用所选模型。</div>
+<div class="notice"><strong>空白记录供下一次独立测试使用，初始均为未测。</strong>已有 <a href="selftest-2026-12-07.md">12 月 7 日自测报告</a>，包含失败与未执行项，整体尚未通过。官方来源核对日期为 2026-12-07，不等于政策生效日期。手册不连接模型；在应用确认发送后才会使用所选模型。</div>
 <section class="panel"><h2>先测哪几个</h2><p>第一轮先做 <strong>R01、R02、R03、S01、S03、S07</strong>：依次检查价格、年约、退款渠道、多轮测算、截图状态和隐私流程。有失败就保留首次结果，先修正关键问题。</p><p><strong>三人分工：</strong>A 负责 R01–R04 的价格与公开政策；B 负责 S01–S04 的输入与上下文；C 负责 R05、S05–S07 的搜索、边界与隐私。R06、R07 是扩展能力探测，之后一起评估。</p><details><summary>执行与记录规则</summary><ul id="rules"></ul><p>同一案例可能包含几个独立运行；标有“加测”的运行可后做。每个独立运行新开会话，同一运行内按轮次继续。已有截图与部分政策是回归材料，不是未见测试集。</p></details><details><summary>所有案例共用的检查项</summary><ul id="common"></ul></details></section>
 <section class="panel"><h2>本次测试记录</h2><p>每个运行都可填写状态、会话地址和结果。<strong>本页不自动判分，也不自动保存。</strong>离开前导出记录；未做的项目保留“未测”。</p><div class="run-meta"><label>测试者代号<input id="tester" placeholder="例如 A，不填写真实姓名"></label><label>代码提交或改动标识<input id="commit" placeholder="例如 git rev-parse HEAD 的结果"></label><label>模型及协议<input id="model" placeholder="不填写 API key"></label><label>运行参数<input id="parameters" placeholder="输出上限、思考设置等"></label></div><div class="actions"><button class="export" id="export" type="button">导出本次记录 JSON</button><a href="results-template.json" download>下载空白记录</a><a href="cases.json" download>下载案例数据</a></div></section>
 <div class="controls" role="group" aria-label="筛选案例"><button class="filter" data-filter="first" aria-pressed="true">先测 6 个</button><button class="filter" data-filter="all" aria-pressed="false">全部 14 个</button><button class="filter" data-filter="core" aria-pressed="false">必测 12 个</button><button class="filter" data-filter="A" aria-pressed="false">成员 A</button><button class="filter" data-filter="B" aria-pressed="false">成员 B</button><button class="filter" data-filter="C" aria-pressed="false">成员 C</button><button class="filter" data-filter="extra" aria-pressed="false">拓展</button><span class="count" id="count" aria-live="polite"></span></div>
@@ -29,7 +29,7 @@
   "version": 1,
   "prepared_at": "2026-12-07",
   "title": "订阅有数场景测试手册",
-  "status": "案例已准备，实际 Agent 运行均待测试",
+  "status": "案例已准备；空白记录供下一次独立测试使用。首次自测见 selftest-2026-12-07.md，包含失败与未执行项。",
   "scope": "12 个必测案例与 2 个拓展案例。真实公开政策配模拟用户问题；模拟文件和截图均有标识。不是未见测试集，也不代表真实用户试用。",
   "first_pass": [
     "R01",

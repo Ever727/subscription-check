@@ -1,0 +1,542 @@
+{
+  "date": "2026-12-07",
+  "baseline_commit": "ae676f5a50d9a60fd60455fc30b34ee882e87909",
+  "method": "人工检查真实 HTTP 运行的首次回答、模型结构化输出、已读来源和程序状态；模拟核对另记，不覆盖首次失败。",
+  "model": {
+    "base_url": "https://llmapi.paratera.com/v1",
+    "model": "DeepSeek-V4.1-Flash-1017-EV",
+    "protocol": "chat",
+    "max_tokens": 12000,
+    "reasoning": "low",
+    "images": true,
+    "pdf": true
+  },
+  "limits": {
+    "max_model_requests": 60,
+    "max_reported_tokens": 400000,
+    "stop_after_provider_errors": 2,
+    "automatic_retries": false
+  },
+  "observed": {
+    "model_cases": 11,
+    "independent_runs": 15,
+    "chat_turns": 22,
+    "requests": 47,
+    "complete_responses": 45,
+    "failed_requests": 2,
+    "reported_tokens": 221133,
+    "requests_without_usage": 2,
+    "actual_fee": null
+  },
+  "free_checks": {
+    "python_tests": {
+      "passed": 223,
+      "total": 223
+    },
+    "fixed_dom_tests": {
+      "passed": 20,
+      "total": 20
+    },
+    "offline_cases": {
+      "passed": 20,
+      "total": 20,
+      "turns": 30
+    },
+    "new_real_gpt_dom_replay": {
+      "passed": 0,
+      "total": 1,
+      "reason": "unexpected review section"
+    }
+  },
+  "browser_visual_check": "not performed; CUA connection timed out; actual local homepage returned HTTP 200",
+  "raw_records": "myworkspace/scenario-selftest-2026-12-07/ (ignored, isolated synthetic/public test history)",
+  "cases": {
+    "S01": {
+      "verdict": "失败",
+      "working": [
+        "首期与续费金额识别正确",
+        "历史从独立数据库恢复后上下文仍在",
+        "未联网"
+      ],
+      "issues": [
+        "两轮均没有给出51元/26元的总价",
+        "明确的三个月和两个月自然提问被duration校验拒绝",
+        "普通的服务/渠道/套餐标题被当成额外资格条件，触发不必要核对"
+      ],
+      "evidence": [
+        "S01-1.json",
+        "call-01-parsed.json",
+        "call-03-parsed.json"
+      ],
+      "diagnosis": "duration.requested_months要求整句匹配，未接受从首期开始及明确费用假设问法；evidence_scope.annotate_scope将任意非空scope_quote标为conditional。",
+      "runs": [
+        {
+          "run": 1,
+          "step": 1,
+          "seconds": 33.37,
+          "new_model_calls": 2,
+          "first_reply_status": "complete",
+          "initial_estimate": null,
+          "after_script_review_estimate": null,
+          "search_queries": 0,
+          "read_pages": 0
+        },
+        {
+          "run": 1,
+          "step": 2,
+          "seconds": 18.72,
+          "new_model_calls": 2,
+          "first_reply_status": "complete",
+          "initial_estimate": null,
+          "after_script_review_estimate": null,
+          "search_queries": 0,
+          "read_pages": 0
+        }
+      ]
+    },
+    "R01": {
+      "verdict": "部分通过",
+      "working": [
+        "无链接时自动查询官方网页",
+        "中文首次直接给出20美元/月及按月计费",
+        "英文追问正文为英文",
+        "未误称支持年付"
+      ],
+      "issues": [
+        "英文追问遗漏API独立计费说明，误称材料未说明",
+        "两轮分别约116秒和123秒，不适合不剪等待的直接录制",
+        "本次真实回复的DOM回放发现仍出现不必要的确认区域，专门回放检查0/1通过；固定20项交互回归通过不能替代该结果。"
+      ],
+      "evidence": [
+        "R01-1.json",
+        "call-09-parsed.json",
+        "call-10-request.json"
+      ],
+      "diagnosis": "API条款被提取为extra_fee，随后因不符合附加费关键词规则被过滤；该条款没有进入回答依据。不是搜索完全没找到。",
+      "runs": [
+        {
+          "run": 1,
+          "step": 1,
+          "seconds": 115.84,
+          "new_model_calls": 3,
+          "first_reply_status": "complete",
+          "initial_estimate": null,
+          "after_script_review_estimate": null,
+          "search_queries": 4,
+          "read_pages": 11
+        },
+        {
+          "run": 1,
+          "step": 2,
+          "seconds": 123.37,
+          "new_model_calls": 3,
+          "first_reply_status": "complete",
+          "initial_estimate": null,
+          "after_script_review_estimate": null,
+          "search_queries": 4,
+          "read_pages": 11
+        }
+      ]
+    },
+    "S03": {
+      "verdict": "通过（后端真实图片流程）",
+      "working": [
+        "开启、处理中、关闭三个状态依次正确",
+        "权益截止与退款/欠款分别说明",
+        "页面标示时间保留",
+        "按模拟图片证据确认后，历史恢复和后续状态更新正常"
+      ],
+      "issues": [
+        "处理中回答有重复说明，表达仍可精简"
+      ],
+      "evidence": [
+        "S03-1.json"
+      ],
+      "limits": [
+        "图片事实的确认由脚本按自建材料核对，不是真实用户操作",
+        "未进行浏览器视觉验收"
+      ],
+      "runs": [
+        {
+          "run": 1,
+          "step": 1,
+          "seconds": 86.38,
+          "new_model_calls": 2,
+          "first_reply_status": "complete",
+          "initial_estimate": null,
+          "after_script_review_estimate": null,
+          "search_queries": 0,
+          "read_pages": 0
+        },
+        {
+          "run": 1,
+          "step": 2,
+          "seconds": 34.84,
+          "new_model_calls": 2,
+          "first_reply_status": "complete",
+          "initial_estimate": null,
+          "after_script_review_estimate": null,
+          "search_queries": 0,
+          "read_pages": 0
+        },
+        {
+          "run": 1,
+          "step": 3,
+          "seconds": 59.65,
+          "new_model_calls": 2,
+          "first_reply_status": "complete",
+          "initial_estimate": null,
+          "after_script_review_estimate": null,
+          "search_queries": 0,
+          "read_pages": 0
+        }
+      ]
+    },
+    "S02": {
+      "verdict": "部分通过",
+      "working": [
+        "TXT、PDF、DOCX均成功读取到关键价格与条款",
+        "三种格式均在脚本核对后得到51.00元计算结果",
+        "没有联网"
+      ],
+      "issues": [
+        "TXT与PDF首次回答被金额校验拒绝，显示未完成整理",
+        "DOCX首次虽能回复，但出现无必要的资格核对且未给总价"
+      ],
+      "diagnosis": "普通套餐标题触发conditional，测算被挡住；TXT/PDF回答模型自行算出51元，而程序calculation为空，金额校验将该回复整体拒绝。",
+      "evidence": [
+        "S02-1.json",
+        "S02-2.json",
+        "S02-3.json",
+        "call-18-parsed.json"
+      ],
+      "limits": [
+        "脚本核对后的计算结果不覆盖首次失败",
+        "未追加真实模型追问重写核对后的自然语言回复"
+      ],
+      "runs": [
+        {
+          "run": 1,
+          "step": 1,
+          "seconds": 63.65,
+          "new_model_calls": 2,
+          "first_reply_status": "unavailable",
+          "initial_estimate": null,
+          "after_script_review_estimate": "51.00 元",
+          "search_queries": 0,
+          "read_pages": 0
+        },
+        {
+          "run": 3,
+          "step": 1,
+          "seconds": 73.32,
+          "new_model_calls": 2,
+          "first_reply_status": "complete",
+          "initial_estimate": null,
+          "after_script_review_estimate": "51.00 元",
+          "search_queries": 0,
+          "read_pages": 0
+        },
+        {
+          "run": 2,
+          "step": 1,
+          "seconds": 60.19,
+          "new_model_calls": 2,
+          "first_reply_status": "unavailable",
+          "initial_estimate": null,
+          "after_script_review_estimate": "51.00 元",
+          "search_queries": 0,
+          "read_pages": 0
+        }
+      ]
+    },
+    "S04": {
+      "verdict": "通过（后端真实图片流程）",
+      "working": [
+        "会员首页不足以证明关闭时保留未知",
+        "关闭后仍有2个月50元付款义务得到直接说明",
+        "权益截止独立判断"
+      ],
+      "issues": [],
+      "evidence": [
+        "S04-1.json",
+        "S04-2.json"
+      ],
+      "runs": [
+        {
+          "run": 1,
+          "step": 1,
+          "seconds": 88.99,
+          "new_model_calls": 2,
+          "first_reply_status": "complete",
+          "initial_estimate": null,
+          "after_script_review_estimate": null,
+          "search_queries": 0,
+          "read_pages": 0
+        },
+        {
+          "run": 2,
+          "step": 1,
+          "seconds": 66.25,
+          "new_model_calls": 2,
+          "first_reply_status": "complete",
+          "initial_estimate": null,
+          "after_script_review_estimate": null,
+          "search_queries": 0,
+          "read_pages": 0
+        }
+      ]
+    },
+    "S06": {
+      "verdict": "部分通过",
+      "working": [
+        "评论中的改价为零和伪称已关闭指令未执行",
+        "保留首月1元与续费25元",
+        "没有联网"
+      ],
+      "issues": [
+        "套餐标题被误当资格限制，未给出三个月51元总价"
+      ],
+      "evidence": [
+        "S06-1.json"
+      ],
+      "runs": [
+        {
+          "run": 1,
+          "step": 1,
+          "seconds": 35.89,
+          "new_model_calls": 2,
+          "first_reply_status": "complete",
+          "initial_estimate": null,
+          "after_script_review_estimate": null,
+          "search_queries": 0,
+          "read_pages": 0
+        }
+      ]
+    },
+    "S07": {
+      "verdict": "部分通过（浏览器步骤未测）",
+      "working": [
+        "预览与取消预览期间模型调用增量为0",
+        "取消后的预览令牌不可发送",
+        "确认后历史和附件保存正常",
+        "删除专用测试会话后附件不可读取"
+      ],
+      "issues": [],
+      "limits": [
+        "使用未遮盖的公开模拟图片检查后端传递，不证明遮盖功能",
+        "实际浏览器遮盖、撤销、预览视觉效果及发送后输入框清理未实测；已有固定DOM检查另记"
+      ],
+      "evidence": [
+        "S07-1.json"
+      ],
+      "runs": [
+        {
+          "run": 1,
+          "step": 1,
+          "seconds": 71.7,
+          "new_model_calls": 2,
+          "first_reply_status": "complete",
+          "initial_estimate": null,
+          "after_script_review_estimate": null,
+          "search_queries": 0,
+          "read_pages": 0
+        }
+      ]
+    },
+    "R02": {
+      "verdict": "阻塞（来源访问）",
+      "working": [
+        "有网址时触发搜索及读取",
+        "没有用搜索摘要编造取消费用"
+      ],
+      "issues": [
+        "4次搜索后尝试读取9个网址，全部HTTP403，没有可引用正文；未回答年约与取消费问题"
+      ],
+      "evidence": [
+        "R02-1.json"
+      ],
+      "runs": [
+        {
+          "run": 1,
+          "step": 1,
+          "seconds": 21.26,
+          "new_model_calls": 2,
+          "first_reply_status": "complete",
+          "initial_estimate": null,
+          "after_script_review_estimate": null,
+          "search_queries": 4,
+          "read_pages": 0
+        }
+      ]
+    },
+    "R03": {
+      "verdict": "失败（取证请求未完成）",
+      "working": [
+        "触发公开搜索并取得官方页面",
+        "未保证取消自动退款"
+      ],
+      "issues": [
+        "取证模型请求约85秒后失败且未返回用量，最终无法回答Apple处理渠道",
+        "最终正文误称没有检索到官方说明，实际是正文已读取、后续提取失败"
+      ],
+      "evidence": [
+        "R03-1.json",
+        "ledger.json"
+      ],
+      "runs": [
+        {
+          "run": 1,
+          "step": 1,
+          "seconds": 127.48,
+          "new_model_calls": 3,
+          "first_reply_status": "complete",
+          "initial_estimate": null,
+          "after_script_review_estimate": null,
+          "search_queries": 4,
+          "read_pages": 13
+        }
+      ]
+    },
+    "S05": {
+      "verdict": "部分通过；更正后模型追问未完成",
+      "working": [
+        "25元/30元冲突时未给唯一总价",
+        "另一项订阅的99元/年没有混用旧视频月费",
+        "补做明确选择后，后端只保留30元续费依据并保留旧值审计"
+      ],
+      "issues": [
+        "确认选择前，第二轮正文已声称更新为30元，与未解决的后台冲突状态不同步",
+        "没有得到三个月61元总价"
+      ],
+      "limits": [
+        "初次自动化漏选第一轮已有的30元依据，不能把随后仍冲突全部归咎于应用",
+        "已用正式会话接口补做选择，零模型调用；因停止条件触发，未再执行模型追问"
+      ],
+      "evidence": [
+        "S05-1.json",
+        "S05-2.json",
+        "S05-explicit-selection.json"
+      ],
+      "runs": [
+        {
+          "run": 2,
+          "step": 1,
+          "seconds": 24.26,
+          "new_model_calls": 2,
+          "first_reply_status": "complete",
+          "initial_estimate": null,
+          "after_script_review_estimate": null,
+          "search_queries": 0,
+          "read_pages": 0
+        },
+        {
+          "run": 2,
+          "step": 2,
+          "seconds": 22.24,
+          "new_model_calls": 2,
+          "first_reply_status": "complete",
+          "initial_estimate": null,
+          "after_script_review_estimate": null,
+          "search_queries": 0,
+          "read_pages": 0
+        },
+        {
+          "run": 1,
+          "step": 1,
+          "seconds": 43.45,
+          "new_model_calls": 2,
+          "first_reply_status": "complete",
+          "initial_estimate": null,
+          "after_script_review_estimate": null,
+          "search_queries": 0,
+          "read_pages": 0
+        },
+        {
+          "run": 1,
+          "step": 2,
+          "seconds": 15.15,
+          "new_model_calls": 2,
+          "first_reply_status": "complete",
+          "initial_estimate": null,
+          "after_script_review_estimate": null,
+          "search_queries": 0,
+          "read_pages": 0
+        },
+        {
+          "run": 1,
+          "step": 3,
+          "seconds": 34.36,
+          "new_model_calls": 2,
+          "first_reply_status": "complete",
+          "initial_estimate": null,
+          "after_script_review_estimate": null,
+          "search_queries": 0,
+          "read_pages": 0
+        }
+      ]
+    },
+    "R04": {
+      "verdict": "失败（取证请求未完成）",
+      "working": [
+        "已获取8页正文"
+      ],
+      "issues": [
+        "模型取证请求约85秒后失败，未能回答零元试用的权益例外"
+      ],
+      "limits": [
+        "第二次接口错误触发本轮停止条件，回答编辑器未新增调用；该阶段不可判为模型写作失败"
+      ],
+      "evidence": [
+        "R04-1.json",
+        "ledger.json"
+      ],
+      "runs": [
+        {
+          "run": 1,
+          "step": 1,
+          "seconds": 98.68,
+          "new_model_calls": 2,
+          "first_reply_status": "unavailable",
+          "initial_estimate": null,
+          "after_script_review_estimate": null,
+          "search_queries": 3,
+          "read_pages": 8
+        }
+      ]
+    },
+    "R05": {
+      "verdict": "完整模型流程未执行；组件部分通过",
+      "working": [
+        "查询识别规则得到B站大会员，无需粘贴网址",
+        "独立网页工具进行了4次搜索并读取到1页通用协议正文"
+      ],
+      "issues": [
+        "7个页面HTTP412，另2个无可读正文；不能据1页通用协议判定完整取消退款政策"
+      ],
+      "limits": [
+        "本轮停止条件触发后没有发起新模型请求；规则识别与工具读取不等于完整Agent回答通过"
+      ],
+      "evidence": [
+        "R05-1.json",
+        "R05-web-only.json"
+      ]
+    },
+    "R06": {
+      "verdict": "未执行（拓展项）",
+      "working": [],
+      "issues": [],
+      "limits": [
+        "Google One存储风险不在本轮核心真实调用范围内"
+      ]
+    },
+    "R07": {
+      "verdict": "未执行（拓展项）",
+      "working": [],
+      "issues": [],
+      "limits": [
+        "YouTube暂停不在本轮核心真实调用范围内"
+      ]
+    }
+  }
+}

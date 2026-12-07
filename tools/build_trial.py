@@ -9,7 +9,7 @@ import zipfile
 ROOT = Path(__file__).resolve().parents[1]
 PROGRAMS = ("agent.py", "analysis_jobs.py", "answer_writer.py", "app.py", "chat_agent.py", "conversations.py", "duration.py",
             "evidence_scope.py", "exit_task.py", "launch.py", "materials.py", "model_api.py", "model_profiles.py",
-            "sessions.py", "subscription.py", "task_types.py", "web_evidence.py", "web_research.py", "web_tools.py")
+            "sessions.py", "subscription.py", "task_types.py", "web_evidence.py", "web_selection.py", "web_research.py", "web_tools.py")
 
 
 def build(output):

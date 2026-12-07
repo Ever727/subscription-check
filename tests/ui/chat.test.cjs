@@ -403,6 +403,7 @@ test('English reply body stays English even with Chinese extraction labels', asy
 test('calculation confirmations remain explicit, visible, and limited to calculation data', async t => {
   const fixture = writtenFixture();
   fixture.data.presentation = { focus: 'cost' };
+  fixture.data.duration_explicit = true;
   fixture.data.reviews.push({ evidence_id: 'price-id', field: 'first_price', label: '首期价格', evidence: fixture.evidence });
   const h = await boot(t, { restore: true, saved: [{ ...savedTurn, answer: fixture.data }] });
   await waitFor(() => h.q('.review-section button'));
@@ -415,6 +416,36 @@ test('calculation confirmations remain explicit, visible, and limited to calcula
   h.q('.review-section button').click();
   await waitFor(() => h.state.confirmations.length === 1 && !h.q('.review-section button'));
   assert.equal(h.state.confirmations[0].decisions[0].evidence_id, 'price-id');
+});
+
+test('asking a price without a calculation duration needs no calculation approval', async t => {
+  const fixture = writtenFixture();
+  fixture.data.presentation = { focus: 'cost' };
+  fixture.data.duration_explicit = false;
+  fixture.data.reviews.push({ evidence_id: 'cycle-id', field: 'cycle', label: '周期', evidence: fixture.evidence });
+  const h = await boot(t, { restore: true, saved: [{ ...savedTurn, answer: fixture.data }] });
+  await waitFor(() => h.q('.answer-written'));
+  assert.equal(h.q('.review-section'), null);
+});
+
+test('genuine conflicting prices can still be selected without a duration', async t => {
+  const fixture = writtenFixture();
+  fixture.data.duration_explicit = false;
+  fixture.data.reviews.push({ evidence_id: 'conflict-price', field: 'renewal_price', label: '续费价格', replace: true, evidence: fixture.evidence });
+  const h = await boot(t, { restore: true, saved: [{ ...savedTurn, answer: fixture.data }] });
+  await waitFor(() => h.q('.answer-written'));
+  assert.match(h.q('.review-section').textContent, /选用这条依据/);
+});
+
+test('partial replies preserve supported prose and distinguish extraction failure', async t => {
+  const fixture = writtenFixture('en');
+  fixture.data.reply.status = 'partial';
+  fixture.data.search.analysis = { status: 'error' };
+  const h = await boot(t, { restore: true, saved: [{ ...savedTurn, answer: fixture.data }] });
+  await waitFor(() => h.q('.answer-written'));
+  assert.match(h.q('.answer-written').textContent, /Only the supported paragraphs/);
+  assert.match(h.q('.answer-written').textContent, /Public pages were retrieved/);
+  assert.ok(h.q('.answer-written').textContent.includes(fixture.data.reply.paragraphs[0].text));
 });
 
 test('written replies retain genuine obligation decisions and evidence audit history', async t => {

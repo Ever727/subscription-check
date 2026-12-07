@@ -33,12 +33,26 @@ REQUEST_PREFACE = re.compile(
 QUOTED = re.compile(r'```.*?(?:```|$)|~~~.*?(?:~~~|$)|`[^`\n]*`|“[^”]*(?:”|$)|「[^」]*(?:」|$)|『[^』]*(?:』|$)|"[^"]*(?:"|$)', re.S)
 MATERIAL_HEADING = re.compile(r"^(?:以下|这是)?(?:材料|(?:模拟)?(?:订阅)?条款|页面(?:文字|原文)?|原文|引用|转述)(?:如下|写着)?\s*[:：]")
 REQUEST_HEADING = re.compile(r"^(?:我的请求|我的问题|用户请求|计算请求)\s*[:：]\s*")
+# Accept an explicit cost scenario as well as a terse imperative. Keep the
+# entire clause anchored: arbitrary conditions, alternatives and pasted prose
+# must not become calculation requests just because they contain a month count.
+COST_END = r"(?:(?:请)?(?:帮我|给我)?(?:从首期开始)?(?:一共|总共)?(?:计算|测算|算)(?:一下)?(?:总费用|费用|总价|成本)(?:是多少)?|(?:从首期开始)?(?:一共|总共)?多少钱|(?:总费用|总价|成本)(?:是多少|多少钱)|(?:请)?说明能否确定总价)"
+COST_SUFFIX = re.compile(r"[,，、]?\s*" + COST_END + r"(?:[,，]?\s*并(?:解释|说明)(?:续费和取消条件|取消和续费条件))?[？?]?$")
+SCENARIO = re.compile(r"(?:那|那么)?(?:如果)?(?:我)?只?(?:使用|用|订阅)\s*" + COUNT + r"[,，、]\s*" + COST_END + r"[？?]?")
 
 
 def requested_months(clause):
-    clause = REQUEST_TAIL.sub("", unicodedata.normalize("NFKC", clause)).strip()
+    clause = unicodedata.normalize("NFKC", clause).strip()
+    scenario = SCENARIO.fullmatch(clause)
+    if scenario:
+        return MONTH_NUMBERS.get(scenario["count"])
+    clause = re.sub(r"^(?:那|那么|现在)\s*", "", clause)
+    clause = REQUEST_TAIL.sub("", clause).strip()
     while REQUEST_PREFACE.match(clause):
         clause = REQUEST_PREFACE.sub("", clause, count=1)
+    clause = COST_SUFFIX.sub("", clause).strip()
+    # “按三个月、从首期开始算，总费用是多少？”
+    clause = re.sub(r"[,，、]?从首期开始算$", "算", clause)
     for pattern in REQUESTS:
         match = pattern.fullmatch(clause)
         if match:
@@ -59,9 +73,11 @@ def user_requests(message):
             material_block = True
         if material_block or line.startswith(">"):
             continue
-        # Do not split commas or questions: they can carry negation/conditions.
-        for clause in re.split(r"[。；;！!]", line):
-            clause = clause.strip()
+        # Preserve question punctuation in its clause, so “计划用三个月吗？”
+        # remains tentative. A following sentence like “不要联网” is separate.
+        # Commas still cannot split away a condition or an alternative.
+        for clause in re.split(r"(?<=[。；;！!？?])", line):
+            clause = clause.strip().rstrip("。；;！!")
             months = requested_months(clause)
             if months is not None:
                 yield months, clause

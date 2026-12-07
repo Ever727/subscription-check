@@ -2,16 +2,17 @@
 
 import re
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from typing import Optional
 from uuid import uuid4
 
 from agent import review_extraction
 from duration import goal_months
 from exit_task import PAGE_OBSERVATIONS, identify, unique, review_observations, render_context, summary_for_model, explain_search_outcome
-from materials import prepare_turn
+from materials import prepare_turn, word_text
 from model_api import ModelError, ResponsesClient, extract_with_model, plan_turn, search_public_terms
 from web_evidence import public_links, web_materials
+from web_selection import select_evidence
 from task_types import STAGES, PUBLIC_OBSERVATIONS
 
 CHANNELS = ("官网", "App Store", "安卓应用内", "微信", "支付宝")
@@ -86,7 +87,7 @@ def conversation_stage(plan, active, kind, observations):
     return "unknown"
 
 
-def look_up(client, web_client, links, scope, focus, turn, search_tool=None, progress=None):
+def look_up(client, web_client, links, scope, focus, turn, search_tool=None, progress=None, question=""):
     query = {"links": links, "focus": FOCUS[focus]}
     if search_tool is not None and progress:
         query["progress"] = progress
@@ -97,23 +98,28 @@ def look_up(client, web_client, links, scope, focus, turn, search_tool=None, pro
     materials = web_materials(result, turn)
     if not materials:
         return result, [], [], []
+    materials, analysis = select_evidence(materials, question, focus, links)
+    result["analysis"] = analysis
     if progress:
-        progress("checking_sources", f"已取得 {len(materials)} 页正文，正在核对条款与适用条件…")
+        progress("checking_sources", f"已读取 {analysis['retrieved_pages']} 页，正在分析其中 {len(materials)} 页的相关条款…")
     try:
         extraction = extract_with_model(client, materials, {
             "服务": scope["service"], "渠道": scope["channel"], "套餐": scope["plan"],
-            "指定网页": links, "重点": FOCUS[focus],
+            "指定网页": links, "重点": FOCUS[focus], "用户问题": question,
         })
         findings, cautions = review_extraction(extraction, materials, scope=scope)
         # Public instructions can support a suggested path, never this user's account state.
         entries = extraction.get("observations", [])
         entries = [item for item in entries[:20] if isinstance(item, dict) and item.get("field") in PUBLIC_OBSERVATIONS] if isinstance(entries, list) else []
-        actions = review_observations({"observations": entries[:20]}, materials, [])
+        actions = review_observations({"observations": entries[:20], "cautions": extraction.get("cautions", []),
+                                       "findings": extraction.get("findings", [])}, materials, [])
         for _, _, evidence in actions:
             evidence["requires_review"] = True
     except ModelError:
-        result["note"] = "已找到可查看的公开资料，请打开来源确认具体条款。"
+        analysis["status"] = "error"
+        result["note"] = "已读取公开网页，但本次模型未完成条款分析。来源已保留，可以打开原文或稍后重试。"
         return result, [], [], []
+    analysis["status"] = "complete" if findings or cautions or actions else "no_relevant_terms"
     return result, findings, cautions, actions
 
 
@@ -134,6 +140,19 @@ def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None, 
     if progress:
         progress("understanding", "正在理解问题和已提交的材料…")
     intake = plan_turn(client, materials, previous_for_model(previous), prepared_content=prepared_content)
+    # The preview/provider read DOCX as locally extracted text. Validate its
+    # quotations against that same text, not against the encoded ZIP payload.
+    checked_materials = []
+    for material in materials:
+        if material.suffix == ".docx":
+            try:
+                material = replace(material, kind="text", content=word_text("data:;base64," + material.content))
+            except ValueError:
+                # Invalid/empty DOCX is rejected by the normal preview path;
+                # legacy/direct callers still require manual file confirmation.
+                pass
+        checked_materials.append(material)
+    materials = checked_materials
     if progress:
         progress("checking_materials", "正在核对材料中的条件与来源…")
     plan = intake["plan"]
@@ -168,7 +187,7 @@ def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None, 
             if progress:
                 progress("routing", "查询对象：" + (scope["service"] or "提供的公开链接"))
                 progress("searching", "正在查找相关订阅条款…")
-            search, more_findings, more_cautions, web_actions = look_up(client, web_client, links, scope, focus, turn, web_search, progress)
+            search, more_findings, more_cautions, web_actions = look_up(client, web_client, links, scope, focus, turn, web_search, progress, message)
             current += more_findings
             cautions += more_cautions
             observations += web_actions

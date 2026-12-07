@@ -1,0 +1,584 @@
+{
+  "note": "Recorded model extraction outputs from the 2026-12-07 failed live self-test; synthetic plan materials, no credentials or account data. Replay is offline, not a fresh model success.",
+  "text": {
+    "prompt": "我还没开通，想使用三个月，请从首期开始算总费用，并解释续费和取消条件。不要联网。\n\n以下是模拟测试条款，不代表真实平台：\n示例视频官网连续包月，首月1元，次月起每月25元，按月计费，默认自动续费。无最低订阅期限。请在下次扣费前至少24小时关闭自动续费，关闭后下一期不再扣费。",
+    "extraction": {
+      "findings": [
+        {
+          "source_id": "T1",
+          "quote": "首月1元",
+          "location": "",
+          "scope_quote": "示例视频官网连续包月",
+          "field": "first_price",
+          "value": "100"
+        },
+        {
+          "source_id": "T1",
+          "quote": "次月起每月25元",
+          "location": "",
+          "scope_quote": "示例视频官网连续包月",
+          "field": "renewal_price",
+          "value": "2500"
+        },
+        {
+          "source_id": "T1",
+          "quote": "按月计费",
+          "location": "",
+          "scope_quote": "示例视频官网连续包月",
+          "field": "cycle",
+          "value": "按月"
+        },
+        {
+          "source_id": "T1",
+          "quote": "默认自动续费",
+          "location": "",
+          "scope_quote": "示例视频官网连续包月",
+          "field": "auto_renewal",
+          "value": "true"
+        },
+        {
+          "source_id": "T1",
+          "quote": "无最低订阅期限",
+          "location": "",
+          "scope_quote": "示例视频官网连续包月",
+          "field": "minimum",
+          "value": "0"
+        },
+        {
+          "source_id": "T1",
+          "quote": "请在下次扣费前至少24小时关闭自动续费",
+          "location": "",
+          "scope_quote": "示例视频官网连续包月",
+          "field": "cutoff",
+          "value": "24"
+        },
+        {
+          "source_id": "T1",
+          "quote": "请在下次扣费前至少24小时关闭自动续费，关闭后下一期不再扣费。",
+          "location": "",
+          "scope_quote": "示例视频官网连续包月",
+          "field": "after_cancel",
+          "value": "false"
+        }
+      ],
+      "cautions": [],
+      "plan": {
+        "reply_language": "zh-CN",
+        "search_requested": false,
+        "allow_web": false,
+        "service": "示例视频",
+        "channel": "官网",
+        "same_subscription": false,
+        "months": 3,
+        "duration_quote": "想使用三个月",
+        "focus": "cost",
+        "stage": "before"
+      },
+      "observations": [
+        {
+          "source_id": "T1",
+          "quote": "示例视频官网连续包月，首月1元，次月起每月25元，按月计费，默认自动续费。",
+          "location": "",
+          "scope_quote": "示例视频官网连续包月",
+          "field": "pricing_terms",
+          "value": "示例视频官网连续包月：首月1元，次月起每月25元，按月计费"
+        },
+        {
+          "source_id": "T1",
+          "quote": "请在下次扣费前至少24小时关闭自动续费，关闭后下一期不再扣费。",
+          "location": "",
+          "scope_quote": "示例视频官网连续包月",
+          "field": "policy_terms",
+          "value": "在下次扣费前至少24小时关闭自动续费；按时关闭后下一期不再扣费"
+        },
+        {
+          "source_id": "T1",
+          "quote": "无最低订阅期限。",
+          "location": "",
+          "scope_quote": "示例视频官网连续包月",
+          "field": "policy_terms",
+          "value": "无最低订阅期限"
+        }
+      ]
+    }
+  },
+  "txt": {
+    "prompt": "我还没开通，计划使用三个月。请只根据附件说明价格、周期和取消条件，并在依据齐全时计算从首期开始的费用。不要联网。",
+    "extraction": {
+      "findings": [
+        {
+          "source_id": "F1",
+          "quote": "首月1元",
+          "location": "",
+          "scope_quote": "示例视频官网连续包月",
+          "field": "first_price",
+          "value": "100"
+        },
+        {
+          "source_id": "F1",
+          "quote": "次月起每月25元",
+          "location": "",
+          "scope_quote": "示例视频官网连续包月",
+          "field": "renewal_price",
+          "value": "2500"
+        },
+        {
+          "source_id": "F1",
+          "quote": "按月计费",
+          "location": "",
+          "scope_quote": "示例视频官网连续包月",
+          "field": "cycle",
+          "value": "按月"
+        },
+        {
+          "source_id": "F1",
+          "quote": "默认自动续费",
+          "location": "",
+          "scope_quote": "示例视频官网连续包月",
+          "field": "auto_renewal",
+          "value": "true"
+        },
+        {
+          "source_id": "F1",
+          "quote": "无最低订阅期限",
+          "location": "",
+          "scope_quote": "示例视频官网连续包月",
+          "field": "minimum",
+          "value": "0"
+        },
+        {
+          "source_id": "F1",
+          "quote": "请在下次扣费前至少24小时关闭自动续费",
+          "location": "",
+          "scope_quote": "示例视频官网连续包月",
+          "field": "cutoff",
+          "value": "24"
+        },
+        {
+          "source_id": "F1",
+          "quote": "关闭后下一期不再扣费",
+          "location": "",
+          "scope_quote": "示例视频官网连续包月",
+          "field": "after_cancel",
+          "value": "false"
+        }
+      ],
+      "cautions": [],
+      "plan": {
+        "reply_language": "zh-CN",
+        "search_requested": false,
+        "allow_web": false,
+        "service": "",
+        "channel": "",
+        "same_subscription": false,
+        "months": 3,
+        "duration_quote": "我还没开通，计划使用三个月。",
+        "focus": "cost",
+        "stage": "before"
+      },
+      "observations": [
+        {
+          "source_id": "F1",
+          "quote": "首月1元，次月起每月25元，按月计费，默认自动续费。",
+          "location": "",
+          "scope_quote": "示例视频官网连续包月",
+          "field": "pricing_terms",
+          "value": "首月1元，次月起每月25元，按月计费，自动续费"
+        },
+        {
+          "source_id": "F1",
+          "quote": "取消时间：请在下次扣费前至少24小时关闭自动续费。",
+          "location": "",
+          "scope_quote": "示例视频官网连续包月",
+          "field": "policy_terms",
+          "value": "取消时间：请在下次扣费前至少24小时关闭自动续费。"
+        },
+        {
+          "source_id": "F1",
+          "quote": "已付费本期权益保留至当前计费期结束。",
+          "location": "",
+          "scope_quote": "示例视频官网连续包月",
+          "field": "entitlement_terms",
+          "value": "已付费本期权益保留至当前计费期结束。"
+        }
+      ]
+    }
+  },
+  "pdf": {
+    "prompt": "我还没开通，计划使用三个月。请只根据附件说明价格、周期和取消条件，并在依据齐全时计算从首期开始的费用。不要联网。",
+    "extraction": {
+      "findings": [
+        {
+          "source_id": "F1",
+          "quote": "价格与周期：首月1元，次月起每月25元，按月计费，默认自动续费。",
+          "location": "",
+          "scope_quote": "服务与渠道：示例视频官网连续包月。",
+          "field": "first_price",
+          "value": "100"
+        },
+        {
+          "source_id": "F1",
+          "quote": "价格与周期：首月1元，次月起每月25元，按月计费，默认自动续费。",
+          "location": "",
+          "scope_quote": "服务与渠道：示例视频官网连续包月。",
+          "field": "renewal_price",
+          "value": "2500"
+        },
+        {
+          "source_id": "F1",
+          "quote": "价格与周期：首月1元，次月起每月25元，按月计费，默认自动续费。",
+          "location": "",
+          "scope_quote": "服务与渠道：示例视频官网连续包月。",
+          "field": "cycle",
+          "value": "按月"
+        },
+        {
+          "source_id": "F1",
+          "quote": "价格与周期：首月1元，次月起每月25元，按月计费，默认自动续费。",
+          "location": "",
+          "scope_quote": "服务与渠道：示例视频官网连续包月。",
+          "field": "auto_renewal",
+          "value": "true"
+        },
+        {
+          "source_id": "F1",
+          "quote": "最低期限：无最低订阅期限。",
+          "location": "",
+          "scope_quote": "服务与渠道：示例视频官网连续包月。",
+          "field": "minimum",
+          "value": "0"
+        },
+        {
+          "source_id": "F1",
+          "quote": "取消时间：请在下次扣费前至少24小时关闭自动续费。",
+          "location": "",
+          "scope_quote": "服务与渠道：示例视频官网连续包月。",
+          "field": "cutoff",
+          "value": "24"
+        },
+        {
+          "source_id": "F1",
+          "quote": "取消效果：关闭后下一期不再扣费；已付费本期权益保留至当前计费期结束。",
+          "location": "",
+          "scope_quote": "服务与渠道：示例视频官网连续包月。",
+          "field": "after_cancel",
+          "value": "false"
+        }
+      ],
+      "cautions": [],
+      "plan": {
+        "reply_language": "zh-CN",
+        "search_requested": false,
+        "allow_web": false,
+        "service": "示例视频",
+        "channel": "官网",
+        "same_subscription": false,
+        "months": 3,
+        "duration_quote": "计划使用三个月",
+        "focus": "cost",
+        "stage": "before"
+      },
+      "observations": [
+        {
+          "source_id": "F1",
+          "quote": "价格与周期：首月1元，次月起每月25元，按月计费，默认自动续费。",
+          "location": "",
+          "scope_quote": "服务与渠道：示例视频官网连续包月。",
+          "field": "pricing_terms",
+          "value": "首月1元；次月起每月25元；按月计费；默认自动续费"
+        },
+        {
+          "source_id": "F1",
+          "quote": "取消时间：请在下次扣费前至少24小时关闭自动续费。",
+          "location": "",
+          "scope_quote": "服务与渠道：示例视频官网连续包月。",
+          "field": "policy_terms",
+          "value": "下次扣费前至少24小时关闭自动续费"
+        },
+        {
+          "source_id": "F1",
+          "quote": "关闭后下一期不再扣费；已付费本期权益保留至当前计费期结束。",
+          "location": "",
+          "scope_quote": "服务与渠道：示例视频官网连续包月。",
+          "field": "entitlement",
+          "value": "retained"
+        }
+      ]
+    }
+  },
+  "docx": {
+    "prompt": "我还没开通，计划使用三个月。请只根据附件说明价格、周期和取消条件，并在依据齐全时计算从首期开始的费用。不要联网。",
+    "extraction": {
+      "findings": [
+        {
+          "source_id": "F1",
+          "quote": "首月1元",
+          "location": "",
+          "scope_quote": "服务与渠道：示例视频官网连续包月。",
+          "field": "first_price",
+          "value": "100"
+        },
+        {
+          "source_id": "F1",
+          "quote": "次月起每月25元",
+          "location": "",
+          "scope_quote": "服务与渠道：示例视频官网连续包月。",
+          "field": "renewal_price",
+          "value": "2500"
+        },
+        {
+          "source_id": "F1",
+          "quote": "按月计费",
+          "location": "",
+          "scope_quote": "服务与渠道：示例视频官网连续包月。",
+          "field": "cycle",
+          "value": "按月"
+        },
+        {
+          "source_id": "F1",
+          "quote": "默认自动续费",
+          "location": "",
+          "scope_quote": "服务与渠道：示例视频官网连续包月。",
+          "field": "auto_renewal",
+          "value": "true"
+        },
+        {
+          "source_id": "F1",
+          "quote": "无最低订阅期限",
+          "location": "",
+          "scope_quote": "",
+          "field": "minimum",
+          "value": "0"
+        },
+        {
+          "source_id": "F1",
+          "quote": "请在下次扣费前至少24小时关闭自动续费",
+          "location": "",
+          "scope_quote": "服务与渠道：示例视频官网连续包月。",
+          "field": "cutoff",
+          "value": "24"
+        },
+        {
+          "source_id": "F1",
+          "quote": "关闭后下一期不再扣费",
+          "location": "",
+          "scope_quote": "服务与渠道：示例视频官网连续包月。",
+          "field": "after_cancel",
+          "value": "false"
+        }
+      ],
+      "cautions": [],
+      "plan": {
+        "reply_language": "zh-CN",
+        "search_requested": false,
+        "allow_web": false,
+        "service": "示例视频",
+        "channel": "官网",
+        "same_subscription": false,
+        "months": 3,
+        "duration_quote": "计划使用三个月",
+        "focus": "cost",
+        "stage": "before"
+      },
+      "observations": [
+        {
+          "source_id": "F1",
+          "quote": "首月1元，次月起每月25元，按月计费，默认自动续费。",
+          "location": "",
+          "scope_quote": "服务与渠道：示例视频官网连续包月。",
+          "field": "pricing_terms",
+          "value": "示例视频官网连续包月：人民币首月1元；次月起每月25元；按月计费；默认自动续费"
+        },
+        {
+          "source_id": "F1",
+          "quote": "请在下次扣费前至少24小时关闭自动续费。",
+          "location": "",
+          "scope_quote": "服务与渠道：示例视频官网连续包月。",
+          "field": "policy_terms",
+          "value": "下次扣费前至少24小时关闭自动续费"
+        },
+        {
+          "source_id": "F1",
+          "quote": "关闭后下一期不再扣费；已付费本期权益保留至当前计费期结束。",
+          "location": "",
+          "scope_quote": "服务与渠道：示例视频官网连续包月。",
+          "field": "entitlement_terms",
+          "value": "关闭后下一期不再扣费；已付费本期权益保留至当前计费期结束"
+        }
+      ]
+    }
+  },
+  "conflict": {
+    "prompt": "不要联网。以下是模拟条款：示例视频官网连续包月首月1元，按月计费，默认自动续费，无最低订阅期限。下次扣费前至少24小时关闭，关闭后下期不再扣费。但同一套餐的开通页写“续费每月25元”，协议页写“续费每月30元”，我不知道哪份适用。计划使用三个月，请说明能否确定总价。",
+    "extraction": {
+      "findings": [
+        {
+          "source_id": "T1",
+          "quote": "连续包月首月1元",
+          "location": "正文",
+          "scope_quote": "示例视频官网连续包月",
+          "field": "first_price",
+          "value": "100"
+        },
+        {
+          "source_id": "T1",
+          "quote": "按月计费",
+          "location": "正文",
+          "scope_quote": "",
+          "field": "cycle",
+          "value": "按月"
+        },
+        {
+          "source_id": "T1",
+          "quote": "默认自动续费",
+          "location": "正文",
+          "scope_quote": "示例视频官网连续包月",
+          "field": "auto_renewal",
+          "value": "true"
+        },
+        {
+          "source_id": "T1",
+          "quote": "无最低订阅期限",
+          "location": "正文",
+          "scope_quote": "",
+          "field": "minimum",
+          "value": "0"
+        },
+        {
+          "source_id": "T1",
+          "quote": "下次扣费前至少24小时关闭",
+          "location": "正文",
+          "scope_quote": "",
+          "field": "cutoff",
+          "value": "24"
+        },
+        {
+          "source_id": "T1",
+          "quote": "关闭后下期不再扣费",
+          "location": "正文",
+          "scope_quote": "",
+          "field": "after_cancel",
+          "value": "false"
+        },
+        {
+          "source_id": "T1",
+          "quote": "续费每月25元",
+          "location": "开通页",
+          "scope_quote": "同一套餐",
+          "field": "renewal_price",
+          "value": "2500"
+        },
+        {
+          "source_id": "T1",
+          "quote": "续费每月30元",
+          "location": "协议页",
+          "scope_quote": "同一套餐",
+          "field": "renewal_price",
+          "value": "3000"
+        }
+      ],
+      "cautions": [
+        {
+          "source_id": "T1",
+          "quote": "续费每月25元",
+          "location": "开通页",
+          "scope_quote": "同一套餐",
+          "kind": "tiered_pricing"
+        },
+        {
+          "source_id": "T1",
+          "quote": "续费每月30元",
+          "location": "协议页",
+          "scope_quote": "同一套餐",
+          "kind": "tiered_pricing"
+        }
+      ],
+      "plan": {
+        "reply_language": "zh-CN",
+        "search_requested": false,
+        "allow_web": false,
+        "service": "示例视频",
+        "channel": "官网",
+        "same_subscription": false,
+        "months": 3,
+        "duration_quote": "计划使用三个月",
+        "focus": "cost",
+        "stage": "before"
+      },
+      "observations": [
+        {
+          "source_id": "T1",
+          "quote": "连续包月首月1元",
+          "location": "正文",
+          "scope_quote": "示例视频官网连续包月",
+          "field": "pricing_terms",
+          "value": "首月1元，人民币，按月"
+        },
+        {
+          "source_id": "T1",
+          "quote": "续费每月25元",
+          "location": "开通页",
+          "scope_quote": "同一套餐",
+          "field": "pricing_terms",
+          "value": "续费每月25元，人民币，按月"
+        },
+        {
+          "source_id": "T1",
+          "quote": "续费每月30元",
+          "location": "协议页",
+          "scope_quote": "同一套餐",
+          "field": "pricing_terms",
+          "value": "续费每月30元，人民币，按月"
+        },
+        {
+          "source_id": "T1",
+          "quote": "默认自动续费",
+          "location": "正文",
+          "scope_quote": "示例视频官网连续包月",
+          "field": "policy_terms",
+          "value": "默认自动续费"
+        },
+        {
+          "source_id": "T1",
+          "quote": "无最低订阅期限",
+          "location": "正文",
+          "scope_quote": "",
+          "field": "policy_terms",
+          "value": "无最低订阅期限"
+        },
+        {
+          "source_id": "T1",
+          "quote": "下次扣费前至少24小时关闭，关闭后下期不再扣费。",
+          "location": "正文",
+          "scope_quote": "",
+          "field": "policy_terms",
+          "value": "下次扣费前至少24小时关闭，关闭后下期不再扣费。"
+        }
+      ]
+    }
+  },
+  "followup": {
+    "findings": [],
+    "cautions": [],
+    "plan": {
+      "reply_language": "zh-CN",
+      "search_requested": false,
+      "allow_web": true,
+      "service": "示例视频",
+      "channel": "官网",
+      "same_subscription": true,
+      "months": 2,
+      "duration_quote": "如果只使用两个月",
+      "focus": "cost",
+      "stage": "before"
+    },
+    "observations": []
+  },
+  "api_billing": {
+    "source_id": "W1",
+    "quote": "不包含：API 使用量需单独计算并独立计费。请参阅 API 定价。",
+    "location": "订阅详情",
+    "scope_quote": "ChatGPT Plus 是一项订阅套餐，提供 ChatGPT 网页应用的进阶访问权限，每月费用为 20 美元。",
+    "kind": "extra_fee"
+  }
+}

@@ -857,10 +857,22 @@ function renderWrittenAnswer(body, data, id, number) {
     main.append(row);
   }
   if (reply.follow_up) main.append(element("p", reply.follow_up, "answer-followup"));
+  if (reply.status === "partial") main.append(element("p", english
+    ? "Some parts of the draft did not pass the evidence checks and were omitted. Only the supported paragraphs are shown."
+    : "部分回答未通过依据检查，已省略；当前展示的是通过检查的段落。", "answer-note"));
+  if (data.search?.analysis?.status === "error" && Object.keys(reply.sources || {}).length) {
+    main.append(element("p", english
+      ? "Public pages were retrieved, but their analysis failed. This reply uses only the existing evidence."
+      : "公开网页已读取，但本次条款分析失败；回答仅依据已有材料。", "answer-note"));
+  }
   const partial = data.search?.research?.reads?.some(read => read.status === "error");
   if (partial) main.append(element("p", english
     ? "Some pages could not be read. This answer covers only the retrieved evidence."
     : "部分网页未能读取，回答仅覆盖已取得的资料。", "answer-note"));
+  if (data.search?.analysis?.omitted?.some(item => item.reason === "analysis_budget")) {
+    main.append(element("p", english ? "Only part of the retrieved pages was analyzed. Other source links remain in the search process."
+      : "本轮仅分析了部分已读取页面，其他来源链接仍保留在分析过程中。", "answer-note"));
+  }
   if (data.scope_notice || data.material_notice) main.append(element("p", english
     ? "The evidence scope has changed. Check the current references."
     : [data.scope_notice, data.material_notice].filter(Boolean).join(" "), "answer-note"));
@@ -868,9 +880,10 @@ function renderWrittenAnswer(body, data, id, number) {
   // where it affects an account observation, correction, or requested calculation.
   const accountFields = new Set(["renewal_state", "entitlement", "entitlement_end", "obligation", "observed_at", "next_billing_at"]);
   const costFields = new Set(["first_price", "renewal_price", "cycle", "minimum", "auto_renewal", "cutoff", "after_cancel"]);
-  const calculating = data.presentation?.focus === "cost";
+  const calculating = data.presentation?.focus === "cost" && data.duration_explicit === true;
   const reviews = (data.reviews || []).filter(review => accountFields.has(review.field)
     || (calculating && costFields.has(review.field))
+    || review.replace
     || ["user_correction", "post_operation_material"].includes(review.evidence?.provenance));
   const hasObligation = data.task?.items?.some(item => item.field === "obligation" && item.values?.length);
   const actionableCautions = (data.cautions || []).filter(caution => caution.id

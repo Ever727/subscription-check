@@ -8,7 +8,7 @@ from hashlib import sha256
 import json
 import re
 
-from agent import evidence_for
+from agent import evidence_for, read_model_value, SEPARATE_PRODUCT_BILLING
 from subscription import FIELDS, check_conditions
 from task_types import STAGES, TASK_FIELDS, PUBLIC_OBSERVATIONS
 from evidence_scope import annotate_scope, display_evidence, source_quote
@@ -24,6 +24,7 @@ PATTERNS = {
     "none": r"(?:无|没有)(?:任何)?剩余(?:付款|付费|支付)义务|(?:无需|不需)再支付任何费用",
 }
 PAGE_OBSERVATIONS = ("renewal_state", "observed_at", "next_billing_at")
+ACTION_VERB = re.compile(r"进入|点击|打开|选择|设置|联系|前往|向.{0,60}(?:提出|申请)|\b(?:open|select|tap|click|go to|contact|reach out|follow|submit|request)\b", re.I)
 
 
 def evidence_id(field, value, evidence):
@@ -41,7 +42,22 @@ def identify(field, value, evidence):
 def review_observations(extracted, materials, diagnostics):
     sources = {item.id: item for item in materials}
     observations = []
-    for entry in extracted.get("observations", []):
+    entries = list(extracted.get("observations", []))
+    # Foreign prices or incorrectly typed values cannot enter the RMB
+    # calculator, but their verified original price sentence is still useful.
+    entries += [{**entry, "field": "pricing_terms", "value": entry["quote"]}
+                for entry in extracted.get("findings", []) if isinstance(entry, dict)
+                and entry.get("field") in ("first_price", "renewal_price")
+                and isinstance(entry.get("quote"), str)
+                and read_model_value(entry["field"], entry.get("value"), entry["quote"]) is None]
+    # Preserve an independently billed product as a cited policy statement,
+    # even when extraction put it in the risk array. It is not a mandatory fee
+    # on the user's subscription. Run the normal quote/injection checks below.
+    entries += [{**entry, "field": "policy_terms", "value": entry["quote"]}
+                for entry in extracted.get("cautions", []) if isinstance(entry, dict)
+                and entry.get("kind") == "extra_fee" and isinstance(entry.get("quote"), str)
+                and SEPARATE_PRODUCT_BILLING.search(entry["quote"])]
+    for entry in entries:
         evidence = evidence_for(entry, sources)
         field = entry.get("field") if isinstance(entry, dict) else None
         value = entry.get("value") if isinstance(entry, dict) else None
@@ -50,6 +66,11 @@ def review_observations(extracted, materials, diagnostics):
         ):
             # Conditional benefit rules cannot stand in for an account outcome.
             field = "entitlement_terms"
+        if evidence and field == "action" and not ACTION_VERB.search(evidence["quote"]):
+            # Models sometimes label a cancellation restriction/deadline as an
+            # action. Keep a grounded policy sentence instead of dropping it
+            # merely because it does not name a button or navigation verb.
+            field = "policy_terms"
         # Policy fields display the verified quote itself. Ignore a model's
         # paraphrased `value`, which may drop a qualifier or overstate a refund.
         policy = isinstance(field, str) and field in PUBLIC_OBSERVATIONS and field != "action"
@@ -77,10 +98,10 @@ def review_observations(extracted, materials, diagnostics):
             billing_date = r"(?:下次|下一次|下一期|下期)\s*(?:扣费|扣款|计费|续费)(?:日期|时间|日)?\s*(?:[:：]|为|是|将于)?\s*" + re.escape(value)
             supported = supported and bool(re.search(billing_date, quote))
         if field == "action":
-            supported = supported and bool(re.search(r"进入|点击|打开|选择|设置|联系|\b(?:open|select|tap|click|go to|contact|reach out|follow)\b", value, re.I))
-        term_patterns = {"refund_terms": r"退款|退费|退还|条款.{0,12}适用|适用.{0,12}条款|refund|reimburse|terms.{0,12}apply", "entitlement_terms": r"权益|有效|到期|持续|access|benefit|expir|stays until|switch.{0,30}free|move.{0,30}free|keep your playlists",
+            supported = supported and bool(ACTION_VERB.search(value))
+        term_patterns = {"refund_terms": r"退款|退费|退还|条款.{0,12}适用|适用.{0,12}条款|refund|reimburse|terms.{0,12}apply", "entitlement_terms": r"权益|有效|到期|持续|付费功能|访问权限|access|benefit|expir|stays until|switch.{0,30}free|move.{0,30}free|keep your playlists",
                          "eligibility_terms": r"资格|仅限|适用|试用|优惠|eligible|trial|only|offer",
-                         "policy_terms": r"订阅|续订|续费|退款|退费|取消|会员|付款|支付|套餐|试用|subscription|cancel|premium|trial|refund|payment|billing|plan"}
+                         "policy_terms": r"订阅|续订|续费|退款|退费|取消|会员|付款|支付|计费|套餐|试用|subscription|cancel|premium|trial|refund|payment|billing|billed|plan"}
         term_patterns["pricing_terms"] = r"价格|免费|元|美元|欧元|英镑|[$€£¥￥]|USD|CNY|RMB|EUR|GBP|cost|price|free"
         if field in term_patterns:
             supported = supported and bool(re.search(term_patterns[field], quote, re.I))
@@ -344,7 +365,20 @@ def apply_review(context, decisions):
             if action == "replace":
                 discarded = [item for item in entries if item[0] == field and item[2]["id"] != identifier]
                 context[collection] = [item for item in entries if item[0] != field or item[2]["id"] == identifier]
-                audit.append({"action": "user_selected_applicable_evidence", "selected": identifier, "selected_record": deepcopy(match), "superseded": discarded})
+                record = {"action": "user_selected_applicable_evidence", "selected": identifier, "selected_record": deepcopy(match), "superseded": discarded}
+                if collection == "findings":
+                    # The same rejected quote may also be stored as prose.
+                    # Archive that duplicate too, so the writer and subsequent
+                    # turns cannot revive a price the user has superseded.
+                    def superseded(item):
+                        source = item[2]
+                        return item[0] in PUBLIC_OBSERVATIONS and any(
+                            all(source.get(key) == old[2].get(key) for key in ("source_id", "turn", "url"))
+                            and old[2]["quote"] in source["quote"]
+                            and evidence["quote"] not in source["quote"] for old in discarded)
+                    record["superseded_observations"] = [item for item in context.get("observations", []) if superseded(item)]
+                    context["observations"] = [item for item in context.get("observations", []) if not superseded(item)]
+                audit.append(record)
             else:
                 audit.append({"action": "user_confirmed", "selected_record": deepcopy(match)})
             evidence.setdefault("original_provenance", evidence.get("provenance", "submitted_material"))

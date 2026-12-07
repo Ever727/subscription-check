@@ -5,6 +5,7 @@ import re
 
 TRIAL = re.compile(r"试用|体验期|free trial|trial (?:period|subscription)", re.I)
 QUALIFIED = re.compile(r"如果|假如|若(?:您|你|用户)|试用|体验期|仅限|仅适用|新用户|新客|学生|指定地区|中国大陆|美国地区|\bif\b|\bwhen\b|free trial|trial period|new subscribers|students? only|only available", re.I)
+SCOPE_LIMIT = re.compile(r"资格|符合|满足|优惠券|限定|适用于|适用对象|通过.{0,40}(?:购买|订阅)|付费用户|地区|美国|英国|欧盟|\b(?:eligible|eligibility|residents?|United States|United Kingdom|EU|US|UK)\b|purchased (?:on|through|via)|subscribed (?:on|through|via)", re.I)
 
 
 def source_quote(text, quote):
@@ -41,7 +42,10 @@ def annotate_scope(evidence):
     quote = evidence.get("quote", "")
     scope = evidence.get("scope_quote", "")
     text = scope + "\n" + quote
-    if scope or QUALIFIED.search(text):
+    # A model may repeat a product/plan heading in scope_quote. Preserve that
+    # context in the citation without inventing an eligibility check for it.
+    evidence.pop("conditional", None)
+    if QUALIFIED.search(text) or SCOPE_LIMIT.search(scope):
         evidence["conditional"] = True
         evidence["scope_quote"] = scope or quote
     if TRIAL.search(text):

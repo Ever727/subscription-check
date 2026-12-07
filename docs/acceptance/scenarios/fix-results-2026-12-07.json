@@ -1,0 +1,89 @@
+{
+  "date": "2026-12-07",
+  "baseline": "bdcb3b6",
+  "scope": "Focused bug fixes; repeated known cases, not an independent success-rate benchmark. Web re-analysis uses previously fetched public page bodies.",
+  "batches": [
+    {
+      "directory": "fix-verification-2026-12-07",
+      "calls": 4,
+      "completed": 2,
+      "errors": 2,
+      "reported_tokens": 12890,
+      "max_calls": 18
+    },
+    {
+      "directory": "fix-verification-2026-12-07-v2",
+      "calls": 14,
+      "completed": 14,
+      "errors": 0,
+      "reported_tokens": 62392,
+      "max_calls": 14
+    },
+    {
+      "directory": "fix-verification-2026-12-07-final",
+      "calls": 5,
+      "completed": 5,
+      "errors": 0,
+      "reported_tokens": 19974,
+      "max_calls": 5
+    },
+    {
+      "directory": "fix-verification-2026-12-07-price",
+      "calls": 1,
+      "completed": 1,
+      "errors": 0,
+      "reported_tokens": 2531,
+      "max_calls": 1
+    }
+  ],
+  "calls": 24,
+  "completed_calls": 22,
+  "failed_calls": 2,
+  "reported_tokens": 97787,
+  "failed_usage": "unknown",
+  "automatic_retries": false,
+  "checks": {
+    "python": 238,
+    "dom_including_real_reply_replay": 24,
+    "offline_cases": 20,
+    "offline_turns": 30
+  },
+  "scenarios": [
+    {
+      "id": "S01",
+      "status": "passed_targeted",
+      "observed": "HTTP first turn 51 CNY; followup 26 CNY. A later writer-only verification removes an unsupported billing-ordinal instruction found in the first followup."
+    },
+    {
+      "id": "S02",
+      "status": "passed_targeted",
+      "observed": "Fresh PDF reports supported prices and requests extraction confirmation before total. TXT/DOCX 51 CNY and PDF confirm-to-calculate checked using retained extraction offline, not new full live runs."
+    },
+    {
+      "id": "S05",
+      "status": "passed_targeted",
+      "observed": "Recorded conflict explicitly selected to 30 CNY, then two fresh model calls return 61 CNY. Rejected 25 CNY price remains only in audit."
+    },
+    {
+      "id": "R01",
+      "status": "passed_targeted",
+      "observed": "Fresh final English writer answers USD20/month, no annual billing and API billed separately from source-verified retained extraction. Misclassified foreign price now falls back to policy evidence."
+    },
+    {
+      "id": "R03",
+      "status": "partial_with_guard",
+      "observed": "Fresh extraction/writer answer Apple recipient and no automatic refund. Final free revalidation drops a supplementary paragraph that changed within 24 hours to at least 24 hours; supported main answers remain."
+    },
+    {
+      "id": "R04",
+      "status": "passed_targeted",
+      "observed": "Fresh extraction/writer distinguish zero-priced trial immediate loss from paid entitlement until next billing date."
+    }
+  ],
+  "unverified": [
+    "New full-network end-to-end web runs after fixes",
+    "Adobe/Bilibili access restrictions and complete Bilibili model flow",
+    "Actual browser visual, masking/undo, independent users, recording"
+  ],
+  "original_failures_preserved": true
+}

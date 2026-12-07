@@ -1,0 +1,9 @@
+模拟材料：以下服务和价格均为虚构，仅用于测试。
+
+Example Team Annual plan
+Price: USD 25 per seat per month, billed annually.
+Minimum order: 3 seats.
+The annual subscription renews automatically unless cancelled before renewal.
+This quoted price excludes applicable taxes.
+
+此文件没有给出逐月付款方案的价格，也没有提供实际订单税额。

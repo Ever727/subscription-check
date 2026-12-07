@@ -95,6 +95,8 @@ python tests/mock_app.py --port 8770
 
 [手动验收包](docs/acceptance/README.md) 包含 10 组、20 个变体，7 张模拟截图、对照提示词、操作步骤及记录模板。已完成批次及限制见上述状态和脚本使用说明；其余真实 API 用例、独立真实材料和用户试用仍需另行验收，免费固定响应回放不能替代这些结果。
 
+2026-12-07 新增 [场景测试手册](docs/acceptance/scenarios/index.html)：12 个必测案例、2 个拓展案例，附官方来源、可复制问题、TXT/PDF/DOCX 输入与截图、核对标准和三人分工。下载仓库后用浏览器打开该 HTML 即可离线使用；全部案例的本轮实际 Agent 运行仍待测试，不计入既有通过率。
+
 ## 工程说明
 
 [本轮工程说明](docs/exit-task-engineering.md) 记录数据流、接口、并发保护、兼容和限制；[项目状态](docs/project-status.md) 汇总已完成验证与已知问题；[中期开发计划](docs/midterm.md) 列出课程节点前的工作和待确认协作事项。

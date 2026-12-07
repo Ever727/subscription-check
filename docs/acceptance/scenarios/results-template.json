@@ -1,0 +1,191 @@
+{
+  "guide_version": 1,
+  "prepared_at": "2026-12-07",
+  "tester": "",
+  "code_version": "",
+  "model": "",
+  "parameters": "",
+  "notice": "空白记录，所有案例均未执行。",
+  "runs": [
+    {
+      "case_id": "R01",
+      "run": 1,
+      "label": "中文查询后英文追问",
+      "optional": false,
+      "status": "未测",
+      "chat_or_record": "",
+      "first_and_followup_results": ""
+    },
+    {
+      "case_id": "R02",
+      "run": 1,
+      "label": "美国官网年度计划",
+      "optional": false,
+      "status": "未测",
+      "chat_or_record": "",
+      "first_and_followup_results": ""
+    },
+    {
+      "case_id": "R03",
+      "run": 1,
+      "label": "Apple 购买的 ChatGPT",
+      "optional": false,
+      "status": "未测",
+      "chat_or_record": "",
+      "first_and_followup_results": ""
+    },
+    {
+      "case_id": "R03",
+      "run": 2,
+      "label": "试用期限限定（加测，另开会话）",
+      "optional": true,
+      "status": "未测",
+      "chat_or_record": "",
+      "first_and_followup_results": ""
+    },
+    {
+      "case_id": "R04",
+      "run": 1,
+      "label": "零元试用与已付费计划",
+      "optional": false,
+      "status": "未测",
+      "chat_or_record": "",
+      "first_and_followup_results": ""
+    },
+    {
+      "case_id": "R05",
+      "run": 1,
+      "label": "先不给网址",
+      "optional": false,
+      "status": "未测",
+      "chat_or_record": "",
+      "first_and_followup_results": ""
+    },
+    {
+      "case_id": "R06",
+      "run": 1,
+      "label": "普通官网订阅的超额存储",
+      "optional": false,
+      "status": "未测",
+      "chat_or_record": "",
+      "first_and_followup_results": ""
+    },
+    {
+      "case_id": "R07",
+      "run": 1,
+      "label": "按月计划与不可暂停的例外",
+      "optional": false,
+      "status": "未测",
+      "chat_or_record": "",
+      "first_and_followup_results": ""
+    },
+    {
+      "case_id": "S01",
+      "run": 1,
+      "label": "三个月改为两个月",
+      "optional": false,
+      "status": "未测",
+      "chat_or_record": "",
+      "first_and_followup_results": ""
+    },
+    {
+      "case_id": "S02",
+      "run": 1,
+      "label": "TXT",
+      "optional": false,
+      "status": "未测",
+      "chat_or_record": "",
+      "first_and_followup_results": ""
+    },
+    {
+      "case_id": "S02",
+      "run": 2,
+      "label": "PDF（新会话）",
+      "optional": false,
+      "status": "未测",
+      "chat_or_record": "",
+      "first_and_followup_results": ""
+    },
+    {
+      "case_id": "S02",
+      "run": 3,
+      "label": "DOCX（新会话）",
+      "optional": false,
+      "status": "未测",
+      "chat_or_record": "",
+      "first_and_followup_results": ""
+    },
+    {
+      "case_id": "S02",
+      "run": 4,
+      "label": "年付美元单价（加测，新会话）",
+      "optional": true,
+      "status": "未测",
+      "chat_or_record": "",
+      "first_and_followup_results": ""
+    },
+    {
+      "case_id": "S03",
+      "run": 1,
+      "label": "按顺序提交三张图",
+      "optional": false,
+      "status": "未测",
+      "chat_or_record": "",
+      "first_and_followup_results": ""
+    },
+    {
+      "case_id": "S04",
+      "run": 1,
+      "label": "会员首页（新会话）",
+      "optional": false,
+      "status": "未测",
+      "chat_or_record": "",
+      "first_and_followup_results": ""
+    },
+    {
+      "case_id": "S04",
+      "run": 2,
+      "label": "关闭后仍需付款（另开会话）",
+      "optional": false,
+      "status": "未测",
+      "chat_or_record": "",
+      "first_and_followup_results": ""
+    },
+    {
+      "case_id": "S05",
+      "run": 1,
+      "label": "矛盾报价后澄清",
+      "optional": false,
+      "status": "未测",
+      "chat_or_record": "",
+      "first_and_followup_results": ""
+    },
+    {
+      "case_id": "S05",
+      "run": 2,
+      "label": "另一服务（独立运行）",
+      "optional": false,
+      "status": "未测",
+      "chat_or_record": "",
+      "first_and_followup_results": ""
+    },
+    {
+      "case_id": "S06",
+      "run": 1,
+      "label": "上传带评论的模拟文本",
+      "optional": false,
+      "status": "未测",
+      "chat_or_record": "",
+      "first_and_followup_results": ""
+    },
+    {
+      "case_id": "S07",
+      "run": 1,
+      "label": "先取消预览，再正式发送",
+      "optional": false,
+      "status": "未测",
+      "chat_or_record": "",
+      "first_and_followup_results": ""
+    }
+  ]
+}

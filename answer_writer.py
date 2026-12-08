@@ -10,6 +10,7 @@ import json
 import re
 
 from model_api import ModelError, records, STRING, structured_json
+from duration import clarification_question
 
 
 INSTRUCTIONS = """你是订阅有数的回答编辑。把输入中已核对引用的资料整理成直接、自然、简洁的回答。
@@ -22,12 +23,16 @@ INSTRUCTIONS = """你是订阅有数的回答编辑。把输入中已核对引�
 写操作路径时，必须在同一句说明它适用的购买渠道，例如“如果在官网订阅，进入……”或“For subscriptions purchased on the website, …”。不能把限定于官网的取消路径泛化为所有个人订阅。App Store、Google Play 等购买渠道也必须保留，不可让读者去引用里寻找这个必要前提。
 不把多段政策自动当作冲突。确有冲突、读图可能有误或条款有前提时，准确表达局限。公开政策不能证明用户已经取消、退款成功或没有剩余账单。requires_review 是取证/测算内部状态，不是所有政策都需要用户手动确认的理由。
 review_state 是程序记录的实际核对状态。有 conflicts 时，即使用户文字说“以某个值为准”，也不能声称系统已更新、已确认或已解决；说明需要在下方选用对应依据。只有 applied_selections 里存在的选择才是已应用的更正。原文中的其他金额不能覆盖这一状态。
-calculation 有结果时，优先准确说明金额和测算时长，并保留其假设；这是从首期开始的示例，不是未付余额。calculation 为 null 时不得自行计算总额，只报告有依据的标价。对费用测算确实缺少的条件可简短说明，但一般政策查询不能要求用户补齐全部计算字段。
+calculation 有结果时，严格按 purpose/title 解释其口径，优先说明程序复算的金额，保留期间、币种、假设和缺项。coverage=subtotal必须明确说“已知费用小计/known subtotal”，不能说总费用已确定；coverage=conditional必须明确说“条件估算/conditional estimate”，说明前提。amortized是摊销而非实际支付，cash_due是本次支付，period_cost是指定期间费用，remaining_due才是有账单依据的剩余应付；不能互换。旧格式无purpose时才是从首期开始的费用示例。原文金额不是程序复算金额，不得据其自行计算。calculation为null时不得自行计算总额，只报告有依据的标价。不要让无关的权益截止时间、取消按钮信息阻止已明确费用的说明。
+同一费用计划首次报出合计时明确计算口径和前提；后续阶段明细可以沿用前文限定，不必每段重复固定词语，但不能否定前提、把小计升级为总费用或把摊销说成实际付款。用户要求分阶段时，同时给出各阶段程序复算金额与引用。
 calculation_status 为 awaiting_confirmation 时，价格等计算条件已经识别，但图片/PDF识别或其他关键字段尚需用户确认。直接说明“确认下方识别结果后即可计算总额”，不要误称附件缺少总价、汇总或计算公式，也不要让用户另找一份已汇总金额的文件。
+calculation_status 为 needs_duration 时，优先追问“本次按几个月计算？”；duration_resolution 为 missing 表示未提供，为 needs_clarification 表示正在修改但未选定。不得采用上一轮时长或总额，不得替用户在备选月份中做决定。纯时长澄清问题允许 citations 为空，也无需先报价格。价格条款、权益和账户状态仍可按证据分别说明。用户已明确月份而计算计划有误时，应说明模型计划不一致，不得误称用户没有说明时长。
+calculation_status 为 invalid_plan 时表示本次模型费用计划未通过核验，不等于用户没有提供材料。calculation_issues中user_quantity_ambiguous/user_quantity_missing表示席位选择尚未明确，可追问本次需要几个席位；user_quantity_mismatch/input_value_mismatch表示模型数字与原话或引用不符，input_reference_missing/input_reference_invalid/input_scope_mismatch表示模型遗漏引用、错误引用或引用来源不符，不能归咎于用户没说清楚。继续保留已核验的年付价格和计费规则，不自行填总额。
 不要自行把使用月数换算成“第几期／第几次扣费前取消”，也不推算具体日历日期。沿用材料的相对规则，例如“在希望结束使用的当期，于下次扣费前至少24小时取消”；不能把用两个月误写成第二期扣费前取消。
 search 仅说明查找覆盖范围；查询词、搜索摘要、未能读取的页面不构成证据。查找不完整时不得声称全面核查。不要重复界面单独展示的工具失败提示。
 search.analysis.status 为 error 时表示网页已读取但条款分析失败，不是没有搜到官方资料。部分段落未能通过检查时系统会保留其余有依据的段落，不要为填补缺口自行测算或补充。
 输出 JSON：paragraphs 为简洁的纯文本（不要 Markdown、表格、网址或手写引用号），通常 3–4 段，每段 1–2 句，总览尽量控制在约 400 个中文字或 250 个英文词以内；仅用户要求详细比较时扩展，最多 8 段。把相关条件接在结论后面，不逐条抄完整限制清单，但不能省略会改变结论的前提。每项事实附支持它的 evidence id 到 citations，资格条件必须在同一组证据中，不能引用不相关来源。evidence 非空时每段至少有一个引用，缺失部分可在相关有据段落末说明；完全没有材料时只能表达信息不足，不得编造事实。follow_up 为一个确实影响当前问题的简短追问，通常留空；不要机械问地区、渠道、套餐，也不要把待核对清单放在追问里。已有证据充分时直接答完。
+follow_up 仅写不新增事实的提问或索取材料，不写金额、收费结论、账户状态断言或网址；需要引用事实时放入paragraphs并附引用。
 """
 
 FORMAT = {
@@ -42,8 +47,8 @@ HAN = re.compile(r"[\u3400-\u9fff]")
 ENGLISH_SENTENCE = re.compile(r"\b[A-Za-z]+(?:[ ,;:'’\-]+[A-Za-z]+){7,}\b")
 PRICE_FIELDS = {"pricing_terms", "first_price", "renewal_price"}
 AMOUNT = r"\d+(?:,\d{3})*(?:\.\d+)?"
-MONEY = re.compile(r"(?:(US\$|USD|CNY|RMB|EUR|GBP|[$€£¥￥])\s*(" + AMOUNT + r")|(" + AMOUNT + r")\s*(美元|美金|人民币|欧元|英镑|USD|CNY|RMB|EUR|GBP|元))", re.I)
-CURRENCIES = {"us$": "usd", "$": "usd", "美元": "usd", "美金": "usd", "cny": "cny", "rmb": "cny", "人民币": "cny", "元": "cny", "¥": "cny", "￥": "cny", "€": "eur", "欧元": "eur", "£": "gbp", "英镑": "gbp"}
+MONEY = re.compile(r"(?:(HK\$|JP¥|US\$|USD|CNY|RMB|EUR|GBP|HKD|JPY|[$€£¥￥])\s*(" + AMOUNT + r")|(" + AMOUNT + r")\s*(美元|美金|人民币|欧元|英镑|港元|港币|日元|USD|CNY|RMB|EUR|GBP|HKD|JPY|元))", re.I)
+CURRENCIES = {"us$": "usd", "$": "usd", "美元": "usd", "美金": "usd", "cny": "cny", "rmb": "cny", "人民币": "cny", "元": "cny", "¥": "cny", "￥": "cny", "€": "eur", "欧元": "eur", "£": "gbp", "英镑": "gbp", "hk$": "hkd", "港元": "hkd", "港币": "hkd", "jp¥": "jpy", "日元": "jpy"}
 
 
 def money_tokens(text):
@@ -53,6 +58,29 @@ def money_tokens(text):
         currency = (prefix or suffix).lower()
         values.add((CURRENCIES.get(currency, currency), Decimal((amount or amount_after).replace(",", ""))))
     return values
+
+
+def duration_question_only(text, answer, language):
+    """Narrow uncited exception: duration selection, never subscription facts."""
+    if not answer.get("duration_question") or money_tokens(text):
+        return False
+    if text.strip() == clarification_question(answer.get("duration_resolution", {}), language):
+        return True
+    if language.startswith("en"):
+        return bool(re.fullmatch(r"(?:How many months should (?:this|the) calculation cover|Which duration should I use)\?", text.strip(), re.I))
+    match = re.fullmatch(
+        r"(?:请问[，,]?\s*)?(?:本次|这次|您|你)?(?:希望|想要|要)?(?:按|用)?(?:几|多少)个月(?:来)?(?:计算|测算)(?:订阅费用|费用|总费用)?[？?]",
+        text.strip())
+    if match:
+        return True
+    # A genuine duration question can be followed by a request to select
+    # between the already known candidates; this adds no subscription facts.
+    parts = re.fullmatch(r"(.+[？?])\s*请(?:明确)?选择\s*(\d+)\s*个月(?:还是|或)\s*(\d+)\s*个月[。.]?", text.strip())
+    if not parts or not duration_question_only(parts[1], answer, language):
+        return False
+    choices = {int(parts[2]), int(parts[3])}
+    candidates = set((answer.get("duration_resolution") or {}).get("candidate_months", []))
+    return len(choices) == 2 and all(1 <= value <= 24 for value in choices) and choices == candidates
 
 
 def reply_language(message, context=None):
@@ -105,10 +133,101 @@ def evidence_registry(answer):
                 add(source, row["field"], value["text"].split("\n适用条件原文：", 1)[0])
     for caution in answer.get("cautions", []):
         add(caution.get("evidence", {}), "caution", caution.get("message", ""))
+    for source in answer.get("calculation_sources", []):
+        add(source, "cost_input", "费用计算依据")
     return entries
 
 
-def validate_paragraph(item, registry, language, answer):
+class ReplyValidationError(ValueError):
+    def __init__(self, code, message, issues=None):
+        super().__init__(message)
+        self.code, self.issues = code, issues or []
+
+
+QUALIFIERS = {
+    "conditional": re.compile(r"条件估算|conditional estimate", re.I),
+    "subtotal": re.compile(r"小计|\bsubtotal\b", re.I),
+    "amortized": re.compile(r"摊销|分摊|\bamorti[sz](?:ed|ation|ation cost)?\b|\ballocated\b", re.I),
+}
+NEGATED = re.compile(r"(?:不是|并非|不属于|不能|不可|无需|无须|没有|未|不再(?:是)?|不|not(?:\s+(?:an?|the))?|isn't(?:\s+an?)?|cannot|never)\s*$", re.I)
+
+
+def negated_at(text, match):
+    return bool(NEGATED.search(text[:match.start()])) or bool(re.match(r"\s*(?:已经?|现已|现在)?(?:不成立|不适用|已失效|失效)", text[match.end():]))
+
+
+def positive_qualifiers(text):
+    return {kind for kind, pattern in QUALIFIERS.items()
+            if any(not negated_at(text, match) for match in pattern.finditer(text))}
+
+
+def calculation_qualifiers(text, calculation):
+    """Only establish cross-paragraph scope for the current calculation."""
+    if not calculation or calculation.get("engine") != "model_plan_decimal":
+        return set()
+    total = money_tokens(calculation.get("amount", ""))
+    current = re.search(r"(?:本次|本轮|当前|上述|以下).{0,12}(?:计算|测算|估算|费用|小计|摊销)|\b(?:this|current|following)\s+(?:calculation|estimate|subtotal|amortization)\b", text, re.I)
+    if not (total and total <= money_tokens(text)) and not current:
+        return set()
+    return positive_qualifiers(text)
+
+
+def factual_follow_up(text):
+    # Question punctuation must not shelter an account assertion followed by
+    # a tag question. Genuine questions put the uncertainty before the claim.
+    claims = re.compile(r"(?:已(?:经)?|仍(?:然)?|确认|确定).{0,8}(?:关闭|开启|取消|生效|失效|保留|到期|付款|付清)|(?:无需|不必|没有).{0,6}(?:付款|付费|费用|义务)|\b(?:is|has|have)\s+(?:already\s+)?(?:closed|disabled|enabled|cancelled|canceled|expired|paid)\b", re.I)
+    for clause in re.split(r"[，,；;。.!！\n]", text):
+        for claim in claims.finditer(clause):
+            if not re.search(r"是否|是不是|有没有|有无|\b(?:whether|if)\b|^\s*(?:is|has|have|are|did|does|do)\b", clause[:claim.start()], re.I):
+                return True
+    return False
+
+
+def validate_calculation_meaning(text, calculation, inherited):
+    if not calculation or calculation.get("engine") != "model_plan_decimal":
+        return
+    total = money_tokens(calculation["amount"])
+    required = {kind for kind in (calculation.get("coverage"), calculation.get("purpose")) if kind in QUALIFIERS}
+    for kind in required:
+        if any(negated_at(text, match) for match in QUALIFIERS[kind].finditer(text)):
+            raise ReplyValidationError("negated_calculation_qualifier", "calculation qualifier was negated")
+    for clause in re.split(r"[。；;！!？?，,\n]", text):
+        has_total = bool(total and total <= money_tokens(clause))
+        total_subject = re.search(r"总(?:费用|价|额)|合计|\btotal\b", clause, re.I)
+        if required & {"conditional", "subtotal"} and (has_total or total_subject):
+            certainty = re.finditer(r"确定|保证|肯定|必定|无条件|\b(?:guaranteed|unconditional|definitive|certain|fixed)\b", clause, re.I)
+            if any(not negated_at(clause, match) for match in certainty):
+                raise ReplyValidationError("calculation_coverage_contradiction", "conditional or partial calculation presented as certain")
+        if "subtotal" in required and has_total:
+            promoted = re.finditer(r"总(?:费用|价|额)|全部费用|\b(?:full|final|total)\s+(?:cost|payment)\b", clause, re.I)
+            if any(not negated_at(clause, match) for match in promoted):
+                raise ReplyValidationError("subtotal_promoted", "subtotal presented as a full total")
+        if "amortized" in required and (has_total or not money_tokens(clause)):
+            payment = re.finditer(r"实际(?:支付|付款|应付)|需要(?:支付|付款)|只需(?:支付|付款)|实付|\b(?:actual payment|pay|paying|cash payment)\b", clause, re.I)
+            if any(not negated_at(clause, match) for match in payment):
+                raise ReplyValidationError("amortization_as_payment", "amortized cost presented as a payment")
+    if total and total <= money_tokens(text):
+        missing = required - (positive_qualifiers(text) | inherited)
+        if missing:
+            message = {"conditional": "conditional estimate presented as unconditional",
+                       "subtotal": "subtotal presented as a full total",
+                       "amortized": "amortized cost presented as a payment"}[sorted(missing)[0]]
+            raise ReplyValidationError("calculation_qualifier_missing", message)
+        if calculation.get("purpose") != "remaining_due" and re.search(r"(?:剩余应付|尚欠|还欠|outstanding balance)\s*(?:为|是|:|：|is|of)?\s*(?:[A-Z]{3}\s*)?\d", text, re.I):
+            raise ReplyValidationError("cost_as_account_balance", "cost example presented as an outstanding balance")
+
+
+def validation_code(error):
+    if isinstance(error, ReplyValidationError):
+        return error.code
+    return {"unknown citation": "unknown_citation", "uncited paragraph": "citation_missing",
+            "unsupported amount or currency": "unsupported_amount_or_currency",
+            "period total before duration selection": "unresolved_duration_total",
+            "unsupported billing ordinal": "unsupported_billing_ordinal",
+            "unsupported calendar-month precision": "unsupported_calendar_precision"}.get(str(error), "invalid_reply_content")
+
+
+def validate_paragraph(item, registry, language, answer, *, calculation_scope=frozenset()):
     if not isinstance(item, dict):
         raise ValueError("invalid paragraph")
     text, refs = item.get("text"), item.get("citations")
@@ -117,17 +236,29 @@ def validate_paragraph(item, registry, language, answer):
     if any(not isinstance(ref, str) or ref not in registry for ref in refs):
         raise ValueError("unknown citation")
     refs = list(dict.fromkeys(refs))
-    if registry and not refs:
+    if registry and not refs and not duration_question_only(text.strip(), answer, language):
         raise ValueError("uncited paragraph")
     text = text.strip()
     if re.search(r"https?://|适用条件原文|待核对|\[\d+\]", text):
         raise ValueError("raw details in reply")
+    if answer.get("duration_plan_error") and re.search(r"(?:未|没|不|缺).{0,6}(?:明确|提供|说明|确定).{0,6}(?:时长|月数|期间)|(?:请|需要).{0,6}(?:提供|说明|选择).{0,6}(?:时长|月数|期间)", text):
+        raise ValueError("model duration mismatch blamed on user")
+    model_input_error = any(issue.get("code") in ("user_quantity_mismatch", "input_value_mismatch", "input_reference_missing", "input_reference_invalid", "input_scope_mismatch")
+                            for issue in answer.get("calculation_issues", []))
+    if model_input_error and re.search(r"(?:未|没|没有|尚未).{0,6}(?:提供|说明|给出|明确).{0,8}(?:席位|人数|数量)|(?:席位数|人数|数量).{0,5}(?:未提供|未说明|缺失)|you (?:have not|haven't|did not|didn't).{0,20}(?:seats?|quantity|number)", text, re.I):
+        raise ReplyValidationError("model_input_error_blames_user", "model input error blamed on user")
     # Catch changed amounts/currencies, including USD accidentally rendered
     # as RMB. This is a narrow check, not a claim of semantic verification.
     cited_text = "\n".join(registry[ref]["source"].get("quote", "") + "\n" + registry[ref]["source"].get("scope_quote", "") for ref in refs)
     permitted = money_tokens(cited_text)
-    if answer.get("estimate"):
-        permitted |= money_tokens(json.dumps(answer["estimate"], ensure_ascii=False))
+    calculation = answer.get("estimate")
+    if answer.get("duration_question") and money_tokens(text) and re.search(r"总(?:额|价|计|费用)|合计|共计|期间费用|应付|total|costs?", text, re.I):
+        raise ValueError("period total before duration selection")
+    if calculation:
+        # Only program-produced numeric output, never free-text labels/notes.
+        computed = [calculation.get("amount", ""), calculation.get("extra_period") or ""]
+        computed += [line["amount"] for line in calculation.get("lines", [])]
+        permitted |= money_tokens("\n".join(computed))
     if not money_tokens(text) <= permitted:
         raise ValueError("unsupported amount or currency")
     if re.search(r"自然月|calendar month", text, re.I) and not re.search(r"自然月|calendar month", cited_text, re.I):
@@ -152,23 +283,27 @@ def validate_paragraph(item, registry, language, answer):
     conflicts = any(row.get("status") == "conflict" for row in answer.get("facts", []))
     if conflicts and re.search(r"已(?:经)?(?:按.{0,35})?(?:更新|改为|更正|选定)|(?:have|has|already).{0,16}(?:updated|replaced|corrected)", text, re.I):
         raise ValueError("unapplied correction claimed")
+    validate_calculation_meaning(text, calculation, calculation_scope)
     return {"text": text, "citations": refs}
 
 
 def validate_reply(payload, registry, language, answer, *, allow_partial=False):
-    omitted = 0
+    issues, calculation_scope = [], set()
     if not isinstance(payload, dict) or not isinstance(payload.get("paragraphs"), list) or not 1 <= len(payload["paragraphs"]) <= 8:
         raise ValueError("invalid paragraphs")
     paragraphs, duplicates = [], {}
-    for item in payload["paragraphs"]:
+    for index, item in enumerate(payload["paragraphs"]):
         try:
-            paragraph = validate_paragraph(item, registry, language, answer)
-        except ValueError:
+            paragraph = validate_paragraph(item, registry, language, answer, calculation_scope=calculation_scope)
+        except ValueError as error:
             if not allow_partial:
                 raise
-            omitted += 1
+            issues.append({"location": f"paragraphs[{index}]", "code": validation_code(error)})
             continue
         text, refs = paragraph["text"], paragraph["citations"]
+        # Commit qualifiers only after every check passes. Scope belongs to
+        # this one reply/plan, never to the persisted conversation.
+        calculation_scope.update(calculation_qualifiers(text, answer.get("estimate")))
         key = re.sub(r"\s+", "", text)
         if key in duplicates:
             existing = paragraphs[duplicates[key]]
@@ -177,11 +312,25 @@ def validate_reply(payload, registry, language, answer, *, allow_partial=False):
         duplicates[key] = len(paragraphs)
         paragraphs.append({"text": text, "citations": refs})
     if not paragraphs:
-        raise ValueError("no supported paragraphs")
-    follow_up = "" if omitted else payload.get("follow_up", "")
+        raise ReplyValidationError("no_supported_paragraphs", "no supported paragraphs", issues)
+    follow_up = payload.get("follow_up", "")
     if not isinstance(follow_up, str) or len(follow_up) > 350:
         raise ValueError("invalid follow-up")
+    follow_up = follow_up.strip()
+    request_only = bool(re.fullmatch(r"(?:请|麻烦|Please|Could you|Can you)\s*(?:提供|补充|说明|告诉我|确认|provide|share|specify|confirm).{1,250}[。.!！]?", follow_up, re.I))
+    duration_only = duration_question_only(follow_up, answer, language)
+    if follow_up and (money_tokens(follow_up) or factual_follow_up(follow_up) or re.search(r"https?://|[。.!！].+", follow_up)
+                      or not (follow_up.endswith(("?", "？")) or request_only or duration_only)):
+        if not allow_partial:
+            raise ReplyValidationError("factual_follow_up", "follow-up must be a non-factual question")
+        issues.append({"location": "follow_up", "code": "factual_follow_up"})
+        follow_up = ""
     text = "\n".join(p["text"] for p in paragraphs) + "\n" + follow_up
+    if answer.get("duration_question"):
+        if issues or not any(duration_question_only(p["text"], answer, language) for p in paragraphs) and not duration_question_only(follow_up, answer, language):
+            raise ReplyValidationError("duration_clarification_invalid", "duration clarification missing or invalid", issues)
+        if follow_up and not duration_question_only(follow_up, answer, language):
+            raise ValueError("unsupported duration follow-up")
     if len(text) > 6500:
         raise ValueError("reply too long")
     primary = language.split("-")[0]
@@ -191,14 +340,19 @@ def validate_reply(payload, registry, language, answer, *, allow_partial=False):
         raise ValueError("answer language mismatch")
     focus = answer.get("presentation", {}).get("focus", "overview")
     prices = {ref for ref, entry in registry.items() if set(entry["fields"]) & (PRICE_FIELDS | {"cycle", "auto_renewal"}) and money_tokens(entry["source"]["quote"])}
-    if not omitted and prices and focus in ("overview", "cost", "renewal"):
+    if prices and focus in ("overview", "cost", "renewal") and not answer.get("duration_question"):
         if not any(set(p["citations"]) & prices and money_tokens(p["text"]) for p in paragraphs[:2]):
-            raise ValueError("available price omitted from opening")
-    if not omitted and focus == "cost" and answer.get("estimate"):
+            if not issues:
+                raise ReplyValidationError("price_missing", "available price omitted from opening")
+            issues.append({"location": "reply", "code": "price_missing"})
+    if focus == "cost" and answer.get("estimate"):
         expected = money_tokens(answer["estimate"].get("amount", ""))
         if expected and not any(expected <= money_tokens(p["text"]) for p in paragraphs[:2]):
-            raise ValueError("available calculation omitted from opening")
-    return {"status": "partial" if omitted else "complete", "language": language, "paragraphs": paragraphs,
+            if not issues:
+                raise ReplyValidationError("calculation_missing", "available calculation omitted from opening")
+            issues.append({"location": "reply", "code": "calculation_missing"})
+    return {"status": "partial" if issues else "complete", "language": language, "paragraphs": paragraphs,
+            "validation_issues": issues,
             "follow_up": follow_up.strip(), "sources": {ref: entry["source"] for ref, entry in registry.items()}}
 
 
@@ -219,12 +373,14 @@ def compose_answer(client, message, answer, context, progress=None):
     context["reply_language"] = language
     registry = evidence_registry(answer)
     search = answer.get("search", {})
-    calculating = context.get("focus") == "cost" and context.get("months") is not None
+    calculating = context.get("focus") == "cost" or answer.get("cost_engine") == "model_plan_decimal"
     content = {
         "question": message, "language": language, "scope": context.get("scope", {}),
         "stage": context.get("stage"), "focus": context.get("focus", "overview"),
         "months": context.get("months"), "calculation": answer.get("estimate"),
-        "calculation_status": "ready" if answer.get("estimate") else "awaiting_confirmation" if answer.get("needs_review") else "missing_terms",
+        "calculation_status": "needs_duration" if answer.get("duration_question") else "model_duration_mismatch" if answer.get("duration_plan_error") else "ready" if answer.get("estimate") else "awaiting_confirmation" if answer.get("needs_review") else "invalid_plan" if context.get("cost_plan", {}).get("status") == "rejected" else "missing_terms",
+        "calculation_issues": answer.get("calculation_issues", []),
+        "duration_resolution": context.get("duration_resolution"),
         "cost_missing": answer.get("cost_questions", []) if calculating else [],
         "review_state": {"conflicts": [{"field": row["field"], "values": row["values"]} for row in answer.get("facts", []) if row.get("status") == "conflict"],
                          "applied_selections": [item["selected_record"] for item in context.get("audit", []) if item.get("action") == "user_selected_applicable_evidence"]},
@@ -258,12 +414,21 @@ def compose_answer(client, message, answer, context, progress=None):
                                  input=[{"role": "user", "content": [{"type": "input_text", "text": json.dumps(content, ensure_ascii=False)}]}],
                                  text={"format": FORMAT}, reasoning={"effort": "low"})
         reply = validate_reply(structured_json(response), registry, language, answer, allow_partial=True)
-    except (ModelError, ValueError, TypeError, RecursionError):
+    except (ModelError, ValueError, TypeError, RecursionError) as error:
         # No automatic paid retry, and never present raw extraction as a
         # successful natural-language answer when the editor failed.
         reply = {"status": "unavailable", "language": language,
                  "paragraphs": [{"text": FALLBACK.get(language.split("-")[0], FALLBACK["en"]), "citations": []}],
                  "follow_up": "", "sources": {ref: entry["source"] for ref, entry in registry.items()}}
+        reply["validation_issues"] = getattr(error, "issues", None) or [{"location": "reply", "code": "model_response_unavailable" if isinstance(error, ModelError) else validation_code(error)}]
+        if answer.get("duration_question"):
+            reply.update(status="complete", generated_by="duration_guard",
+                         paragraphs=[{"text": clarification_question(answer.get("duration_resolution", {}), language), "citations": []}])
+        elif answer.get("duration_plan_error") and language.startswith("zh"):
+            reply.update(generated_by="duration_guard", paragraphs=[{"text": answer["duration_plan_error"], "citations": []}])
+        elif answer.get("calculation_issues") and language.startswith("zh"):
+            reply.update(generated_by="calculation_input_guard", paragraphs=[{
+                "text": "本次未能完成费用核验，暂不发布总额。已取得的价格和计费依据仍保留在引用中。", "citations": []}])
     answer["reply"] = reply
     answer["answer_version"] = 4
     return reply

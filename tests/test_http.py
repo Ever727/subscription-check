@@ -75,6 +75,32 @@ class HttpTest(unittest.TestCase):
         self.assertEqual(self.request("/api/conversations/" + identifier)[0], 410)
         self.assertEqual(self.request("/api/conversations")[1]["conversations"], [])
 
+    def test_model_cost_plan_preview_calculation_writer_and_database(self):
+        from test_cost_plan import tier_plan, response, TIERS
+        from test_answer_writer import response as written
+        from test_agent import client_with
+        client = client_with(response(tier_plan(), months=6, duration_quote="按6个月算"),
+                             written([{"text": "6个月按所列条件合计102元。", "citations": ["R1"]}]))
+        self.connect.return_value = client
+        identifier = "f" * 32
+        status, preview = self.request("/api/preview", {"conversation_id": identifier, "after_turn": 0, "revision": 0,
+                                                       "message": "按6个月算。" + TIERS})
+        self.assertEqual(status, 200)
+        client.create.assert_not_called()
+        status, sent = self.request("/api/chat", {"preview_id": preview["preview_id"], "consent": True})
+        self.assertEqual(status, 200)
+        self.assertEqual(client.create.call_count, 2)
+        self.assertEqual(sent["answer"]["estimate"]["amount"], "102.00 元")
+        self.assertEqual(sent["answer"]["reply"]["status"], "complete")
+        status, saved = self.request("/api/conversations/" + identifier)
+        self.assertEqual(status, 200)
+        self.assertEqual(saved["turns"][0]["answer"]["estimate"]["engine"], "model_plan_decimal")
+        status, followup = self.request("/api/preview", {"conversation_id": identifier, "after_turn": 1,
+                                      "revision": sent["revision"], "message": "改按4个月算。"})
+        self.assertEqual(status, 200)
+        self.assertIn("cost_", json.dumps(followup, ensure_ascii=False))
+        self.assertEqual(client.create.call_count, 2)
+
     def test_review_invalidates_written_answer_without_another_model_request(self):
         identifier = "d" * 32
         status, preview = self.request("/api/preview", {"conversation_id": identifier, "after_turn": 0, "revision": 0,

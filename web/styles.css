@@ -64,6 +64,7 @@ a { color: var(--brand); text-underline-offset: 3px; }
 .chat-width { width: min(820px, calc(100% - 64px)); margin-inline: auto; }
 .masthead { min-width: 0; display: flex; justify-content: space-between; align-items: center; gap: 12px; padding: 0 24px; background: var(--surface); }
 .header-title { display: flex; align-items: center; gap: 12px; min-width: 0; }
+#delete-chat { flex: none; white-space: nowrap; }
 #chat-title { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; color: var(--muted); font-size: .9rem; }
 .brand { display: flex; align-items: center; }
 .brand-mark, .welcome-mark { display: inline-flex; align-items: center; justify-content: center; white-space: nowrap; font-weight: 700; letter-spacing: .08em; line-height: 1; }

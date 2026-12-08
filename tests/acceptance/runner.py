@@ -26,7 +26,7 @@ ROOT = Path(__file__).resolve().parents[2]
 OUTPUT = ROOT / "myworkspace" / "acceptance"
 IMAGE_ROOT = ROOT / "docs" / "acceptance" / "images"
 VERSION = 1
-CODE_FILES = ("app.py", "agent.py", "answer_writer.py", "chat_agent.py", "duration.py", "exit_task.py", "materials.py",
+CODE_FILES = ("app.py", "agent.py", "answer_writer.py", "chat_agent.py", "cost_plan.py", "duration.py", "exit_task.py", "materials.py",
               "model_api.py", "model_profiles.py", "subscription.py", "task_types.py", "sessions.py", "conversations.py",
               "web_tools.py", "web_research.py", "web_evidence.py", "evidence_scope.py", "analysis_jobs.py", "tests/__init__.py")
 

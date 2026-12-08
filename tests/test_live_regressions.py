@@ -18,7 +18,7 @@ from test_agent import client_with, extracted, upload
 
 
 ROOT = Path(__file__).resolve().parents[1]
-RECORDED = json.loads((ROOT / "tests/fixtures/live-selftest-regressions.json").read_text())
+RECORDED = json.loads((ROOT / "tests/fixtures/live-selftest-regressions.json").read_text(encoding="utf-8"))
 
 
 def replay(name, **kwargs):
@@ -156,7 +156,8 @@ class LiveRegressionTest(unittest.TestCase):
         search = Mock(return_value={"status": "complete", "pages": [{"url": "https://example.org/refund", "title": "Refund", "text": "Refunds require review."}]})
         client = Mock()
         client.create.side_effect = ModelError("timeout")
-        result, findings, cautions, actions = look_up(client, None, [], {"service": "Example", "channel": "", "plan": ""}, "refund", 1, search, question="退款条件？")
+        result, findings, cautions, actions, calculation = look_up(client, None, [], {"service": "Example", "channel": "", "plan": ""}, "refund", 1, search, question="退款条件？")
+        self.assertIsNone(calculation)
         self.assertEqual(result["analysis"]["status"], "error")
         self.assertEqual(len(result["pages"]), 1)
         answer = {"facts": [], "task": {"items": []}, "search": result}

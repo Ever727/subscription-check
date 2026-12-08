@@ -112,7 +112,12 @@ export function previewDialog(preview, signal) {
   if (signal?.aborted) return Promise.resolve(false);
   const dialog = node("dialog", "", "privacy-dialog");
   const urls = [];
-  dialog.append(node("h2", "确认这次发送的内容"));
+  const heading = node("h2", "确认这次发送的内容");
+  heading.id = "send-preview-title";
+  heading.tabIndex = -1;
+  heading.setAttribute("autofocus", "");
+  dialog.setAttribute("aria-labelledby", heading.id);
+  dialog.append(heading);
   dialog.append(node("p", "接收方：" + preview.recipient), node("p", "模型：" + preview.model));
   if (preview.web_recipient) {
     dialog.append(node("p", "网页查询服务：" + preview.web_recipient));

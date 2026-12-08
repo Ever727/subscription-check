@@ -696,9 +696,40 @@ function post(path, payload) {
   });
 }
 
-function estimateBlock(data) {
+function estimateBlock(data, evidence, english = false) {
   const estimate = data.estimate;
   const block = element("div", "", "estimate");
+  if (estimate.engine === "model_plan_decimal") {
+    const purposes = { period_cost: "Cost for the requested period", cash_due: "Payment for this purchase",
+      minimum_commitment: "Minimum payment commitment", remaining_due: "Outstanding payment", amortized: "Amortized cost, not a payment" };
+    const coverage = { complete: "Total under the listed conditions", conditional: "Conditional estimate", subtotal: "Known subtotal" };
+    block.append(element("h3", english ? purposes[estimate.purpose] : estimate.title),
+      element("p", english ? coverage[estimate.coverage] : estimate.coverage_label),
+      element("p", english ? estimate.amount.replace("元", "CNY") : estimate.amount, "amount"));
+    if (estimate.months) block.append(element("p", english ? "Requested period: " + estimate.months + " month(s)"
+      : "计划使用期间：" + estimate.months + " 个月", "hint"));
+    const inputs = new Map((estimate.inputs || []).map(input => [input.id, input]));
+    for (const [index, line] of (estimate.lines || []).entries()) {
+      const row = element("div", "", "cost-line");
+      const title = english && /[\u3400-\u9fff]/.test(line.label) ? "Item " + (index + 1) : line.label;
+      const amount = english ? line.amount.replace("元", "CNY") : line.amount;
+      const label = element("p", title + (english ? ": " : "：") + amount);
+      if (evidence) label.append(evidence.cite(line.sources || []));
+      row.append(label);
+      const formula = line.expression.replace(/\b[a-z][a-z0-9_]*\b/g, name => inputs.get(name)?.value ?? name);
+      row.append(element("p", (line.kind === "credit" ? "−(" + formula + ")" : formula) + " = " + amount, "hint"));
+      block.append(row);
+    }
+    const notes = english ? [
+      ...(estimate.assumptions || []).concat(estimate.unknowns || []).filter(note => !/[\u3400-\u9fff]/.test(note)),
+      ...(estimate.coverage === "conditional" ? ["This estimate depends on the assumptions in the cited evidence."] : []),
+      ...(estimate.coverage === "subtotal" ? ["Additional charges remain unresolved; this is only a known subtotal."] : []),
+      "Each line is rounded to the currency's smallest unit before summing. Arithmetic checks do not independently verify the billing interpretation.",
+      ...(estimate.purpose !== "remaining_due" ? ["This is not an outstanding account balance."] : []),
+    ] : estimate.notes || [];
+    for (const note of notes) block.append(element("p", note, "hint"));
+    return block;
+  }
   let title = "以首个计费月为例";
   if (data.duration_explicit) title = "计划使用 " + data.months + " 个月 · 费用测算";
   else if (estimate.months > 1) title = "按最低订阅期限测算";
@@ -734,7 +765,7 @@ function renderAnswer(body, data, id, number) {
   for (const notice of [data.scope_notice, data.material_notice, direct?.source_notice].filter(Boolean)) {
     main.append(element("p", notice, "answer-note"));
   }
-  if (data.estimate && lead === "cost") main.append(estimateBlock(data));
+  if (data.estimate && lead === "cost") main.append(estimateBlock(data, evidence));
   main.append(answerRows(direct?.items || allRows, evidence, seen));
 
   const cautions = data.cautions || [];
@@ -777,7 +808,7 @@ function renderAnswer(body, data, id, number) {
   }
   if (data.estimate && lead !== "cost") {
     const section = element("section", "", "evidence-section");
-    section.append(estimateBlock(data));
+    section.append(estimateBlock(data, evidence));
     evidence.node.append(section);
   }
   const reviews = data.reviews || [];
@@ -879,10 +910,12 @@ function renderWrittenAnswer(body, data, id, number) {
   // Ordinary source reading needs no manual approval. Keep confirmation only
   // where it affects an account observation, correction, or requested calculation.
   const accountFields = new Set(["renewal_state", "entitlement", "entitlement_end", "obligation", "observed_at", "next_billing_at"]);
-  const costFields = new Set(["first_price", "renewal_price", "cycle", "minimum", "auto_renewal", "cutoff", "after_cancel"]);
-  const calculating = data.presentation?.focus === "cost" && data.duration_explicit === true;
+  const costFields = new Set(["first_price", "renewal_price", "cycle", "minimum", "auto_renewal", "cutoff", "after_cancel", "cost_input"]);
+  const calculating = data.calculation_status === "awaiting_confirmation" || data.estimate?.engine === "model_plan_decimal"
+    || (data.presentation?.focus === "cost" && data.duration_explicit === true);
+  const calculationReviewIds = Array.isArray(data.calculation_review_ids) ? new Set(data.calculation_review_ids) : null;
   const reviews = (data.reviews || []).filter(review => accountFields.has(review.field)
-    || (calculating && costFields.has(review.field))
+    || (calculating && costFields.has(review.field) && (calculationReviewIds === null || calculationReviewIds.has(review.evidence_id)))
     || review.replace
     || ["user_correction", "post_operation_material"].includes(review.evidence?.provenance));
   const hasObligation = data.task?.items?.some(item => item.field === "obligation" && item.values?.length);
@@ -894,6 +927,7 @@ function renderWrittenAnswer(body, data, id, number) {
     for (const review of reviews) {
       const row = element("div", "", "review-item");
       const label = element("p", english ? review.field.replaceAll("_", " ") : review.label);
+      if (review.field === "cost_input") label.append(document.createTextNode("：" + review.value));
       label.append(evidence.cite([review.evidence]));
       row.append(label, reviewButton(body, id, number, review.evidence_id, review.replace ? "replace" : "confirm",
         english ? (review.replace ? "Use this evidence" : "Confirm extraction")
@@ -928,9 +962,10 @@ function renderWrittenAnswer(body, data, id, number) {
   }
   // A failed editor still preserves every source, without displaying its raw
   // extraction as a successful answer or hiding useful conclusions in details.
+  if (data.estimate?.engine === "model_plan_decimal") main.append(estimateBlock(data, evidence, english));
   if (reply.status !== "complete") {
     evidence.cite(Object.values(reply.sources || {}));
-    if (data.estimate) {
+    if (data.estimate && data.estimate.engine !== "model_plan_decimal") {
       if (english) main.append(element("p", "Cost example from the first billing period: "
         + data.estimate.amount.replace("元", "CNY") + " over " + data.estimate.months
         + " month(s). This is not an outstanding account balance.", "answer-paragraph"));

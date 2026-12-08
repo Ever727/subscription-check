@@ -12,6 +12,8 @@ from agent import evidence_for, read_model_value, SEPARATE_PRODUCT_BILLING
 from subscription import FIELDS, check_conditions
 from task_types import STAGES, TASK_FIELDS, PUBLIC_OBSERVATIONS
 from evidence_scope import annotate_scope, display_evidence, source_quote
+from cost_plan import execute_plan, invalidate_for_selection
+from duration import clarification_question
 
 
 PATTERNS = {
@@ -169,14 +171,21 @@ def summary_for_model(context):
         "回答语言": context.get("reply_language", "zh-CN"),
         "计划使用月数": context.get("months"),
         "使用时长待核实": bool(context.get("duration_conflict")),
-        "已有依据": [{"字段": FIELDS[field][0] if field in FIELDS else TASK_FIELDS[field][0],
+        "已有依据": [{"evidence_id": source.get("id", ""), "原文": source["quote"],
+                    "字段": FIELDS[field][0] if field in FIELDS else TASK_FIELDS[field][0],
                     "值": display_evidence(FIELDS[field][2](value) if field in FIELDS else TASK_FIELDS[field][2].get(value, value), source, field),
                     "适用条件原文": annotate_scope(source).get("scope_quote", ""),
                     "待人工核对": bool(source.get("requires_review")),
                     "来源类型": {"user_confirmed": "用户已核对", "user_selected": "用户选定适用依据", "user_correction": "用户更正待核对", "post_operation_material": "操作后材料"}.get(source.get("provenance"), "提交材料")}
                    for field, value, source in context.get("findings", []) + current_observations(context)],
+        "计算依据": [{"evidence_id": source["id"], "原文": source["quote"], "适用条件原文": source.get("scope_quote", ""),
+                      "待人工核对": bool(source.get("requires_review")), "来源类型": source.get("provenance", "submitted_material")}
+                     for _, _, source in context.get("cost_evidence", [])],
+        "费用计算口径": context.get("cost_plan", {}).get("purpose") or context.get("cost_goal"),
+        "计算时长判定": deepcopy(context.get("duration_resolution")),
         "待核实风险": [{"说明": c.get("message", "历史风险待核对"), "影响": ["费用测算" if field == "cost" else "付款义务" for field in c.get("affects", ["cost"])]}
-                     for c in context.get("cautions", [])],
+                     for c in context.get("cautions", [])
+                     if context.get("cost_engine") != "model_plan_decimal" or c.get("kind") != "tiered_pricing"],
     }
 
 
@@ -244,7 +253,13 @@ def direct_answer(result, context):
         questions = []
     if any(annotate_scope(s).get("conditional") for _, _, s in context.get("findings", []) + current_observations(context)):
         questions.insert(0, "请对照原文中的试用、套餐、购买渠道或资格条件，确认哪些条款适用于你。")
-    return {"intro": "根据当前材料，相关条款如下：" if items else "当前材料还不足以回答这个问题。",
+    intro = "根据当前材料，相关条款如下：" if items else "当前材料还不足以回答这个问题。"
+    if result.get("cost_engine") == "model_plan_decimal" and focus == "cost":
+        if result.get("estimate"):
+            intro = "已按列出的费用项完成算术复算，请一并查看计算口径和适用条件。"
+        elif result.get("needs_review"):
+            intro = "费用计算使用的依据尚需核对，确认后可查看复算结果。"
+    return {"intro": intro,
             "items": items[:5], "next_steps": list(dict.fromkeys(questions))[:2]}
 
 
@@ -273,17 +288,55 @@ def render_context(context):
     cautions = context.get("cautions", [])
     quotes = [(source["source"], source["quote"]) for _, _, source in findings]
     result = check_conditions(quotes, context.get("months") or 1, findings, cautions,
-                              example=context.get("months") is None, extract_rules=False)
+                              example=context.get("months") is None, extract_rules=False,
+                              calculate_cost=context.get("cost_engine") != "model_plan_decimal")
     result.update(turn=context["turn"], duration_explicit=context.get("months") is not None,
                   service=context.get("service", ""), cautions=cautions, task=task_report(context))
-    if context.get("duration_conflict"):
+    if context.get("cost_engine") == "model_plan_decimal":
+        result["estimate"], pending, result["questions"] = execute_plan(context)
+        result["needs_review"] = pending is not None
+        result["cost_engine"] = "model_plan_decimal"
+        result["cautions"] = [c for c in cautions if c.get("kind") != "tiered_pricing"]
+        result["calculation_status"] = "ready" if result["estimate"] else "awaiting_confirmation" if pending else "unavailable"
+        result["calculation_sources"] = [deepcopy(s) for _, _, s in context.get("cost_evidence", [])
+                                         if not context.get("cost_plan", {}).get("invalidated")]
+        plan = context.get("cost_plan", {})
+        result["calculation_issues"] = deepcopy(plan.get("issues", []))
+        required = set(plan.get("rules", [])) if plan.get("status") == "prepared" and not plan.get("invalidated") else set()
+        if required:
+            required.update(identifier for item in plan.get("inputs", {}).values() for identifier in item.get("evidence_ids", []))
+        result["calculation_review_ids"] = sorted(required)
+    else:
+        # Old saved records and pre-plan response recordings remain readable.
+        pending = None
+        result["cost_engine"] = "legacy_monthly"
+        if result["estimate"]:
+            result["estimate"]["engine"] = "legacy_monthly"
+    resolution = context.get("duration_resolution")
+    clarify = resolution and (resolution.get("status") == "needs_clarification" or
+        resolution.get("status") == "missing" and context.get("focus") == "cost" and
+        context.get("cost_engine") == "model_plan_decimal" and
+        context.get("cost_goal") not in ("cash_due", "remaining_due"))
+    if clarify:
+        result["estimate"], pending = None, None
+        result["needs_review"] = False
+        result["calculation_status"] = "needs_duration"
+        result["duration_question"] = clarification_question(resolution, context.get("reply_language", "zh-CN"))
+        result["questions"] = [result["duration_question"]]
+        resolution["awaiting_reply"] = True
+    elif context.get("duration_conflict"):
         result["estimate"] = None
         result["questions"].append("出现了多个计算时长，请明确本次按几个月计算；套餐规则与账户状态仍可分别核对。")
+    if resolution:
+        result["duration_resolution"] = deepcopy(resolution)
+    if resolution and resolution.get("status") == "resolved" and not result.get("estimate") and any(
+            "模型" in q and re.search(r"时长|期间", q) for q in result["questions"]):
+        result["calculation_status"] = "model_duration_mismatch"
+        result["duration_plan_error"] = f"已明确按{context['months']}个月计算，但本次模型计划与此不一致，暂不展示期间总额。价格依据仍保留，需要重新生成费用明细。"
     # Fees remain separate from the task and cannot pretend to be the unpaid balance.
-    if result["estimate"]:
+    if result["estimate"] and context.get("cost_engine") != "model_plan_decimal":
         result["estimate"]["notes"].append("这是从首期开始的费用示例，不是账户剩余应付账单。")
-    pending = None
-    if result["estimate"] and any(f["status"] == "review" for f in result["facts"]):
+    if context.get("cost_engine") != "model_plan_decimal" and result["estimate"] and any(f["status"] == "review" for f in result["facts"]):
         pending, result["estimate"] = result["estimate"], None
         result["needs_review"] = True
     result["cost_questions"] = result["questions"]
@@ -319,6 +372,12 @@ def render_context(context):
                 reviews.append({"evidence_id": evidence["id"], "field": field, "value": display,
                                 "label": FIELDS[field][0] if field in FIELDS else TASK_FIELDS[field][0],
                                 "replace": conflict, "evidence": evidence})
+    if context.get("cost_engine") == "model_plan_decimal" and pending:
+        existing = {r["evidence_id"] for r in reviews}
+        for _, _, source in context.get("cost_evidence", []):
+            if source.get("requires_review") and source["id"] not in existing and source["id"] in result["calculation_review_ids"]:
+                reviews.append({"evidence_id": source["id"], "field": "cost_input", "value": source["quote"],
+                                "label": "费用计算依据", "replace": False, "evidence": source})
     result["reviews"] = reviews
     result["review_history"] = deepcopy(context.get("audit", []))
     result["diagnostics"] = context.get("diagnostics", []) + [
@@ -330,6 +389,9 @@ def render_context(context):
     if not findings:
         result["facts"] = []
     result["direct_answer"] = direct_answer(result, context)
+    if clarify:
+        result["direct_answer"].update(intro=result["duration_question"], next_steps=[])
+        result["questions"] = [result["duration_question"]]
     result["answer_version"] = 3
     return result, pending
 
@@ -354,7 +416,7 @@ def apply_review(context, decisions):
         if action not in ("confirm", "replace"):
             raise ValueError("不支持的核对动作。")
         found = False
-        for collection in ("findings", "observations"):
+        for collection in ("findings", "observations", "cost_evidence"):
             entries = context.get(collection, [])
             match = next((item for item in entries if item[2].get("id") == identifier), None)
             if match is None:
@@ -363,7 +425,15 @@ def apply_review(context, decisions):
             if evidence.get("validity") == "historical_observation":
                 raise ValueError("这条依据属于此前的页面观察，请核对本次操作后的材料。")
             if action == "replace":
+                if collection == "cost_evidence":
+                    if not found:
+                        raise ValueError("计算依据不能整体替换；请更正对应条款后重新生成费用计划。")
+                    # This source also belongs to a selected structured fact.
+                    evidence["requires_review"] = False
+                    evidence["provenance"] = "user_selected"
+                    continue
                 discarded = [item for item in entries if item[0] == field and item[2]["id"] != identifier]
+                invalidate_for_selection(context, discarded)
                 context[collection] = [item for item in entries if item[0] != field or item[2]["id"] == identifier]
                 record = {"action": "user_selected_applicable_evidence", "selected": identifier, "selected_record": deepcopy(match), "superseded": discarded}
                 if collection == "findings":

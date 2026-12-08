@@ -8,7 +8,7 @@ const { JSDOM } = require('jsdom');
 
 const root = path.resolve(__dirname, '../..');
 const html = fs.readFileSync(path.join(root, 'web/index.html'), 'utf8');
-const source = fs.readFileSync(path.join(root, 'web/app.js'), 'utf8').replace(/^import .*;\n/gm, '');
+const source = fs.readFileSync(path.join(root, 'web/app.js'), 'utf8').replace(/^import .*;\r?\n/gm, '');
 const identifier = 'a'.repeat(32);
 const token = 't'.repeat(43);
 const text = '帮我查一下 B 站大会员的取消和退款条件';
@@ -369,6 +369,65 @@ function writtenFixture(language = 'zh-CN') {
   ] };
   return fixture;
 }
+
+function plannedCostFixture() {
+  const fixture = writtenFixture();
+  fixture.data.estimate = { engine: 'model_plan_decimal', purpose: 'period_cost', title: '指定期间费用',
+    coverage: 'subtotal', coverage_label: '已知费用小计', currency: 'CNY', amount: '102.00 元', months: 6,
+    inputs: [{ id: 'price', value: '9' }, { id: 'months', value: '3' }],
+    lines: [{ label: '优惠期', expression: 'price * months', amount: '27.00 元', sources: [fixture.evidence] },
+      { label: '后续期', expression: '25 * 3', amount: '75.00 元', sources: [fixture.evidence] }],
+    notes: ['税费未明确；此结果不代表账户未付账单。'] };
+  return fixture;
+}
+
+test('a complete written reply also shows calculated line items, subtotal label and references', async t => {
+  const fixture = plannedCostFixture();
+  const h = await boot(t, { restore: true, saved: [{ ...savedTurn, answer: fixture.data }] });
+  await waitFor(() => h.q('.cost-line'));
+  assert.equal(h.q('.amount').textContent, '102.00 元');
+  assert.match(h.q('.estimate').textContent, /已知费用小计/);
+  assert.equal(h.q('.estimate').querySelectorAll('.cost-line').length, 2);
+  assert.match(h.q('.cost-line .hint').textContent, /9 \* 3 = 27.00 元/);
+  h.q('.cost-line .reference-link').click();
+  assert.equal(h.q('.answer-evidence').open, true);
+});
+
+test('failed writer keeps exactly one calculated breakdown and escapes model labels', async t => {
+  const fixture = plannedCostFixture();
+  fixture.data.reply.status = 'unavailable';
+  fixture.data.estimate.lines[0].label = '<img src=x onerror="window.costExecuted=true">';
+  const h = await boot(t, { restore: true, saved: [{ ...savedTurn, answer: fixture.data }] });
+  await waitFor(() => h.q('.cost-line'));
+  assert.equal(h.q('.answer-brief').querySelectorAll('.estimate').length, 1);
+  assert.equal(h.q('.cost-line img'), null);
+  assert.equal(h.window.costExecuted, undefined);
+});
+
+test('English calculation breakdown retains currency and subtotal meaning', async t => {
+  const fixture = plannedCostFixture();
+  fixture.data.reply = writtenFixture('en').data.reply;
+  const h = await boot(t, { restore: true, saved: [{ ...savedTurn, answer: fixture.data }] });
+  await waitFor(() => h.q('.estimate'));
+  assert.doesNotMatch(h.q('.estimate').textContent, /[\u3400-\u9fff]/);
+  assert.match(h.q('.estimate').textContent, /Known subtotal/);
+  assert.equal(h.q('.amount').textContent, '102.00 CNY');
+});
+
+test('pending cash calculation offers evidence confirmation without a month request', async t => {
+  const fixture = writtenFixture();
+  fixture.data.calculation_status = 'awaiting_confirmation';
+  fixture.data.duration_explicit = false;
+  fixture.data.reviews = [{ field: 'cost_input', label: '费用计算依据', value: '年费120元，全额预付',
+    evidence_id: 'cost-image', replace: false, evidence: fixture.evidence }];
+  const h = await boot(t, { restore: true, saved: [{ ...savedTurn, answer: fixture.data }] });
+  await waitFor(() => h.q('.review-section'));
+  assert.match(h.q('.review-section').textContent, /年费120元/);
+  h.q('.review-section button').click();
+  await waitFor(() => h.state.confirmations.length === 1 && !h.q('[data-review-turn="1"]'));
+  assert.deepEqual(h.state.confirmations[0].decisions, [{ evidence_id: 'cost-image', action: 'confirm' }]);
+  assert.equal(h.state.starts, 0);
+});
 
 test('written replies show price and all conclusions immediately; only original evidence is collapsed', async t => {
   const fixture = writtenFixture();

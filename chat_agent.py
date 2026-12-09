@@ -8,7 +8,7 @@ from uuid import uuid4
 
 from agent import review_extraction
 from duration import resolve_duration
-from exit_task import PAGE_OBSERVATIONS, identify, unique, review_observations, render_context, summary_for_model, explain_search_outcome
+from exit_task import PAGE_OBSERVATIONS, historical_observation, identify, unique, review_observations, render_context, summary_for_model, explain_search_outcome
 from materials import prepare_turn, word_text
 from model_api import ModelError, ResponsesClient, extract_with_model, plan_turn, search_public_terms
 from web_evidence import public_links, web_materials
@@ -174,7 +174,7 @@ def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None, 
     scope = {key: value or active.get("scope", old_scope if active else {}).get(key, "") for key, value in named.items()}
     diagnostics = []
     current, cautions = review_extraction(intake, materials, corroborate=True, diagnostics=diagnostics, scope=scope)
-    observations = review_observations(intake, materials, diagnostics)
+    observations = review_observations(intake, materials, diagnostics, post_operation=kind == "result")
     focus = plan.get("focus")
     focus = focus if isinstance(focus, str) and focus in FOCUS else "overview"
     duration_resolution = resolve_duration(plan, message, active, diagnostics=diagnostics)
@@ -239,7 +239,7 @@ def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None, 
         "diagnostics": diagnostics,
     }
     for field, _, evidence in context["observations"]:
-        historical = field in PAGE_OBSERVATIONS and evidence.get("turn", 0) < (context.get("result_turn") or 0)
+        historical = historical_observation(context, field, evidence)
         evidence["validity"] = "historical_observation" if historical else "active"
     if "calculation" in calculation_intake or active.get("cost_engine") == "model_plan_decimal":
         context["cost_engine"] = "model_plan_decimal"

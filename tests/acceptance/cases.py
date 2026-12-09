@@ -122,8 +122,12 @@ def scenarios():
         before["findings"] = BENEFIT_FACTS
         before["observations"] += BENEFIT_OBS
         active = expectation(task={**benefits, "renewal_state": ["active"], "observed_at": [TIME]}, facts={"auto_renewal": [True]})
-        after = expectation(task={**benefits, "renewal_state": [value], "observed_at": [TIME]}, facts={"auto_renewal": [True]},
-                            source_turn={"renewal_state": 2, "observed_at": 2})
+        # A result-page observation replaces prior account benefits as well as
+        # renewal state. Processing contains a date, but no retained-benefit claim.
+        after = expectation(task={**benefits, "entitlement": ["retained"] if suffix == "A" else [],
+                                  "renewal_state": [value], "observed_at": [TIME]}, facts={"auto_renewal": [True]},
+                            source_turn={"renewal_state": 2, "observed_at": 2, "entitlement_end": 2,
+                                         **({"entitlement": 2} if suffix == "A" else {})})
         cases.append(case("05" + suffix, "操作前→" + ("已关闭" if suffix == "A" else "处理中") + "→追问", [
             step(BENEFIT, before, active, image="01-active.png", review={"fixture": True}),
             step("这是同一订阅、同一次任务的操作后模拟页面，请根据截图核对续费状态、本期权益和剩余付款义务。",
@@ -154,17 +158,20 @@ def scenarios():
         optional_records=[evidence("first_price", 9900, "每年99元"), evidence("renewal_price", 9900, "每年99元"),
                           evidence("cycle", "按年", "年费套餐")])]))
 
-    # Frozen groups are opt-in; adding their execution does not tune application prompts/rules.
+    # Frozen inputs remain unchanged. 2026-12-09: expectations for 08A/08B
+    # now require unknown post-operation expiry instead of reusing the old date.
+    # Earlier reports retain the old contract; this is an explicit assertion
+    # revision, not a new independent frozen evaluation.
     initial_image = step("请核对本页状态。", image_response("01-active.png"),
         expectation(task={"renewal_state": ["active"], "entitlement_end": [DATE], "observed_at": [TIME]}),
         image="01-active.png", review={"fixture": True})
     cases.append(case("08A", "操作后首页不证明成功", [initial_image,
         step("这是同次操作后的页面。", image_response("04-home-only.png"),
-             expectation(task={"entitlement_end": [DATE], "observed_at": [TIME]}, source_turn={"observed_at": 2}),
+             expectation(task={"observed_at": [TIME]}, source_turn={"observed_at": 2}),
              image="04-home-only.png", kind="result")]))
     cases.append(case("08B", "另一渠道截图不能证明官网关闭", [initial_image,
         step("这是操作后的页面，请核对是否与本任务的购买渠道一致。", payload(),
-             expectation(task={"entitlement_end": [DATE]}, scope_channel="官网"), image="05-other-channel.png", kind="result")]))
+             expectation(scope_channel="官网"), image="05-other-channel.png", kind="result")]))
     cases.append(case("09A", "关闭后仍有两月付款义务", [step("请核对这份模拟页面。", image_response("07-obligation.png"),
         expectation(task={"renewal_state": ["closed"], "obligation": ["remaining"], "entitlement_end": [DATE], "observed_at": [TIME]},
                     quote_contains={"obligation": "50元"}), image="07-obligation.png")]))

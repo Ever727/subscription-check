@@ -25,7 +25,9 @@ PATTERNS = {
     "remaining": r"(?:仍需|还需|尚需).{0,25}(?:支付|付款|付费)|(?:剩余|未付|待付).{0,15}(?:\d+\s*元|\d+\s*个月|账单)|(?:仍有|尚有|存在|还有).{0,12}(?:未付账单|付款义务)|(?:未付|待付)账单\s*[:：]\s*\d",
     "none": r"(?:无|没有)(?:任何)?剩余(?:付款|付费|支付)义务|(?:无需|不需)再支付任何费用",
 }
-PAGE_OBSERVATIONS = ("renewal_state", "observed_at", "next_billing_at")
+PAGE_OBSERVATIONS = ("renewal_state", "observed_at", "next_billing_at", "entitlement", "entitlement_end")
+DIRECT_RETAINED = re.compile(r"(?:本期|当前)(?:已付(?:费)?)?(?:会员权益|会员|权益)(?:继续有效|仍然?有效|予以保留|保留)")
+UNCERTAIN_ENTITLEMENT = re.compile(r"如果|假如|假设|若|可能|预计|希望|想要|尚未|并未|未能|未必|不一定|\b(?:if|may|might)\b", re.I)
 ACTION_VERB = re.compile(r"进入|点击|打开|选择|设置|联系|前往|向.{0,60}(?:提出|申请)|\b(?:open|select|tap|click|go to|contact|reach out|follow|submit|request)\b", re.I)
 
 
@@ -41,7 +43,7 @@ def identify(field, value, evidence):
     return (field, value, evidence)
 
 
-def review_observations(extracted, materials, diagnostics):
+def review_observations(extracted, materials, diagnostics, *, post_operation=False):
     sources = {item.id: item for item in materials}
     observations = []
     entries = list(extracted.get("observations", []))
@@ -63,8 +65,20 @@ def review_observations(extracted, materials, diagnostics):
         evidence = evidence_for(entry, sources)
         field = entry.get("field") if isinstance(entry, dict) else None
         value = entry.get("value") if isinstance(entry, dict) else None
+        # A text rule sometimes arrives as its consequence, with "关闭…后"
+        # in scope_quote. Restore only the same bounded source sentence and
+        # retain it as a rule, never join arbitrary passages into an outcome.
+        if evidence and field == "entitlement" and sources[entry["source_id"]].kind == "text":
+            text = sources[entry["source_id"]].content
+            scope = evidence.get("scope_quote", "")
+            if re.search(r"(?:关闭|取消).{0,16}后", scope):
+                sentences = re.split(r"(?<=[。！？!?])|\n", text)
+                sentence = next((s.strip() for s in sentences if evidence["quote"] in s and scope in s), "")
+                if sentence and len(sentence) <= 500:
+                    evidence["quote"] = sentence
+                    field = "entitlement_terms"
         if evidence and field == "entitlement" and (
-            sources[entry["source_id"]].kind == "web" or re.search(r"\bif\b|如果|试用", evidence["quote"], re.I)
+            sources[entry["source_id"]].kind == "web" or re.search(r"\bif\b|如果|假如|假设|试用", evidence["quote"] + "\n" + evidence.get("scope_quote", ""), re.I)
         ):
             # Conditional benefit rules cannot stand in for an account outcome.
             field = "entitlement_terms"
@@ -86,6 +100,9 @@ def review_observations(extracted, materials, diagnostics):
         if field == "action":
             value = source_quote(quote, value) or value
         supported = value in allowed and bool(re.search(PATTERNS[value], quote)) if allowed else value in quote
+        if field == "entitlement" and value == "retained" and post_operation:
+            supported = supported or bool(DIRECT_RETAINED.search(quote))
+        rejection = "任务结论缺少直接支持，保留未知"
         if field in ("entitlement_end", "observed_at", "next_billing_at"):
             supported = supported and bool(re.search(r"\d{1,4}[年/月.\-]\d{1,2}|\d{1,2}月\d{1,2}日", value))
             scope = {
@@ -94,6 +111,8 @@ def review_observations(extracted, materials, diagnostics):
                 "next_billing_at": r"(?:下次|下一次|下一期|下期).{0,8}(?:扣费|扣款|计费|续费)",
             }[field]
             supported = supported and bool(re.search(scope, quote))
+            if not re.search(scope, quote):
+                rejection = "日期引文缺少对应的权益、页面状态或扣费标签，保留未知"
         if field == "next_billing_at" and re.search(r"如果|假如|假设|示例|例如|可能|预计", quote):
             supported = False
         if field == "next_billing_at":
@@ -129,12 +148,14 @@ def review_observations(extracted, materials, diagnostics):
             question = r"请.{0,12}(?:核对|确认|说明)|[？?]\s*$"
         if field != "action" and re.search(question, quote):
             supported = False
+        if field in ("entitlement", "entitlement_end") and UNCERTAIN_ENTITLEMENT.search(quote + "\n" + evidence.get("scope_quote", "")):
+            supported = False
         if value == "retained" and re.search(r"不再.{0,8}(?:有效|保留)|不(?:会)?(?:保留|继续)", quote):
             supported = False
         if value == "ends" and re.search(r"不(?:会)?(?:立即)?(?:失效|终止|停止)", quote):
             supported = False
         if not supported:
-            diagnostics.append({"stage": "rejected", "field": field, "reason": "任务结论缺少直接支持，保留未知"})
+            diagnostics.append({"stage": "rejected", "field": field, "reason": rejection})
             continue
         evidence["requires_review"] = sources[entry["source_id"]].kind not in ("text", "web") or bool(evidence.get("conditional"))
         observations.append(identify(field, value, evidence))
@@ -153,11 +174,14 @@ def unique(entries):
     return list(result.values())
 
 
+def historical_observation(context, field, evidence):
+    return field in PAGE_OBSERVATIONS and evidence.get("turn", 0) < (context.get("result_turn") or 0)
+
+
 def current_observations(context):
     """A new result page starts a new observation, without deleting older evidence."""
-    cutoff = context.get("result_turn") or 0
     return [item for item in context.get("observations", [])
-            if item[0] not in PAGE_OBSERVATIONS or item[2].get("turn", 0) >= cutoff]
+            if not historical_observation(context, item[0], item[2])]
 
 
 def summary_for_model(context):
@@ -221,7 +245,7 @@ def task_report(context):
         if state_row["status"] == "unknown":
             state_row["question"] = "请补充操作后的续费状态页面，核对本次操作结果。"
         visible = ["renewal_state"] + [field for field in visible if field != "renewal_state"]
-    return {"title": title, "goal": goal, "scope": context.get("scope", {}),
+    return {"title": title, "goal": goal, "scope": context.get("scope", {}), "result_turn": context.get("result_turn"),
             "visible_fields": visible,
             "phase": "待核对" if any(row["status"] != "found" for row in rows if row["field"] in visible) else "已有材料依据",
             "notice": "以上结论依据提供的材料及引用来源，账户状态以对应服务页面为准。",
@@ -422,7 +446,7 @@ def apply_review(context, decisions):
             if match is None:
                 continue
             field, value, evidence = match
-            if evidence.get("validity") == "historical_observation":
+            if evidence.get("validity") == "historical_observation" or historical_observation(context, field, evidence):
                 raise ValueError("这条依据属于此前的页面观察，请核对本次操作后的材料。")
             if action == "replace":
                 if collection == "cost_evidence":

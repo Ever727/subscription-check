@@ -11,6 +11,7 @@ import re
 
 from model_api import ModelError, records, STRING, structured_json
 from duration import clarification_question
+from task_types import TASK_FIELDS
 
 
 INSTRUCTIONS = """你是订阅有数的回答编辑。把输入中已核对引用的资料整理成直接、自然、简洁的回答。
@@ -23,6 +24,7 @@ INSTRUCTIONS = """你是订阅有数的回答编辑。把输入中已核对引�
 写操作路径时，必须在同一句说明它适用的购买渠道，例如“如果在官网订阅，进入……”或“For subscriptions purchased on the website, …”。不能把限定于官网的取消路径泛化为所有个人订阅。App Store、Google Play 等购买渠道也必须保留，不可让读者去引用里寻找这个必要前提。
 不把多段政策自动当作冲突。确有冲突、读图可能有误或条款有前提时，准确表达局限。公开政策不能证明用户已经取消、退款成功或没有剩余账单。requires_review 是取证/测算内部状态，不是所有政策都需要用户手动确认的理由。
 review_state 是程序记录的实际核对状态。有 conflicts 时，即使用户文字说“以某个值为准”，也不能声称系统已更新、已确认或已解决；说明需要在下方选用对应依据。只有 applied_selections 里存在的选择才是已应用的更正。原文中的其他金额不能覆盖这一状态。
+task_state 是各项账户结论的当前状态，result_turn 是本次操作后观察的轮次。权益是否保留、权益截止时间、续费状态、付款义务必须分别依据对应字段回答。unknown 或 conflict 不能写成已确定；操作前的期限和通用条款不能证明操作后的实际权益。review 可说明“提交的页面显示”，不能包装成系统已独立核实账户；用户确认只代表认可识别。引用当前权益或期限时使用该字段的当前依据。旧取消提示若只说“将失去权益”而未说明何时，不得因此断言它与操作后明确的本期有效期冲突；仍需保留真正矛盾的材料。
 calculation 有结果时，严格按 purpose/title 解释其口径，优先说明程序复算的金额，保留期间、币种、假设和缺项。coverage=subtotal必须明确说“已知费用小计/known subtotal”，不能说总费用已确定；coverage=conditional必须明确说“条件估算/conditional estimate”，说明前提。amortized是摊销而非实际支付，cash_due是本次支付，period_cost是指定期间费用，remaining_due才是有账单依据的剩余应付；不能互换。旧格式无purpose时才是从首期开始的费用示例。原文金额不是程序复算金额，不得据其自行计算。calculation为null时不得自行计算总额，只报告有依据的标价。不要让无关的权益截止时间、取消按钮信息阻止已明确费用的说明。
 同一费用计划首次报出合计时明确计算口径和前提；后续阶段明细可以沿用前文限定，不必每段重复固定词语，但不能否定前提、把小计升级为总费用或把摊销说成实际付款。用户要求分阶段时，同时给出各阶段程序复算金额与引用。
 calculation_status 为 awaiting_confirmation 时，价格等计算条件已经识别，但图片/PDF识别或其他关键字段尚需用户确认。直接说明“确认下方识别结果后即可计算总额”，不要误称附件缺少总价、汇总或计算公式，也不要让用户另找一份已汇总金额的文件。
@@ -227,6 +229,34 @@ def validation_code(error):
             "unsupported calendar-month precision": "unsupported_calendar_precision"}.get(str(error), "invalid_reply_content")
 
 
+def validate_current_entitlement(text, refs, registry, answer):
+    """Reject explicit current-benefit claims backed only by rules/old dates.
+
+    This is a narrow assertion check; it does not claim full semantic review.
+    """
+    cutoff = answer.get("task", {}).get("result_turn")
+    if not cutoff:
+        return
+    rows = {row["field"]: row for row in answer.get("task", {}).get("items", [])}
+    claims = (
+        ("entitlement", "retained", r"(?:现在|目前|当前)(?:仍然?|还)?(?:可(?:以)?|能(?:够)?)(?:继续)?(?:观看|看|使用)|本期(?:会员)?权益(?:仍然?|继续)?(?:有效|保留)"),
+        ("entitlement", "ends", r"本期(?:会员)?权益(?:已(?:经)?|立即)(?:失效|终止)"),
+        ("entitlement_end", None, r"(?:本期|当前)会员(?:权益)?(?:继续)?有效至\s*\d"),
+    )
+    for field, value, pattern in claims:
+        for match in re.finditer(pattern, text):
+            prefix = re.split(r"[。！？!?；;\n]", text[:match.start()])[-1]
+            if re.search(r"无法|不能|尚未|未能|不确定|是否|如果|假如|假设|条款|规则", prefix):
+                continue
+            row = rows.get(field, {})
+            expected = TASK_FIELDS[field][2].get(value) if value else None
+            supported = row.get("status") in ("found", "review") and (
+                expected is None or any(item["text"] == expected for item in row.get("values", [])))
+            cited = any(field in registry[ref]["fields"] and registry[ref]["source"].get("turn", 0) >= cutoff for ref in refs)
+            if not supported or not cited:
+                raise ReplyValidationError("current_entitlement_unsupported", "current entitlement lacks current field evidence")
+
+
 def validate_paragraph(item, registry, language, answer, *, calculation_scope=frozenset()):
     if not isinstance(item, dict):
         raise ValueError("invalid paragraph")
@@ -283,6 +313,7 @@ def validate_paragraph(item, registry, language, answer, *, calculation_scope=fr
     conflicts = any(row.get("status") == "conflict" for row in answer.get("facts", []))
     if conflicts and re.search(r"已(?:经)?(?:按.{0,35})?(?:更新|改为|更正|选定)|(?:have|has|already).{0,16}(?:updated|replaced|corrected)", text, re.I):
         raise ValueError("unapplied correction claimed")
+    validate_current_entitlement(text, refs, registry, answer)
     validate_calculation_meaning(text, calculation, calculation_scope)
     return {"text": text, "citations": refs}
 
@@ -384,6 +415,11 @@ def compose_answer(client, message, answer, context, progress=None):
         "cost_missing": answer.get("cost_questions", []) if calculating else [],
         "review_state": {"conflicts": [{"field": row["field"], "values": row["values"]} for row in answer.get("facts", []) if row.get("status") == "conflict"],
                          "applied_selections": [item["selected_record"] for item in context.get("audit", []) if item.get("action") == "user_selected_applicable_evidence"]},
+        "task_state": {"result_turn": context.get("result_turn"), "items": [
+            {"field": row["field"], "status": row["status"], "values": [v["text"] for v in row.get("values", [])],
+             "citations": [ref for ref, entry in registry.items() if row["field"] in entry["fields"]]}
+            for row in answer.get("task", {}).get("items", [])
+            if row["field"] in ("renewal_state", "entitlement", "entitlement_end", "obligation")]},
         "search": {"status": search.get("status"), "analysis": search.get("analysis", {}), "retrieved_pages": len(search.get("pages", [])),
                    "partial": any(r.get("status") == "error" for r in search.get("research", {}).get("reads", []))
                        or any(r.get("reason") == "analysis_budget" for r in search.get("analysis", {}).get("omitted", []))},

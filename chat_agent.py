@@ -15,6 +15,7 @@ from web_evidence import public_links, web_materials
 from web_selection import select_evidence
 from task_types import STAGES, PUBLIC_OBSERVATIONS
 from cost_plan import prepare_plan
+from conversation_context import input_context, followup_materials, remember_public_materials, remember_user_messages
 
 CHANNELS = ("官网", "App Store", "安卓应用内", "微信", "支付宝")
 FOCUS = {
@@ -141,7 +142,9 @@ def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None, 
     client = client_factory()
     if progress:
         progress("understanding", "正在理解问题和已提交的材料…")
-    intake = plan_turn(client, materials, previous_for_model(previous), prepared_content=prepared_content)
+    input_previous = input_context(previous, data)
+    cached_materials = followup_materials(input_previous, message)
+    intake = plan_turn(client, materials + cached_materials, previous_for_model(input_previous), prepared_content=prepared_content)
     # The preview/provider read DOCX as locally extracted text. Validate its
     # quotations against that same text, not against the encoded ZIP payload.
     checked_materials = []
@@ -172,6 +175,10 @@ def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None, 
     model_new_task = plan.get("same_subscription") is False
     active = previous if previous and kind != "new_task" and not changed and not model_new_task else {}
     scope = {key: value or active.get("scope", old_scope if active else {}).get(key, "") for key, value in named.items()}
+    # Model-detected task changes must also exclude old public sources from
+    # validation, even if the intake saw them while deciding task continuity.
+    if active:
+        materials += cached_materials
     diagnostics = []
     current, cautions = review_extraction(intake, materials, corroborate=True, diagnostics=diagnostics, scope=scope)
     observations = review_observations(intake, materials, diagnostics, post_operation=kind == "result")
@@ -232,6 +239,8 @@ def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None, 
         "reply_language": plan.get("reply_language") or active.get("reply_language", "zh-CN"),
         "has_search": search is not None,
         "web_links": links or active.get("web_links", []),
+        "public_materials": remember_public_materials(active, web_materials(search, turn) if search else []),
+        "user_messages": remember_user_messages(active, message, turn, kind),
         "findings": unique(active.get("findings", []) + current),
         "observations": unique(active.get("observations", []) + observations),
         "cautions": list(risks.values()), "audit": active.get("audit", []),

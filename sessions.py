@@ -13,6 +13,7 @@ from materials import prepare_turn, FILE_TYPES, word_text
 from model_api import turn_content
 from evidence_scope import annotate_scope, display_evidence
 from answer_writer import invalidate_reply
+from conversation_context import input_context, followup_materials
 
 SESSION_TTL = 60 * 60
 PREVIEW_TTL = 5 * 60
@@ -95,11 +96,9 @@ class Sessions:
             for material in materials:
                 if material.kind == "image" and not profile.images or material.suffix == ".pdf" and not profile.pdf:
                     raise ValueError("所选模型未启用对应的图片或 PDF 能力。")
-            old_scope = state["context"].get("scope", {})
-            separated = normalized.get("update_kind") == "new_task" or any(v and old_scope.get(k) and v != old_scope[k] for k, v in scope.items())
-            previous = {} if separated else state["context"]
+            previous = input_context(state["context"], normalized)
             summary = summary_for_model(previous)
-            content = turn_content(materials, summary)
+            content = turn_content(materials + followup_materials(previous, message), summary)
             purposes = {"supplement": "条款或补充材料", "correction": "更正之前的识别", "result": "本次操作后的结果页面", "new_task": "另一项订阅"}
             scope_text = "；".join(label + "：" + (scope.get(key) or "待确认") for key, label in (("service", "服务"), ("channel", "购买渠道"), ("plan", "套餐")))
             content.insert(0, {"type": "input_text", "text": "用户指定的范围：" + scope_text + "\n本次材料用途：" + purposes[normalized.get("update_kind", "supplement")]})

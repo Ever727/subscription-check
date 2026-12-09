@@ -28,6 +28,7 @@ flowchart LR
 | `app.py`、`sessions.py`、`conversations.py` | 本机 HTTP 边界、预览与会话版本、活动会话和自动保存的 SQLite 历史 |
 | `model_api.py`、`model_profiles.py` | 模型配置、请求与结构化提取、有限响应诊断 |
 | `chat_agent.py`、`agent.py`、`duration.py` | 任务范围、候选值与引文检查、明确计算时长的识别与恢复 |
+| `conversation_context.py` | 同任务公开正文与近期用户原话的有界保留、追问选段及预览上下文隔离 |
 | `exit_task.py`、`task_types.py`、`subscription.py` | 任务结论、证据和核对审计；旧固定月费兼容路径 |
 | `cost_plan.py`、`answer_writer.py` | 费用计划协议、来源与数值检查、受限表达式复算、回答整理与金额检查 |
 | `tests/acceptance/` | 独立批次的计划、固定响应或真实调用、判分、补测与报告 |
@@ -39,6 +40,8 @@ flowchart LR
 ## 多轮与人工复核
 
 context.version=2，包含 task_id、scope、findings、observations、cautions、audit、result_turn；新增可选 cost_engine、cost_plan、cost_evidence、cost_goal。证据以字段、值、来源、轮次和引文生成稳定标识。服务、渠道或套餐变化、明确新任务，及模型识别的不同订阅会隔离上下文。计算输入引用已有依据时使用 evidence_id；预览中的历史摘要会包含同一组标识、原文及人工核对状态。非费用追问或本轮计划失败仍保留有效价格依据与上次计算口径，后续重新生成计划；不沿用旧金额。旧记录没有新字段时继续读取旧结果，不补造计算计划。
+
+公开资料追问另使用可选 `public_materials` 和 `user_messages`，仍存入现有JSON，不更改HTTP接口或数据库表。前者保存实际读取的正文、原网址及轮次，总计最多8页、60000字符；不同正文版本分别保留，按当前问题选取最多4页、9000字符。历史选段使用H开头的来源编号，进入正常发送预览及同一取证请求，引用仍须匹配连续原文，公开网页不能生成个人账户状态。后者保留最近4轮、合计12000字符的完整用户原话，用于承接自述条件；不会截断句子来满足上限。更正和操作后结果轮清除此原话通道，由证据更新流程处理。任务变更清空两类资料，旧记录缺字段时按空集合处理，删除会话同时删除这些上下文。
 
 新旧值不同则保留差异。人工 confirm 只核对指定证据；replace 选定本项适用依据，把其他依据记入 audit；dismiss_risk 表示用户确认该风险不适用，保留记录。所有核对都会更新上下文和最新回复，而不是只解锁当前费用。历史轮次的原结果保留，不改写为新的结论。
 

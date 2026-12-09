@@ -82,6 +82,9 @@ def review_observations(extracted, materials, diagnostics, *, post_operation=Fal
         ):
             # Conditional benefit rules cannot stand in for an account outcome.
             field = "entitlement_terms"
+        if evidence and sources[entry["source_id"]].kind == "web" and field not in PUBLIC_OBSERVATIONS:
+            diagnostics.append({"stage": "rejected", "field": field or "", "reason": "公开网页不能证明个人账户状态"})
+            continue
         if evidence and field == "action" and not ACTION_VERB.search(evidence["quote"]):
             # Models sometimes label a cancellation restriction/deadline as an
             # action. Keep a grounded policy sentence instead of dropping it
@@ -123,6 +126,9 @@ def review_observations(extracted, materials, diagnostics, *, post_operation=Fal
         term_patterns = {"refund_terms": r"退款|退费|退还|条款.{0,12}适用|适用.{0,12}条款|refund|reimburse|terms.{0,12}apply", "entitlement_terms": r"权益|有效|到期|持续|付费功能|访问权限|access|benefit|expir|stays until|switch.{0,30}free|move.{0,30}free|keep your playlists",
                          "eligibility_terms": r"资格|仅限|适用|试用|优惠|eligible|trial|only|offer",
                          "policy_terms": r"订阅|续订|续费|退款|退费|取消|会员|付款|支付|计费|套餐|试用|subscription|cancel|premium|trial|refund|payment|billing|billed|plan"}
+        content_terms = r"歌单|播放清[单單]|收藏|音乐库|音樂庫|下载|下載|playlists?|saved music|library|collections?|downloads?|play with ads"
+        for policy_field in ("entitlement_terms", "policy_terms"):
+            term_patterns[policy_field] += "|" + content_terms
         term_patterns["pricing_terms"] = r"价格|免费|元|美元|欧元|英镑|[$€£¥￥]|USD|CNY|RMB|EUR|GBP|cost|price|free"
         if field in term_patterns:
             supported = supported and bool(re.search(term_patterns[field], quote, re.I))
@@ -193,6 +199,7 @@ def summary_for_model(context):
         "订阅阶段": context.get("stage", "unknown"),
         "本轮重点": context.get("focus", "overview"),
         "回答语言": context.get("reply_language", "zh-CN"),
+        "近期用户原话（仅用于理解问题和自述条件，非已核实账户状态）": deepcopy(context.get("user_messages", [])),
         "计划使用月数": context.get("months"),
         "使用时长待核实": bool(context.get("duration_conflict")),
         "已有依据": [{"evidence_id": source.get("id", ""), "原文": source["quote"],

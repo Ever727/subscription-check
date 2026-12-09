@@ -24,6 +24,7 @@ TOPICS = {
     "commitment": r"最低期限|承诺期|违约|minimum term|commitment|early termination",
     "apple": r"App Store|Apple|苹果|iPhone|iPad",
     "family": r"家庭|成员|family|member|manager",
+    "content": r"歌单|播放清[单單]|收藏|音乐库|音樂庫|保存|听歌|聽歌|下载|下載|广告|廣告|playlists?|saved music|library|collections?|downloads?|\bads\b|listen",
 }
 SPECIAL = (r"学生|student", r"企业|business|enterprise|席位|seat", r"有声书|audiobook", r"家庭|family")
 

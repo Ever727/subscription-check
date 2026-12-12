@@ -159,7 +159,9 @@ def _request(target, deadline, *, method="GET", body=None, headers=None, allowed
         if length.isdigit() and int(length) > MAX_BODY_BYTES:
             raise WebToolError("网页过大，请粘贴相关条款或发送截图。")
         chunks, size = [], 0
-        while True:
+        # HTTPResponse can close its file/socket as soon as Content-Length is
+        # exhausted. Do not reset a timeout on that finished connection.
+        while not response.isclosed():
             sock.settimeout(min(REQUEST_TIMEOUT, _remaining(deadline)))
             part = response.read1(min(65536, MAX_BODY_BYTES + 1 - size))
             if not part:

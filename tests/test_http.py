@@ -93,6 +93,49 @@ class HttpTest(unittest.TestCase):
         self.assertEqual(self.request("/api/conversations/" + identifier)[0], 410)
         self.assertEqual(self.request("/api/conversations")[1]["conversations"], [])
 
+    def test_model_cost_plan_preview_calculation_writer_and_database(self):
+        from test_agent import finding, turn
+        terms = "前3个月每月9元，之后每月25元。无最低订阅期限。"
+        proposed = {"id": "C1", "label": "六个月使用费用", "purpose": "指定期间支出", "unit": "CNY",
+                    "expression": "early * promo + regular * (months - promo)", "assumptions": [], "inputs": [
+                        {"name": name, "value": value, "unit": unit, "source_id": source, "quote": quote}
+                        for name, value, unit, source, quote in (
+                            ("early", "9", "CNY", "R1", "前3个月每月9元"),
+                            ("regular", "25", "CNY", "R1", "之后每月25元"),
+                            ("promo", "3", "month", "R1", "前3个月"),
+                            ("months", "6", "month", "user", "按6个月算"))]}
+        client = client_with(turn(observations=[finding("pricing_terms", terms, terms)], months=6,
+                                  duration_intent="explicit", duration_quote="按6个月算", focus="cost", allow_web=False),
+                             response(calculations=[proposed]),
+                             response([{"text": "6个月按所列条件合计102元。", "citations": ["C1", "R1"]}]))
+        self.connect.return_value = client
+        identifier = "f" * 32
+        status, preview = self.request("/api/preview", {"conversation_id": identifier, "after_turn": 0, "revision": 0,
+                                                       "message": "按6个月算。" + terms})
+        self.assertEqual(status, 200)
+        client.create.assert_not_called()
+        status, sent = self.request("/api/chat", {"preview_id": preview["preview_id"], "consent": True})
+        self.assertEqual(status, 200)
+        self.assertEqual(client.create.call_count, 3)
+        self.assertEqual(client.create.call_args_list[0].kwargs["input"][0]["content"], preview["content"])
+        self.assertIsNone(sent["answer"]["estimate"])
+        self.assertEqual(sent["answer"]["cost_engine"], "model_tools")
+        self.assertEqual(sent["answer"]["calculations"][0]["result"], "102.00")
+        self.assertEqual(sent["answer"]["reply"]["status"], "complete")
+        tool_reply = json.loads(client.create.call_args.kwargs["input"][0]["content"][0]["text"])
+        self.assertEqual(tool_reply["tool_results"][0]["result"], "102.00")
+        app.SESSIONS.sessions.pop(identifier, None)  # Restore this turn from the isolated database.
+        status, saved = self.request("/api/conversations/" + identifier)
+        self.assertEqual(status, 200)
+        self.assertEqual(saved["turns"][0]["answer"]["calculations"], sent["answer"]["calculations"])
+        self.assertEqual(saved["turns"][0]["answer"]["reply"], sent["answer"]["reply"])
+        status, followup = self.request("/api/preview", {"conversation_id": identifier, "after_turn": 1,
+                                      "revision": sent["revision"], "message": "改按4个月算。"})
+        self.assertEqual(status, 200)
+        self.assertIn(terms, json.dumps(followup, ensure_ascii=False))
+        self.assertIn("按6个月算", followup["summary"]["此前明确的计算条件"])
+        self.assertEqual(client.create.call_count, 3)
+
     def test_review_invalidates_written_answer_without_another_model_request(self):
         identifier = "d" * 32
         status, preview = self.request("/api/preview", {"conversation_id": identifier, "after_turn": 0, "revision": 0,

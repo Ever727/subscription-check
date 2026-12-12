@@ -16,7 +16,7 @@ class ModelWebEvidenceTest(unittest.TestCase):
         with patch("chat_agent.web_materials", return_value=[material]), \
                 patch("chat_agent.select_evidence", return_value=([material], {"retrieved_pages": 1})), \
                 patch("chat_agent.extract_with_model", return_value=extracted):
-            result, _, _, observations = look_up(Mock(), None, [], {"service": "Example", "channel": "", "plan": ""},
+            result, _, _, observations, _ = look_up(Mock(), None, [], {"service": "Example", "channel": "", "plan": ""},
                                                 "cost", 1, search_tool=Mock(return_value={"status": "complete"}), model_led=True)
         self.assertEqual(result["analysis"]["status"], "complete")
         self.assertEqual(observations[0][1], quote)
@@ -29,7 +29,7 @@ class ModelWebEvidenceTest(unittest.TestCase):
         with patch("chat_agent.web_materials", return_value=[material]), \
                 patch("chat_agent.select_evidence", return_value=([material], {"retrieved_pages": 1})), \
                 patch("chat_agent.extract_with_model", return_value=extracted):
-            result, _, _, observations = look_up(Mock(), None, [], {"service": "Example", "channel": "", "plan": ""},
+            result, _, _, observations, _ = look_up(Mock(), None, [], {"service": "Example", "channel": "", "plan": ""},
                                                 "cost", 1, search_tool=Mock(return_value={"status": "complete"}), model_led=True)
         self.assertEqual(observations, [])
         self.assertEqual(result["analysis"]["status"], "no_relevant_terms")

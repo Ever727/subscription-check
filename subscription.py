@@ -169,7 +169,7 @@ def analyze(offer, terms, months):
     return check_conditions((("开通页面", offer), ("补充条款", terms)), months)
 
 
-def check_conditions(text_materials, months, extracted=(), cautions=(), *, example=False, extract_rules=True):
+def check_conditions(text_materials, months, extracted=(), cautions=(), *, example=False, extract_rules=True, calculate_cost=True):
     """Compare rule and model candidates, preserving differences across sources."""
     clauses = list(read_clauses(text_materials))
     candidates = {field: extract(field, clauses) if extract_rules else {} for field in FIELDS}
@@ -209,5 +209,5 @@ def check_conditions(text_materials, months, extracted=(), cautions=(), *, examp
         "months": months,
         "facts": [result for result, _ in readings.values()],
         "questions": questions,
-        "estimate": estimate(months, values, questions, example=example),
+        "estimate": estimate(months, values, questions, example=example) if calculate_cost else None,
     }

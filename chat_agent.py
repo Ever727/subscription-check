@@ -8,12 +8,15 @@ from uuid import uuid4
 
 from agent import review_extraction
 from duration import goal_months
-from exit_task import PAGE_OBSERVATIONS, identify, unique, review_observations, render_context, summary_for_model, explain_search_outcome
+from cost_duration import resolve_duration
+from exit_task import PAGE_OBSERVATIONS, historical_observation, identify, unique, review_observations, render_context, summary_for_model, explain_search_outcome
 from materials import prepare_turn, word_text
 from model_api import ModelError, ResponsesClient, extract_with_model, plan_turn, search_public_terms
 from web_evidence import public_links, web_materials
 from web_selection import select_evidence
 from task_types import STAGES, PUBLIC_OBSERVATIONS
+from cost_plan import prepare_plan
+from conversation_context import input_context, followup_materials, remember_public_materials, remember_user_messages
 
 CHANNELS = ("官网", "App Store", "安卓应用内", "微信", "支付宝")
 FOCUS = {
@@ -87,7 +90,8 @@ def conversation_stage(plan, active, kind, observations):
     return "unknown"
 
 
-def look_up(client, web_client, links, scope, focus, turn, search_tool=None, progress=None, question="", *, model_led=False):
+def look_up(client, web_client, links, scope, focus, turn, search_tool=None, progress=None, question="",
+            calculation_context=None, *, model_led=False):
     query = {"links": links, "focus": FOCUS[focus]}
     if search_tool is not None and progress:
         query["progress"] = progress
@@ -97,7 +101,7 @@ def look_up(client, web_client, links, scope, focus, turn, search_tool=None, pro
         result["message"] = "这次没读到可引用的公开条款。可以直接发页面文字、截图或协议。"
     materials = web_materials(result, turn)
     if not materials:
-        return result, [], [], []
+        return result, [], [], [], None
     materials, analysis = select_evidence(materials, question, focus, links)
     result["analysis"] = analysis
     if progress:
@@ -106,6 +110,7 @@ def look_up(client, web_client, links, scope, focus, turn, search_tool=None, pro
         extraction = extract_with_model(client, materials, {
             "服务": scope["service"], "渠道": scope["channel"], "套餐": scope["plan"],
             "指定网页": links, "重点": FOCUS[focus], "用户问题": question,
+            "当前有效上下文": calculation_context or {},
         })
         findings, cautions = review_extraction(extraction, materials, scope=scope)
         # Public instructions can support a suggested path, never this user's account state.
@@ -118,9 +123,9 @@ def look_up(client, web_client, links, scope, focus, turn, search_tool=None, pro
     except ModelError:
         analysis["status"] = "error"
         result["note"] = "已读取公开网页，但本次模型未完成条款分析。来源已保留，可以打开原文或稍后重试。"
-        return result, [], [], []
+        return result, [], [], [], None
     analysis["status"] = "complete" if findings or cautions or actions else "no_relevant_terms"
-    return result, findings, cautions, actions
+    return result, findings, cautions, actions, (extraction, materials)
 
 
 def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None, *, previous=None, prepared_content=None,
@@ -139,7 +144,9 @@ def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None, 
     client = client_factory()
     if progress:
         progress("understanding", "正在理解问题和已提交的材料…")
-    intake = plan_turn(client, materials, previous_for_model(previous), prepared_content=prepared_content)
+    input_previous = input_context(previous, data)
+    cached_materials = followup_materials(input_previous, message)
+    intake = plan_turn(client, materials + cached_materials, previous_for_model(input_previous), prepared_content=prepared_content)
     # The preview/provider read DOCX as locally extracted text. Validate its
     # quotations against that same text, not against the encoded ZIP payload.
     checked_materials = []
@@ -175,12 +182,28 @@ def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None, 
     model_new_task = plan.get("same_subscription") is False
     active = previous if previous and kind != "new_task" and not changed and not model_new_task else {}
     scope = {key: value or active.get("scope", old_scope if active else {}).get(key, "") for key, value in named.items()}
+    # Model-detected task changes must also exclude old public sources from
+    # validation, even if the intake saw them while deciding task continuity.
+    if active:
+        materials += cached_materials
     diagnostics = []
     current, cautions = review_extraction(intake, materials, corroborate=True, diagnostics=diagnostics, scope=scope)
-    model_led = "duration_intent" in plan
-    observations = review_observations(intake, materials, diagnostics, model_led=model_led)
+    model_led = data.get("analysis_mode") == "model" or (data.get("analysis_mode") != "legacy" and "duration_intent" in plan)
+    legacy_requested = data.get("analysis_mode") == "legacy" and not model_led
+    observations = review_observations(intake, materials, diagnostics,
+                                       model_led=model_led, post_operation=kind == "result")
     focus = plan.get("focus")
     focus = focus if isinstance(focus, str) and focus in FOCUS else "overview"
+    duration_resolution = None
+    if legacy_requested:
+        duration_resolution = resolve_duration(plan, message, active, diagnostics=diagnostics)
+        months = duration_resolution["months"]
+        duration_conflict = duration_resolution["status"] == "needs_clarification"
+    else:
+        months, duration_conflict = goal_months(plan, message, active.get("months"),
+                                              previous_conflict=active.get("duration_conflict", False), diagnostics=diagnostics)
+    current = [identify(*item) for item in current]
+    calculation_intake, calculation_materials = intake, materials
     links, saw_link = public_links(message)
     search_requested = explicit_search or bool(message.strip()) and plan.get("search_requested") is True
     if search_requested and not links and active:
@@ -193,10 +216,18 @@ def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None, 
             if progress:
                 progress("routing", "查询对象：" + (scope["service"] or "提供的公开链接"))
                 progress("searching", "正在查找相关订阅条款…")
-            search, more_findings, more_cautions, web_actions = look_up(client, web_client, links, scope, focus, turn, web_search, progress, message, model_led=model_led)
+            calculation_context = summary_for_model({**active, "scope": scope, "months": months,
+                "duration_conflict": duration_conflict, "duration_resolution": duration_resolution,
+                "findings": active.get("findings", []) + current,
+                "observations": active.get("observations", []) + observations})
+            search, more_findings, more_cautions, web_actions, web_calculation = look_up(
+                client, web_client, links, scope, focus, turn, web_search, progress, message, calculation_context,
+                model_led=model_led)
             current += more_findings
             cautions += more_cautions
             observations += web_actions
+            if legacy_requested and web_calculation and web_calculation[0].get("calculation") is not None:
+                calculation_intake, calculation_materials = web_calculation
         except (ValueError, ModelError) as error:
             search = {"status": "error", "message": str(error)}
     elif should_browse and saw_link:
@@ -215,17 +246,18 @@ def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None, 
     for item in cautions:
         item["id"] = identify(item["kind"], item["condition"], item["evidence"])[2]["id"]
         risks[item["id"]] = item
-    months, duration_conflict = goal_months(plan, message, active.get("months"),
-                                          previous_conflict=active.get("duration_conflict", False), diagnostics=diagnostics)
     context = {
         "version": 2, "task_id": active.get("task_id") or uuid4().hex,
         "analysis_mode": "model" if model_led else "legacy",
         "turn": turn, "months": months, "duration_conflict": duration_conflict,
+        "duration_resolution": duration_resolution,
         "service": scope["service"], "channel": scope["channel"], "scope": scope,
         "focus": focus, "stage": conversation_stage(plan, active, kind, observations), "update_kind": kind,
         "reply_language": plan.get("reply_language") or active.get("reply_language", "zh-CN"),
         "has_search": search is not None,
         "web_links": links or active.get("web_links", []),
+        "public_materials": remember_public_materials(active, web_materials(search, turn) if search else []),
+        "user_messages": remember_user_messages(active, message, turn, kind),
         "findings": unique(active.get("findings", []) + current),
         "observations": unique(active.get("observations", []) + observations),
         "cautions": list(risks.values()), "audit": active.get("audit", []),
@@ -234,8 +266,25 @@ def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None, 
         "calculation_requests": active.get("calculation_requests", []),
     }
     for field, _, evidence in context["observations"]:
-        historical = field in PAGE_OBSERVATIONS and evidence.get("turn", 0) < (context.get("result_turn") or 0)
+        historical = historical_observation(context, field, evidence)
         evidence["validity"] = "historical_observation" if historical else "active"
+    # This archived engine is available only to explicit compatibility callers.
+    # Production model requests cannot activate it by emitting an old field.
+    if legacy_requested and ("calculation" in calculation_intake or active.get("cost_engine") == "model_plan_decimal"):
+        context["cost_engine"] = "model_plan_decimal"
+        context["cost_plan"], context["cost_evidence"] = prepare_plan(
+            calculation_intake.get("calculation"), calculation_materials, context, active)
+        retained = {entry[2]["id"]: entry for entry in active.get("cost_evidence", [])}
+        retained.update({entry[2]["id"]: entry for entry in context["cost_evidence"]})
+        context["cost_evidence"] = list(retained.values())
+        context["cost_goal"] = context["cost_plan"].get("purpose") or active.get("cost_goal")
+        if context["cost_plan"]["status"] != "prepared":
+            diagnostics.append({"stage": "rejected" if context["cost_plan"]["status"] == "rejected" else "not_extracted",
+                                "field": "cost_plan", "reason": context["cost_plan"]["questions"][0]})
+    elif not model_led:
+        context["cost_engine"] = "legacy_monthly"
+        diagnostics.append({"stage": "not_extracted", "field": "cost_plan",
+                            "reason": "旧格式响应未包含calculation，使用旧版固定月费兼容路径。"})
     answer, pending = render_context(context)
     if search:
         answer["search"] = search

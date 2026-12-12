@@ -8,7 +8,7 @@ const { JSDOM } = require('jsdom');
 
 const root = path.resolve(__dirname, '../..');
 const html = fs.readFileSync(path.join(root, 'web/index.html'), 'utf8');
-const source = fs.readFileSync(path.join(root, 'web/app.js'), 'utf8').replace(/^import .*;\n/gm, '');
+const source = fs.readFileSync(path.join(root, 'web/app.js'), 'utf8').replace(/^import .*;\r?\n/gm, '');
 const identifier = 'a'.repeat(32);
 const token = 't'.repeat(43);
 const text = '帮我查一下 B 站大会员的取消和退款条件';
@@ -370,6 +370,72 @@ function writtenFixture(language = 'zh-CN') {
   return fixture;
 }
 
+function plannedCostFixture() {
+  const fixture = writtenFixture();
+  fixture.data.estimate = { engine: 'model_plan_decimal', purpose: 'period_cost', title: '指定期间费用',
+    coverage: 'subtotal', coverage_label: '已知费用小计', currency: 'CNY', amount: '102.00 元', months: 6,
+    inputs: [{ id: 'price', value: '9' }, { id: 'months', value: '3' }],
+    lines: [{ label: '优惠期', expression: 'price * months', amount: '27.00 元', sources: [fixture.evidence] },
+      { label: '后续期', expression: '25 * 3', amount: '75.00 元', sources: [fixture.evidence] }],
+    notes: ['税费未明确；此结果不代表账户未付账单。'] };
+  return fixture;
+}
+
+test('a complete written reply also shows calculated line items, subtotal label and references', async t => {
+  const fixture = plannedCostFixture();
+  const h = await boot(t, { restore: true, saved: [{ ...savedTurn, answer: fixture.data }] });
+  await waitFor(() => h.q('.cost-line'));
+  assert.equal(h.q('.amount').textContent, '102.00 元');
+  assert.match(h.q('.estimate').textContent, /已知费用小计/);
+  assert.equal(h.q('.estimate').querySelectorAll('.cost-line').length, 2);
+  assert.match(h.q('.cost-line .hint').textContent, /9 \* 3 = 27.00 元/);
+  h.q('.cost-line .reference-link').click();
+  assert.equal(h.q('.answer-evidence').open, true);
+});
+
+test('failed writer keeps exactly one calculated breakdown and escapes model labels', async t => {
+  const fixture = plannedCostFixture();
+  fixture.data.reply.status = 'unavailable';
+  fixture.data.estimate.lines[0].label = '<img src=x onerror="window.costExecuted=true">';
+  const h = await boot(t, { restore: true, saved: [{ ...savedTurn, answer: fixture.data }] });
+  await waitFor(() => h.q('.cost-line'));
+  assert.equal(h.q('.answer-brief').querySelectorAll('.estimate').length, 1);
+  assert.equal(h.q('.cost-line img'), null);
+  assert.equal(h.window.costExecuted, undefined);
+});
+
+test('English calculation breakdown retains currency and subtotal meaning', async t => {
+  const fixture = plannedCostFixture();
+  fixture.data.reply = writtenFixture('en').data.reply;
+  const h = await boot(t, { restore: true, saved: [{ ...savedTurn, answer: fixture.data }] });
+  await waitFor(() => h.q('.estimate'));
+  assert.doesNotMatch(h.q('.estimate').textContent, /[\u3400-\u9fff]/);
+  assert.match(h.q('.estimate').textContent, /Known subtotal/);
+  assert.equal(h.q('.amount').textContent, '102.00 CNY');
+});
+
+test('pending cash calculation offers evidence confirmation without a month request', async t => {
+  const fixture = writtenFixture();
+  fixture.data.calculation_status = 'awaiting_confirmation';
+  fixture.data.duration_explicit = false;
+  fixture.data.calculation_review_ids = ['cost-image'];
+  fixture.data.reviews = [
+    { field: 'cost_input', label: '费用计算依据', value: '年费120元，全额预付',
+      evidence_id: 'cost-image', replace: false, evidence: fixture.evidence },
+    { field: 'cost_input', label: '与本次计算无关', value: '不使用此依据',
+      evidence_id: 'unrelated-cost-image', replace: false, evidence: fixture.evidence },
+  ];
+  const h = await boot(t, { restore: true, saved: [{ ...savedTurn, answer: fixture.data }] });
+  await waitFor(() => h.q('.review-section'));
+  assert.match(h.q('.review-section').textContent, /年费120元/);
+  assert.equal(h.q('.review-section').querySelectorAll('button').length, 1);
+  assert.doesNotMatch(h.q('.review-section').textContent, /与本次计算无关/);
+  h.q('.review-section button').click();
+  await waitFor(() => h.state.confirmations.length === 1 && !h.q('[data-review-turn="1"]'));
+  assert.deepEqual(h.state.confirmations[0].decisions, [{ evidence_id: 'cost-image', action: 'confirm' }]);
+  assert.equal(h.state.starts, 0);
+});
+
 test('written replies show price and all conclusions immediately; only original evidence is collapsed', async t => {
   const fixture = writtenFixture();
   const h = await boot(t, { restore: true, saved: [{ ...savedTurn, answer: fixture.data }] });
@@ -510,19 +576,27 @@ test('model calculation restores public formula and assumptions inside the exist
   assert.equal(h.state.starts, 0);
 });
 
-test('model calculations do not reopen the legacy cost checklist', async t => {
+test('model calculations ignore legacy estimates and confirmation flags', async t => {
   const fixture = calculationFixture();
-  fixture.data.reviews = [{ evidence_id: 'price-source', field: 'cycle', label: '周期', evidence: { ...fixture.source, requires_review: true } }];
+  fixture.data.estimate = plannedCostFixture().data.estimate;
+  fixture.data.calculation_status = 'awaiting_confirmation';
+  fixture.data.calculation_review_ids = ['price-source', 'legacy-cost-input'];
+  fixture.data.reviews = [
+    { evidence_id: 'price-source', field: 'cycle', label: '周期', evidence: { ...fixture.source, requires_review: true } },
+    { evidence_id: 'legacy-cost-input', field: 'cost_input', label: '旧费用依据', value: '旧估算', evidence: fixture.source },
+  ];
   fixture.data.cautions = [{ id: 'phase-risk', message: '分阶段价格', affects: ['cost'], evidence: fixture.source }];
   const h = await boot(t, { restore: true, saved: [{ ...savedTurn, answer: fixture.data }] });
   await waitFor(() => h.q('.answer-written'));
   assert.equal(h.q('.review-section'), null);
+  assert.equal(h.q('.estimate'), null);
+  assert.doesNotMatch(h.q('.answer-written').textContent, /102\.00|旧费用依据/);
 });
 
 test('model calculation failures and pending confirmations never display a tentative result or the legacy estimate', async t => {
   const fixture = calculationFixture();
   fixture.data.reply.status = 'partial';
-  fixture.data.reply.paragraphs = [{ text: '需要补充或确认材料后再计算。', citations: [] }];
+  fixture.data.reply.paragraphs = [];
   fixture.data.reply.sources = {};
   fixture.data.estimate = { amount: '999.00 元', months: 6, notes: [], formula: '旧公式', extra_period: null };
   fixture.data.calculations = [

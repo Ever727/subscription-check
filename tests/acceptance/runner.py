@@ -33,7 +33,8 @@ IMAGE_ROOT = ROOT / "docs" / "acceptance" / "images"
 VERSION = 1
 EVALUATION_SCOPE = "legacy_extraction_fixed_cost_and_state"
 LEGACY_PLAN_FIELDS = ("same_subscription", "months", "duration_quote", "duration_explicit", "focus", "service", "channel")
-CODE_FILES = ("app.py", "agent.py", "answer_writer.py", "calculation_tool.py", "chat_agent.py", "duration.py", "exit_task.py", "materials.py",
+CODE_FILES = ("app.py", "agent.py", "answer_writer.py", "calculation_tool.py", "chat_agent.py", "conversation_context.py",
+              "cost_plan.py", "cost_duration.py", "duration.py", "exit_task.py", "materials.py",
               "model_api.py", "model_profiles.py", "subscription.py", "task_types.py", "sessions.py", "conversations.py",
               "web_tools.py", "web_research.py", "web_selection.py", "web_evidence.py", "evidence_scope.py", "analysis_jobs.py", "tests/__init__.py")
 
@@ -411,6 +412,9 @@ def run_batch(cases, images, profile, directory, *, mode="offline", key="", limi
         # extraction and its later cached replay exercise the same legacy path.
         intake = deepcopy(original_plan_turn(*args, **kwargs))
         intake["plan"] = {k: v for k, v in intake["plan"].items() if k in LEGACY_PLAN_FIELDS}
+        # This runner's cache records extraction/fixed-cost behavior, not the
+        # separate legacy model-plan engine retained for historical contexts.
+        intake.pop("calculation", None)
         return intake
 
     # No normal app process, config, history, or entered key is read or modified.

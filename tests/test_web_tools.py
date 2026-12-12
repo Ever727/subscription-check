@@ -2,6 +2,7 @@
 
 import socket
 import json
+import io
 import time
 import unittest
 from unittest.mock import MagicMock, patch
@@ -41,6 +42,7 @@ class WebToolsTest(unittest.TestCase):
         raw = MagicMock()
         wrapped = MagicMock()
         response = MagicMock(status=200)
+        response.isclosed.return_value = False
         response.getheaders.return_value = [("Content-Type", "text/plain")]
         response.read1.side_effect = [b"public document", b""]
         connection = MagicMock()
@@ -59,6 +61,36 @@ class WebToolsTest(unittest.TestCase):
         self.assertIs(connection.sock, wrapped)
         self.assertNotIn("Authorization", connection.request.call_args.kwargs["headers"])
         self.assertNotIn("Cookie", connection.request.call_args.kwargs["headers"])
+
+    def test_complete_content_length_does_not_touch_closed_socket(self):
+        for body in (b"subscription policy", b"x" * 70000):
+            with self.subTest(length=len(body)):
+                stream = io.BytesIO(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: "
+                                    + str(len(body)).encode() + b"\r\nConnection: close\r\n\r\n" + body)
+                sock = MagicMock()
+                sock.makefile.return_value = stream
+
+                def timeout(_):
+                    if stream.closed:
+                        raise OSError(10038, "socket closed after response body completed")
+
+                sock.settimeout.side_effect = timeout
+                with patch("web_tools._resolve", return_value=[address()]), \
+                        patch("web_tools.socket.socket", return_value=sock):
+                    status, _, received = web._request(web._target("http://example.org/policy"), time.monotonic() + 3)
+                self.assertEqual((status, received), (200, body))
+                self.assertTrue(stream.closed)
+
+    def test_close_delimited_body_is_read_through_eof(self):
+        body = b"subscription terms without content-length"
+        stream = io.BytesIO(b"HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nConnection: close\r\n\r\n" + body)
+        sock = MagicMock()
+        sock.makefile.return_value = stream
+        with patch("web_tools._resolve", return_value=[address()]), \
+                patch("web_tools.socket.socket", return_value=sock):
+            status, _, received = web._request(web._target("http://example.org/policy"), time.monotonic() + 3)
+        self.assertEqual((status, received), (200, body))
+        self.assertTrue(stream.closed)
 
     def test_redirects_to_private_destinations_never_connect(self):
         for destination in ("http://127.0.0.1/", "http://169.254.169.254/", "http://localhost/",

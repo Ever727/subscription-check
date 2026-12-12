@@ -76,7 +76,7 @@ class AcceptanceRunnerTest(unittest.TestCase):
     def test_new_calculation_and_web_modules_invalidate_approved_plan(self):
         plan, _ = build_plan(select_cases(identifiers="01A"))
         original_read = Path.read_bytes
-        for name in ("calculation_tool.py", "web_selection.py"):
+        for name in ("calculation_tool.py", "web_selection.py", "conversation_context.py", "cost_plan.py", "cost_duration.py"):
             with self.subTest(name=name):
                 self.assertIn(name, CODE_FILES)
                 def changed_read(path):
@@ -154,6 +154,7 @@ class AcceptanceRunnerTest(unittest.TestCase):
             # This field would clear months and select model rendering without
             # the runner's explicit compatibility projection.
             step["mock"]["plan"].update(duration_intent="none", stage="pre_subscription", reply_language="en")
+            step["mock"]["calculation"] = {"purpose": "invalid-for-this-fixed-cost-runner"}
         with patch.object(app, "analyze_chat", side_effect=capture_context):
             report = self.run_cases(cases)
         self.assertTrue(report["passed"])

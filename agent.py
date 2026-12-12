@@ -181,7 +181,9 @@ def review_extraction(extracted, materials, *, corroborate=False, diagnostics=No
             supported = {
                 "conditional_price": bool(PRICE_QUALIFIER.search(quote) or PRICE_RANGE.search(quote) or re.search(r"新用户|新客|学生|资格|优惠券|满足.{0,12}条件", quote)),
                 "tiered_pricing": bool(TIERED_PRICING.search(quote)),
-                "extra_fee": not SEPARATE_PRODUCT_BILLING.search(quote) and bool(EXTRA_COST.search(quote) or re.search(r"违约金|手续费|补差价|额外.{0,8}费用", quote)),
+                "extra_fee": not SEPARATE_PRODUCT_BILLING.search(quote) and bool(EXTRA_COST.search(quote) or re.search(
+                    r"违约金|手续费|补差价|额外.{0,8}费用|(?:另收|另计|另算|额外|不含).{0,12}(?:服务费|税费|税)"
+                    r"|(?:服务费|税费).{0,8}(?:另计|另算)|(?:plus|additional|excluding|not including)\s+(?:tax|fees?)", quote, re.I)),
                 "different_plans": bool(re.search(r"不同(?:套餐|渠道|版本)|分别|套餐.{0,25}(?:或|另)|渠道.{0,25}(?:或|另)", quote)),
             }[kind]
             if supported:

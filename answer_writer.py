@@ -11,6 +11,7 @@ import re
 import unicodedata
 
 from model_api import ModelError, records, STRING, structured_json
+from calculation_tool import execute_calculations, validate_advertised_prices, validate_calculation_reply
 from cost_duration import clarification_question
 from task_types import TASK_FIELDS
 
@@ -49,6 +50,10 @@ FORMAT = {
 
 TOOL_FORMAT = deepcopy(FORMAT)
 TOOL_FORMAT["name"] = "subscription_agent_reply"
+TOOL_FORMAT["schema"]["properties"]["paragraphs"] = records({
+    "text": STRING, "citations": {"type": "array", "items": STRING},
+    "kind": {"type": "string", "enum": ["answer", "risk", "comparison"]},
+})
 TOOL_FORMAT["schema"]["properties"]["calculations"] = records({
     "id": STRING, "label": STRING, "expression": STRING, "unit": STRING, "purpose": STRING,
     "inputs": records({"name": STRING, "value": STRING, "unit": STRING, "source_id": STRING, "quote": STRING}),
@@ -60,9 +65,12 @@ TOOL_FORMAT["schema"]["required"].append("calculations")
 # The production planner receives the general policy/evidence instructions.
 MODEL_BASE = "\n".join(line for line in INSTRUCTIONS.splitlines() if not line.startswith((
     "calculation 有结果时", "同一费用计划首次", "calculation_status 为 needs_duration", "calculation_status 为 invalid_plan")))
-MODEL_INSTRUCTIONS = MODEL_BASE.replace(
+MODEL_INSTRUCTIONS = MODEL_BASE.replace("以及 calculation 中程序算出的结果", "以及 tool_results 中核算成功的结果").replace(
     "你是订阅有数的回答编辑。把输入中已核对引用的资料整理成直接、自然、简洁的回答。",
     "你是订阅有数的订阅分析助手。理解用户问题，从已核对引用的资料中选择适用依据，按需调用计算工具，并直接回答。") + """
+每段用 kind 标明用途。answer 是直接回答，risk 是有原文支持、会改变这次决定的风险，comparison 是对同一需求下不同方案的比较。无需凑齐三类。不加小标题，结论直接可读。
+开通前主动核对低价持续多久、续费金额、最低承诺、提前解约和优惠资格。若只想短期使用却仍须付满更长时间，分清首笔实际扣款与最低承诺支出，按条款所述期限另算最低支出，并引用限制原文。没有后续付款义务的证据时不要把全期标价断言为欠款。使用中优先说明下次变化、能否避免及有依据的操作期限。只提示有依据且影响选择的风险，不揣测商家动机。
+比较多方案时对齐使用时长、人数、币种和权益条件。按各自账期分别算这段使用需要实际支付的金额，差额也须交给工具。年付的折合月价不能当作按月实付。写清哪项在什么条件下更省，以及需预付或承诺多久；用户的偏好不明确时不替用户做决定。若条款适用地区或渠道与 scope 不符，不用于该用户的结论。地区未知不得声称已适用于当地。
 由你决定问题需要哪些信息、适用哪种计费方案和是否需要计算。已有资料能回答的部分直接回答，只追问会改变本轮答案的缺项。不要要求填写整套费用字段。
 当前采用模型主导模式。你负责理解语义、判断条款适用性、构建计算方案和解释结果；工具只执行算术与引用检查。旧字段 status/requires_review 不代表普通政策必须由用户逐项确认。旧的固定月费公式不是本次计算依据。
 区分计划使用支出、最低承诺支出、剩余账单、取消费、年付实付与折合月价；不要自动把最低承诺期限当成使用时长。缺退款说明不妨碍计算明确的订阅费，未知的税费或取消费不可按零处理，可以明确范围后给已知部分。
@@ -70,7 +78,8 @@ MODEL_INSTRUCTIONS = MODEL_BASE.replace(
 计算请求每项：id 为 C1、C2…；label 用回答语言写要算什么；purpose 明确结果含义；unit 为 CNY/USD/EUR/GBP 等原币种，或 number/percent；expression 为使用输入变量的加减乘除括号。输入最多20个，name 使用简短英文变量名，value 为十进制字符串，unit 为币种或 count/month/year/percent/number，source_id 使用 evidence 的 id 或 user，quote 原样复制对应证据中的连续原文（user 指当前 question）。每个金额、时长、数量都有来源。可以从“半年”理解出6个月，由你负责语义转换；不要在无金额原文里填金额。
 表达式只允许数字常量0、1、100，其他数值都要命名输入并引用依据；阶段数量可用 total_months - intro_months 等表达式推导。inputs 只列本算式实际使用的变量。expression 必须逐项使用 inputs 的 name，不能把输入数字直接代入表达式。例如原文“每月20元”，用户说“用半年”，有效请求是 expression="price * months"，inputs=[{"name":"price","value":"20","unit":"CNY","source_id":"R1","quote":"每月20元"},{"name":"months","value":"6","unit":"month","source_id":"user","quote":"用半年"}]；expression="20 * 6" 无效，即使数字有来源也不例外。
 不得在expression中执行代码或调用函数。最多6项计算，可用相同原文分别做两种情境。需要比较前序结果时，source_id 可引用本批前面已成功完成的 C 项，value 和 unit 必须等于该结果，quote 可留空（由工具补为真实结果）；不得引用后序、未确认或失败的计算。也可以用完整变量表达式直接计算差额。不同币种分别呈现，不推测汇率。assumptions 用回答语言列出必要假设和计算范围，不包含隐藏思考过程。
-请求工具时 paragraphs=[]、follow_up=""，工具执行后会再给你 tool_results。看到 tool_results 后 calculations 必须为空，只根据成功结果组织最终回答。可引用成功计算的 C id，同时引用必要原条款。失败和 needs_confirmation 不含可用结果，说明所缺项或请核对相应图片/PDF识别，不得绕开工具心算替代。本轮不会自动重试工具。
+请求工具时 paragraphs=[]、follow_up=""，工具会返回 tool_results。通常看到 tool_results 后 calculations 必须为空，只根据成功结果组织最终回答。billing_basis=amortized 的金额只能解释为折合或摊销，不能说实付。
+仅当 repair_allowed=true 且原证据足以纠正错误时，可以更正一次 failed_plans 中的算式或引文。逐项使用原编号，仅返回需要更正的失败项，不能改动成功项。阶段长度算错时，以原文给出的边界或整体时长为输入，把差值直接写入 expression。failed_plans 不是事实来源。确认、补材料或用户选择才能解决的问题直接询问，不能重算。可引用成功计算的 C id，同时引用必要原条款。失败和 needs_confirmation 不含可用结果，说明所缺项或请核对相应图片/PDF识别，不得绕开工具心算替代。
 以前的用户计算条件也是条件而不是服务商政策；新问题或已选定证据优先。图片/PDF提取需确认时先报告已识别价格，不声称用户已确认。
 """
 
@@ -359,7 +368,15 @@ def validate_paragraph(item, registry, language, answer, *, calculation_scope=fr
         raise ValueError("unapplied correction claimed")
     validate_current_entitlement(text, refs, registry, answer)
     validate_calculation_meaning(text, calculation, calculation_scope)
-    return {"text": text, "citations": refs}
+    if answer.get("analysis_mode") == "model":
+        validate_advertised_prices(text, [registry[ref]["source"] for ref in refs])
+    validate_calculation_reply(text, refs, answer.get("calculations", []))
+    paragraph = {"text": text, "citations": refs}
+    if item.get("kind") in ("risk", "comparison"):
+        if not refs:
+            raise ValueError("risk or comparison requires evidence")
+        paragraph["kind"] = item["kind"]
+    return paragraph
 
 
 def validate_reply(payload, registry, language, answer, *, allow_partial=False):
@@ -385,7 +402,7 @@ def validate_reply(payload, registry, language, answer, *, allow_partial=False):
             existing["citations"] = list(dict.fromkeys(existing["citations"] + refs))
             continue
         duplicates[key] = len(paragraphs)
-        paragraphs.append({"text": text, "citations": refs})
+        paragraphs.append(paragraph)
     if not paragraphs:
         raise ReplyValidationError("no_supported_paragraphs", "no supported paragraphs", issues)
     follow_up = payload.get("follow_up", "")
@@ -459,6 +476,58 @@ FALLBACK = {
 }
 
 
+def repairable_plans(plans, results):
+    """Keep each correction tied to a unique failed request, never a pending review."""
+    if not isinstance(plans, list) or len(plans) != len(results) or any(
+            r["status"] == "needs_confirmation" or not re.fullmatch(r"C[1-9][0-9]?", r["id"]) for r in results):
+        return {}
+    if len({r["id"] for r in results}) != len(results):
+        return {}
+    return {r["id"]: plan for r, plan in zip(results, plans) if r["status"] == "error"}
+
+
+def apply_repairs(plans, failed, repairs):
+    if not failed or not isinstance(repairs, list):
+        raise ValueError("additional calculation round not allowed")
+    updates = {}
+    for repair in repairs:
+        ref = repair.get("id") if isinstance(repair, dict) else None
+        if not isinstance(ref, str) or ref not in failed or ref in updates:
+            raise ValueError("unexpected calculation correction")
+        updates[ref] = repair
+    return [updates.get(plan["id"], plan) for plan in plans]
+
+
+def calculation_sources(results):
+    # Only the executed value is monetary evidence. Keep model-written labels
+    # and assumptions out of the registry, including during a correction.
+    sources = {}
+    for result in results:
+        if result["status"] != "complete":
+            continue
+        unit = result["unit"]
+        quote = result["result"] + " " + unit
+        sources[result["id"]] = {
+            "source": {"source": "计算工具", "quote": quote, "scope_quote": "", "requires_review": False,
+                       "method": "计算工具", "input_sources": result.get("source_ids", [])},
+            "fields": ["calculation", "pricing_terms"] if re.fullmatch(r"[A-Z]{3}", unit) else ["calculation"],
+            "values": [quote]}
+    return sources
+
+
+def remember_conditions(context, results):
+    requests = list(context.get("calculation_requests", []))
+    for result in results:
+        if result["status"] != "complete":
+            continue
+        for item in result.get("inputs", []):
+            quote = item.get("quote", "")
+            if (item.get("source_id") == "user" and not re.fullmatch(r"[A-Z]{3}", item.get("unit", ""))
+                    and quote and not money_tokens(quote) and quote not in requests):
+                requests.append(quote)
+    context["calculation_requests"] = requests[-12:]
+
+
 def compose_answer(client, message, answer, context, progress=None):
     language = reply_language(message, context)
     context["reply_language"] = language
@@ -508,6 +577,12 @@ def compose_answer(client, message, answer, context, progress=None):
         if search.get("analysis", {}).get("status") == "error":
             message_text = ("Public pages were retrieved, but the model could not finish analyzing their terms. The source links are preserved in the search process."
                             if english else "已读取公开网页，但模型这次未能完成条款分析。来源链接保留在分析过程中，可以查看原文或稍后重试。")
+        elif search.get("status") == "disabled":
+            message_text = ("This trial works with submitted text only. Paste the relevant terms to continue."
+                            if english else "邀请试用仅分析提供的文字，请粘贴相关条款。")
+        elif search.get("analysis", {}).get("status") == "scope_mismatch":
+            message_text = ("The pages I found did not match the region or purchase channel you specified. Please share the terms shown at checkout if available."
+                            if english else "找到的页面与指定地区或购买渠道不符，暂时无法确认适用条款。可以贴出结算页上的说明继续核对。")
         elif search.get("status") == "complete":
             message_text = ("Public pages were retrieved, but no verified passage answering this question was extracted. You can open the sources or provide the relevant text."
                             if english else "已读取公开网页，但暂未提取出能回答这个问题的条款。可以查看来源，或补充相关原文继续分析。")
@@ -522,52 +597,35 @@ def compose_answer(client, message, answer, context, progress=None):
     try:
         instructions = MODEL_INSTRUCTIONS if model_led else INSTRUCTIONS
         output_format = TOOL_FORMAT if model_led else FORMAT
-        response = client.create(instructions=instructions,
-                                 input=[{"role": "user", "content": [{"type": "input_text", "text": json.dumps(content, ensure_ascii=False)}]}],
-                                 text={"format": output_format}, reasoning={"effort": "low"})
-        payload = structured_json(response)
-        if model_led and isinstance(payload, dict) and payload.get("calculations"):
-            from calculation_tool import execute_calculations
-            if progress:
-                progress("calculating", "正在按条款和你的问题执行计算…")
-            plans = payload["calculations"]
-            results = execute_calculations(plans, registry, message)
-            answer["calculations"] = results
-            for result in results:
-                if result.get("status") != "complete":
-                    continue
-                ref = result["id"]
-                unit = result["unit"]
-                # Only the executed value enters monetary grounding. Labels
-                # and assumptions are model prose, not new price evidence.
-                quote = result["result"] + " " + unit
-                registry[ref] = {"source": {"source": "计算工具", "quote": quote, "scope_quote": "", "requires_review": False,
-                                           "method": "计算工具", "input_sources": result.get("source_ids", [])},
-                                 "fields": ["calculation", "pricing_terms"] if re.fullmatch(r"[A-Z]{3}", unit) else ["calculation"],
-                                 "values": [result["result"] + " " + unit]}
-            requests = list(context.get("calculation_requests", []))
-            for result in results:
-                if result.get("status") != "complete":
-                    continue
-                # Only tool-checked, successfully used non-monetary inputs
-                # become reusable user conditions. Raw failed plans and pending
-                # corrections cannot turn into confirmed historical evidence.
-                for item in result.get("inputs", []):
-                    quote = item.get("quote", "")
-                    if (item.get("source_id") == "user" and not re.fullmatch(r"[A-Z]{3}", item.get("unit", ""))
-                            and quote and not money_tokens(quote) and quote not in requests):
-                        requests.append(quote)
-            context["calculation_requests"] = requests[-12:]
-            content["tool_results"] = results
-            content["evidence"] = [{**entry["source"], "id": ref, "fields": entry["fields"], "values": entry["values"]} for ref, entry in registry.items()]
-            if progress:
-                progress("writing_answer", "正在整理计算结果、适用条件和引用…")
+        def request_reply():
             response = client.create(instructions=instructions,
                                      input=[{"role": "user", "content": [{"type": "input_text", "text": json.dumps(content, ensure_ascii=False)}]}],
-                                     text={"format": TOOL_FORMAT}, reasoning={"effort": "low"})
-            payload = structured_json(response)
-            if isinstance(payload, dict) and payload.get("calculations"):
-                raise ValueError("additional calculation round not allowed")
+                                     text={"format": output_format}, reasoning={"effort": "low"})
+            return structured_json(response)
+
+        payload = request_reply()
+        if model_led and isinstance(payload, dict) and payload.get("calculations"):
+            plans = payload["calculations"]
+            original_evidence = dict(registry)
+            for attempt in range(2):
+                if progress:
+                    progress("calculating", "正在核对修正后的计算…" if attempt else "正在按条款和你的问题执行计算…")
+                results = execute_calculations(plans, original_evidence, message, months=context.get("months"))
+                answer["calculations"] = results
+                answer.setdefault("calculation_attempts", []).append([
+                    {"id": r["id"], "status": r["status"]} for r in results if re.fullmatch(r"C[1-9][0-9]?", r["id"])])
+                registry = {**original_evidence, **calculation_sources(results)}
+                content["evidence"] = [{**entry["source"], "id": ref, "fields": entry["fields"], "values": entry["values"]}
+                                       for ref, entry in registry.items()]
+                failed = repairable_plans(plans, results) if not attempt else {}
+                content.update(tool_results=results, repair_allowed=bool(failed), failed_plans=list(failed.values()))
+                if progress:
+                    progress("writing_answer", "正在核对计算依据…" if failed else "正在整理计算结果和引用…")
+                payload = request_reply()
+                if not isinstance(payload, dict) or not payload.get("calculations"):
+                    break
+                plans = apply_repairs(plans, failed, payload["calculations"])
+            remember_conditions(context, results)
         reply = validate_reply(payload, registry, language, answer, allow_partial=True)
         completed = [item for item in answer.get("calculations", []) if item.get("status") == "complete" and re.fullmatch(r"[A-Z]{3}", item.get("unit", ""))]
         if completed and not any(item["id"] in paragraph["citations"]

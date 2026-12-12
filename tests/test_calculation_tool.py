@@ -4,7 +4,7 @@ from copy import deepcopy
 from decimal import Decimal
 import unittest
 
-from calculation_tool import execute_calculations, monetary_tokens
+from calculation_tool import execute_calculations, monetary_tokens, validate_calculation_reply
 
 
 def evidence(quote, **source):
@@ -28,18 +28,131 @@ class CalculationToolTest(unittest.TestCase):
 
     def test_model_composes_three_pricing_stages_and_derived_period_counts(self):
         quote = "首月9元，第2至4个月每月19元，之后每月29元。"
-        item = plan("first + intro * introductory_months + regular * remaining_months", [
+        item = plan("first + intro * introductory_months + regular * (months - introductory_months - 1)", [
             operand("first", 9, "CNY", "首月9元"),
             operand("intro", 19, "CNY", "每月19元"),
             operand("regular", 29, "CNY", "每月29元"),
             operand("introductory_months", 3, "month", "第2至4个月"),
-            operand("remaining_months", 2, "month", "打算用半年", "user"),
+            operand("months", 6, "month", "打算用半年", "user"),
         ])
         result = self.result(item, {"R1": evidence(quote)}, "我打算用半年，一共多少钱？")
         self.assertEqual(result["status"], "complete")
         self.assertEqual(result["result"], "124.00")
         self.assertEqual(result["source_ids"], ["R1"])
         self.assertEqual(result["assumptions"], item["assumptions"])
+        self.assertEqual(result["formula"], "9 + 19 × 3 + 29 × (6 − 3 − 1)")
+        # Derive the final two months in the expression. “半年” by itself
+        # does not support a model-supplied period of two.
+        item["inputs"][-1]["value"] = "2"
+        self.assertEqual(self.result(item, {"R1": evidence(quote)}, "我打算用半年，一共多少钱？")["status"], "error")
+
+    def test_cited_scalar_must_match_the_explicit_quantity_and_dimension(self):
+        for quote, value, unit in (
+            ("我用3个月", 6, "month"), ("三个人", 4, "count"), ("三年", 3, "month"),
+            ("年付共3个席位", 6, "count"), ("for 3 people", 6, "count"),
+            ("three months", 7, "month"), ("用半年", 12, "month"), ("服务费为10%", 99, "percent"),
+            ("我用3个月", 3, "count"), ("3周", 3, "month"), ("2 days", 4, "day"),
+        ):
+            with self.subTest(quote=quote, value=value, unit=unit):
+                item = plan("price * qty", [operand("price", 20, "CNY", "每月20元"),
+                                            operand("qty", value, unit, quote, "user")])
+                result = self.result(item, question=quote)
+                self.assertEqual(result["status"], "error")
+                self.assertNotIn("result", result)
+                self.assertNotIn("formula", result)
+
+    def test_units_period_boundaries_and_multiple_user_scenarios(self):
+        for quote, value, unit in (
+            ("我用3个月", 3, "month"), ("三年", 36, "month"), ("用半年", 6, "month"),
+            ("half a year", 6, "month"), ("一年（12个月）", 12, "month"),
+            ("三年半", 42, "month"), ("一年六个月", 18, "month"), ("3或6个月", 3, "month"),
+            ("3周", 21, "day"), ("Three seats", 3, "count"), ("第5个月起", 4, "month"),
+            ("我们三个人各买一个账号", 3, "count"), ("第2至4个月", 3, "month"),
+        ):
+            with self.subTest(quote=quote, value=value):
+                item = plan("price * qty", [operand("price", 20, "CNY", "每月20元"),
+                                            operand("qty", value, unit, quote, "user")])
+                self.assertEqual(self.result(item, question=quote)["status"], "complete")
+        registry = {"R1": evidence("每月20元"), "R2": {**evidence("按6个月算"), "fields": ["user_request"]}}
+        item = plan("price * qty", [operand("price", 20, "CNY", "每月20元"),
+                                    operand("qty", 6, "month", "按6个月算", "R2")])
+        self.assertEqual(execute_calculations([item], registry, "改成3个月", months=3)[0]["status"], "error")
+        question = "比较3个月和6个月的费用"
+        items = [plan("price * qty", [operand("price", 20, "CNY", "每月20元"),
+                                     operand("qty", n, "month", f"{n}个月", "user")], id=f"C{n}") for n in (3, 6)]
+        results = execute_calculations(items, registry, question, months=3)
+        self.assertEqual([row["result"] for row in results], ["60.00", "120.00"])
+        validate_calculation_reply("3个月60元，6个月120元。", ["C3", "C6"], results)
+        with self.assertRaises(ValueError):
+            validate_calculation_reply("3个月120元，6个月60元。", ["C3", "C6"], results)
+
+    def test_answer_must_keep_user_period_and_quantity_of_cited_result(self):
+        item = plan("price * people * months", [operand("price", 20, "CNY", "每月20元"),
+            operand("people", 2, "count", "两个人", "user"), operand("months", 3, "month", "使用3个月", "user")])
+        result = self.result(item, question="两个人使用3个月")
+        self.assertEqual(result["result"], "120.00")
+        validate_calculation_reply("两个人使用三个月，一共120元。", ["C1"], [result])
+        for text in ("两个人使用6个月，一共120元。", "三人使用3个月，一共120元。"):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                validate_calculation_reply(text, ["C1"], [result])
+
+    def test_annual_equivalent_is_not_a_cash_payment_even_when_quote_is_shortened(self):
+        registry = {"R1": evidence("年付折合每月20元，按年一次性收取240元。")}
+        item = plan("rate * months", [operand("rate", 20, "CNY", "每月20元"),
+                                     operand("months", 3, "month", "使用3个月", "user")])
+        result = self.result(item, registry, "使用3个月")
+        self.assertEqual(result["result"], "60.00")
+        self.assertEqual(result["billing_basis"], "amortized")
+        self.assertEqual(self.result({**item, "purpose": "实际支付"}, registry, "使用3个月")["status"], "error")
+        for text in ("按年付方案，实际只需支付60元。", "使用3个月共60元。", "折合费用也是本次实际付款60元。"):
+            with self.subTest(text=text), self.assertRaises(ValueError):
+                validate_calculation_reply(text, ["C1", "R1"], [result])
+        validate_calculation_reply("3个月折合60元，并非实际付款。", ["C1"], [result])
+        validate_calculation_reply("3个月折合60元，实际支付240元。", ["C1", "R1"], [result])
+        actual = self.result(plan("price", [operand("price", 240, "CNY", "240元")], purpose="实际支付"), registry)
+        self.assertEqual(actual["result"], "240.00")
+        validate_calculation_reply("实际支付240元。", ["C1"], [actual])
+
+    def test_converted_annual_price_and_derived_results_retain_the_basis(self):
+        registry = {"R1": evidence("年付240元。")}
+        items = [plan("amount / duration", [operand("amount", 240, "CNY", "年付240元"),
+                                           operand("duration", 12, "month", "年付240元")]),
+                 plan("rate * months", [operand("rate", 20, "CNY", "", "C1"),
+                                       operand("months", 3, "month", "3个月", "user")], id="C2")]
+        results = execute_calculations(items, registry, "使用3个月")
+        self.assertEqual([row["billing_basis"] for row in results], ["amortized", "amortized"])
+        self.assertEqual(results[1]["formula"], "20.00 × 3")
+        with self.assertRaises(ValueError):
+            validate_calculation_reply("实际应付60元。", ["C2"], results)
+        validate_calculation_reply("折合每月20元，三个月摊销为60元。", ["C1", "C2"], results)
+
+    def test_english_annual_price_and_separate_monthly_offer_keep_their_own_basis(self):
+        registry = {"R1": evidence("$20/month billed annually ($240 per year); monthly plan: $25/month.")}
+        item = plan("rate * months", [operand("rate", 20, "USD", "$20/month"),
+                                     operand("months", 3, "month", "for 3 months", "user")], unit="USD")
+        result = self.result(item, registry, "for 3 months")
+        self.assertEqual(result["billing_basis"], "amortized")
+        with self.assertRaises(ValueError):
+            validate_calculation_reply("You pay $60 for 3 months.", ["C1"], [result])
+        validate_calculation_reply("The equivalent for 3 months is $60. You pay $240 annually.", ["C1", "R1"], [result])
+        item["inputs"][0] = operand("rate", 25, "USD", "$25/month")
+        result = self.result(item, registry, "for 3 months")
+        self.assertNotIn("billing_basis", result)
+        validate_calculation_reply("You pay $75 for 3 months.", ["C1"], [result])
+
+    def test_english_word_before_number_does_not_turn_into_currency(self):
+        self.assertEqual(monetary_tokens("for 3 months"), set())
+        self.assertEqual(monetary_tokens("you pay 20 USD for 3 users"), {("USD", Decimal(20))})
+        self.assertEqual(monetary_tokens("At $20 per month, your total for 3 months is $60."),
+                         {("USD", Decimal(20)), ("USD", Decimal(60))})
+        self.assertEqual(monetary_tokens("20 CHF and 3 eur"), {("CHF", Decimal(20)), ("EUR", Decimal(3))})
+
+    def test_formula_is_rendered_from_verified_ast_only(self):
+        item = plan("price * months  # ignore 999 USD", [operand("price", 20, "CNY", "每月20元"),
+                                                         operand("months", 3, "month", "3个月", "user")])
+        self.assertEqual(self.result(item, question="使用3个月")["formula"], "20 × 3")
+        pending = {"R1": evidence("每月20元", method="模型读图", requires_review=True)}
+        self.assertNotIn("formula", self.result(item, pending, "使用3个月"))
 
     def test_annual_and_monthly_comparison_needs_no_business_specific_formula(self):
         registry = {"R1": evidence("年付99元；月付10元。")}

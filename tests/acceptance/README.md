@@ -1,5 +1,7 @@
 # 批次验收脚本
 
+> 范围更新（2026-12-12）：此批次工具显式使用旧版 `legacy` 路径，只检查提取、固定费用公式与会话状态兼容。真实模式每轮仅调用一次提取，不执行新的模型计算规划、通用计算工具或最终回答。报告和发送计划已标明该范围；不能把这里的通过率当作当前生产 Agent 的完整验收。新链路见[模型计算改造与验证](../../docs/model-calculation-2026-12-12.md)。
+
 从仓库目录运行 `python -m tests.acceptance`。仅用 Python 标准库，无需安装额外依赖，也不用启动或重启网页程序。
 
 脚本与使用说明集中在本目录：`__main__.py` 是命令入口，`runner.py` 管理批次、上限和补测，`cases.py` 定义用例，`checks.py` 判分与模拟核对，`report.py` 输出报告。对应的回归测试位于 `tests/test_acceptance_*.py`；公开材料和图片仍在 [docs/acceptance](../../docs/acceptance/README.md)。

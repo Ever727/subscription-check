@@ -6,6 +6,7 @@ import unicodedata
 from materials import Material
 from web_evidence import MAX_WEB_CHARS, MAX_WEB_PAGES
 from web_selection import select_evidence
+from web_scope import requested_region
 
 MAX_USER_TURNS = 4
 MAX_USER_CHARS = 12000
@@ -17,7 +18,16 @@ def input_context(previous, data):
     old = previous.get("scope", {})
     changed = any(value and old.get(key) and name(value) != name(old[key])
                   for key, value in data.get("scope", {}).items())
-    return {} if data.get("update_kind") == "new_task" or changed else previous
+    if data.get("update_kind") == "new_task" or changed:
+        return {}
+    explicit = data.get("scope", {})
+    region = requested_region(data.get("message", "") or "", explicit.get("region", ""))
+    new_channel = explicit.get("channel") and not old.get("channel")
+    if previous.get("public_materials") and (new_channel or region and region != old.get("region")):
+        # Match preview and intake. Do not re-send old regional prices in
+        # the summary when the public pages themselves will be excluded.
+        return {"scope": old, "reply_language": previous.get("reply_language", "zh-CN")}
+    return previous
 
 
 def public_materials(context):
@@ -47,7 +57,13 @@ def followup_materials(context, question):
     materials = public_materials(context)
     if not materials:
         return []
-    selected, _ = select_evidence(materials, question, context.get("focus", "overview"))
+    scope = dict(context.get("scope", {}))
+    region = requested_region(question)
+    if region:
+        if scope.get("region") and region != scope["region"]:
+            return []
+        scope["region"] = region
+    selected, _ = select_evidence(materials, question, context.get("focus", "overview"), scope=scope)
     return selected
 
 

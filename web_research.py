@@ -7,6 +7,7 @@ import time
 from urllib.parse import unquote, urljoin, urlsplit
 
 from web_evidence import MAX_WEB_CHARS, MAX_WEB_PAGES, public_links
+from web_scope import FOLLOW_UP_TOPICS
 
 
 MAX_SEARCHES = 4
@@ -111,7 +112,7 @@ def topic_order(focus):
     return list(TOPICS)
 
 
-def run_research(service, channel, *, links, focus, deadline, search, read, progress=None):
+def run_research(service, channel, *, links, focus, deadline, search, read, progress=None, assess=None):
     """Interleave searches and linked-page reads, retaining partial successes."""
     research = {"queries": [], "reads": [], "followed_links": 0, "stop_reason": "finished",
                 "uncovered_topics": [], "limits": {"searches": MAX_SEARCHES, "pages": MAX_WEB_PAGES,
@@ -123,6 +124,8 @@ def run_research(service, channel, *, links, focus, deadline, search, read, prog
     frontier, queued, seen, fingerprints = [], set(), set(), set()
     mentioned, searched_topics = set(), set()
     reads_since_search, total_chars = 0, 0
+    assessed_pages = 0
+    directed = False
     order = topic_order(focus)
     focused = order[:2] if any(word in focus for word in ("退款", "取消", "自动续费", "费用", "计费")) else []
 
@@ -158,7 +161,36 @@ def run_research(service, channel, *, links, focus, deadline, search, read, prog
             research["stop_reason"] = "request_limit"
             break
         count = len(research["queries"])
-        if count < MAX_SEARCHES and (service or domains) and (not frontier or reads_since_search >= 2):
+        # The public extraction can select one missing topic. It only sees
+        # evidence already collected, and cannot replace our query builder.
+        # No useful material yet? Continue the normal bounded discovery loop.
+        pages = result["pages"]
+        decision = None
+        if (assess and not directed and count < MAX_SEARCHES and len(pages) > assessed_pages
+                and (len(pages) >= 3 or not frontier or count >= MAX_SEARCHES - 1)
+                and not any(item["via"] == "provided" for item in frontier)):
+            assessed_pages = len(pages)
+            decision = assess(pages)
+            if decision is not None:
+                topic, source_url = decision
+                if topic not in FOLLOW_UP_TOPICS:
+                    break
+                if time.monotonic() >= deadline:
+                    research["stop_reason"] = "time_limit"
+                    break
+                if source_url:
+                    if source_url not in {page["url"] for page in pages}:
+                        break
+                    domain = domain_of(source_url)
+                else:
+                    domain = "" if service else domains[0]
+                label, keywords = FOLLOW_UP_TOPICS[topic]
+                directed = True
+        if directed and decision is None and (reads_since_search >= 4 or len(pages) >= assessed_pages + 3):
+            break
+        discovery = (not directed and count < MAX_SEARCHES and (service or domains)
+                     and (not frontier or reads_since_search >= 2))
+        if discovery:
             # Start with service discovery if no URL was supplied, then use
             # observed domains. The final query can explore other official hosts.
             broad = bool(service) and (not seeds and count == 0 or count == MAX_SEARCHES - 1)
@@ -171,8 +203,12 @@ def run_research(service, channel, *, links, focus, deadline, search, read, prog
             topic = options[0] if options else order[count % len(order)]
             searched_topics.add(topic)
             keywords = TOPICS[topic][2]
+            label = TOPICS[topic][0]
+        if discovery or decision is not None:
             query = {"query": search_query(service, channel, focus, domain=domain, keywords=keywords),
-                     "domain": domain, "topic": TOPICS[topic][0], "status": "complete", "found": 0}
+                     "domain": domain, "topic": label, "status": "complete", "found": 0}
+            if directed:
+                query["by"] = "model"
             research["queries"].append(query)
             if progress:
                 progress("searching", "正在查找" + query["topic"] + "…")
@@ -184,7 +220,12 @@ def run_research(service, channel, *, links, focus, deadline, search, read, prog
                 candidates = [url for url in candidates if not domain or within_domain(url, domain)]
                 query["found"] = len(candidates)
                 for url in candidates:
-                    enqueue(url, 0, "search", score=20)
+                    if directed and url in queued:
+                        for candidate in frontier:
+                            if candidate["url"] == url:
+                                candidate["score"] = 90
+                    else:
+                        enqueue(url, 0, "search", score=90 if directed else 20)
             except ValueError as error:
                 query.update(status="error", message=str(error))
             continue

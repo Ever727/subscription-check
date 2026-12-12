@@ -403,7 +403,7 @@ def _display_result(page):
     }]}
 
 
-def search_public_web(service, channel, *, links=(), focus="", progress=None):
+def search_public_web(service, channel, *, links=(), focus="", progress=None, assess=None):
     """Follow public links and adapt queries; snippets never become evidence."""
     if any(not isinstance(value, str) or len(value) > limit for value, limit in
            ((service, 80), (channel, 80), (focus, 180))):
@@ -412,6 +412,6 @@ def search_public_web(service, channel, *, links=(), focus="", progress=None):
         raise WebToolError("公开网页链接格式有误。")
     deadline = time.monotonic() + TOTAL_TIMEOUT
     result = run_research(service, channel, links=links, focus=focus, deadline=deadline,
-                          search=_search_candidates, read=read_public_page, progress=progress)
+                          search=_search_candidates, read=read_public_page, progress=progress, assess=assess)
     result["results"] = [_display_result(page) for page in result["pages"]]
     return result

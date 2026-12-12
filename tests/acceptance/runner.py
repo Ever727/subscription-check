@@ -36,7 +36,7 @@ LEGACY_PLAN_FIELDS = ("same_subscription", "months", "duration_quote", "duration
 CODE_FILES = ("app.py", "agent.py", "answer_writer.py", "calculation_tool.py", "chat_agent.py", "conversation_context.py",
               "cost_plan.py", "cost_duration.py", "duration.py", "exit_task.py", "materials.py",
               "model_api.py", "model_profiles.py", "subscription.py", "task_types.py", "sessions.py", "conversations.py",
-              "web_tools.py", "web_research.py", "web_selection.py", "web_evidence.py", "evidence_scope.py", "analysis_jobs.py", "tests/__init__.py")
+              "web_scope.py", "web_tools.py", "web_research.py", "web_selection.py", "web_evidence.py", "evidence_scope.py", "analysis_jobs.py", "tests/__init__.py")
 
 
 def digest(data):

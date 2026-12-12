@@ -12,13 +12,15 @@ from cost_duration import resolve_duration
 from exit_task import PAGE_OBSERVATIONS, historical_observation, identify, unique, review_observations, render_context, summary_for_model, explain_search_outcome
 from materials import prepare_turn, word_text
 from model_api import ModelError, ResponsesClient, extract_with_model, plan_turn, search_public_terms
-from web_evidence import public_links, web_materials
-from web_selection import select_evidence
+from web_evidence import URL_PATTERN, public_links, web_materials
+from web_selection import MAX_ANALYSIS_CHARS, MAX_ANALYSIS_PAGES, select_evidence
+from web_scope import FOLLOW_UP_TOPICS, REGIONS, mismatch_reason, requested_region
+from web_tools import search_public_web
 from task_types import STAGES, PUBLIC_OBSERVATIONS
 from cost_plan import prepare_plan
 from conversation_context import input_context, followup_materials, remember_public_materials, remember_user_messages
 
-CHANNELS = ("官网", "App Store", "安卓应用内", "微信", "支付宝")
+CHANNELS = ("官网", "App Store", "Google Play", "安卓应用内", "微信", "支付宝")
 FOCUS = {
     "overview": "价格、续费和退出条件",
     "cost": "订阅费用和计费周期",
@@ -29,7 +31,7 @@ FOCUS = {
 OFFLINE_REQUEST = re.compile(r"(?:不要|别|无需|不用|不必|不需要|禁止)\s*(?:(?:再|去|额外|进行|使用)\s*)*(?:联网|上网|访问网络|网络搜索|搜索|浏览网页)|(?:只|仅)(?:看|用|分析|根据).{0,16}(?:材料|已有内容|提供的内容)|(?:do not|don't)\s+(?:search|browse|go online)", re.I)
 SEARCH_REQUEST = re.compile(r"^(?:请|麻烦|可以|能不能|能否)?\s*(?:(?:帮|替)我)?\s*(?:联网|上网|在网上)?\s*(?:搜索|搜一下|搜一搜|搜|查询|查一下|查一查|查找|查|找一下|找找)\s*")
 QUERY_TOPIC = re.compile(r"(?:的)?(?:取消|退订|退款|退费|续费|自动续费|会员协议|订阅协议|服务协议|价格|费用|条款|权益|扣费|计费|最低期限|优惠|能否|是否|怎么|如何|什么时候)")
-PRIVATE_QUERY = re.compile(r"账号|帐号|订单|手机号码|手机号|身份证|密码|密钥|api.?key|\d{6,}|[a-z0-9_-]{24,}", re.I)
+PRIVATE_QUERY = re.compile(r"账号|帐号|订单|手机号码|手机号|身份证|密码|密钥|备注|邮箱|验证码|电话|地址|api.?key|password|account|token|order.?id|secret|\d{6,}|[a-z0-9_-]{24,}", re.I)
 GENERIC_TARGETS = {"", "吗", "一下", "一下吗", "会员", "订阅", "这个", "这个会员", "这项订阅", "这个订阅", "这个服务", "该服务", "它"}
 
 
@@ -44,8 +46,11 @@ def requested_search(message):
     match = SEARCH_REQUEST.match(first)
     if not match or OFFLINE_REQUEST.search(message):
         return False, ""
-    target = QUERY_TOPIC.split(first[match.end():], maxsplit=1)[0].strip(" 的，,：:？?。")
+    phrase = re.split(r"[,，：:]", first[match.end():], maxsplit=1)[0]
+    target = QUERY_TOPIC.split(phrase, maxsplit=1)[0].strip(" 的，,：:？?。")
     target = re.sub(r"^(?:我的|我在用的|我使用的)", "", target).strip()
+    if requested_region(target) or target in CHANNELS:
+        return True, ""  # A billing location or store alone is not a service name.
     return True, public_service(target, message)
 
 
@@ -59,12 +64,20 @@ class AnalyzedTurn:
 
 
 def public_service(name, message):
-    if isinstance(name, str):
-        name = name.strip()
-        if (re.fullmatch(r"[\w .+&·（）()\-]{1,48}", name) and any(c.isalpha() for c in name)
-                and normalized_name(name) not in GENERIC_TARGETS and not PRIVATE_QUERY.search(name)
-                and normalized_name(name) in normalized_name(message)):
-            return name
+    if not isinstance(name, str):
+        return ""
+    name = name.strip()
+    request = SEARCH_REQUEST.match(name)
+    if (not re.fullmatch(r"[\w .+&·（）()\-]{1,48}", name) or not any(c.isalpha() for c in name)
+            or normalized_name(name) in GENERIC_TARGETS or PRIVATE_QUERY.search(name)
+            or (request and len(request[0].strip()) > 1) or re.search(r"^(?:please |search |look up |find |忽略|执行|请将)", name, re.I)):
+        return ""
+    # A model copying just the value after "订单号" or from a URL would
+    # otherwise pass an ordinary substring check. Ground the name in public
+    # text, ignoring private fields through the end of their clause.
+    parts = re.split(r"[。！？；，,;\n]", URL_PATTERN.sub("", message))
+    if any(normalized_name(name) in normalized_name(PRIVATE_QUERY.split(part, 1)[0]) for part in parts):
+        return name
     return ""
 
 
@@ -92,44 +105,111 @@ def conversation_stage(plan, active, kind, observations):
 
 def look_up(client, web_client, links, scope, focus, turn, search_tool=None, progress=None, question="",
             calculation_context=None, *, model_led=False):
-    query = {"links": links, "focus": FOCUS[focus]}
+    region = scope.get("region")
+    query = {"links": links, "focus": FOCUS[focus] + (" " + REGIONS[region][0] if region in REGIONS else "")}
     if search_tool is not None and progress:
         query["progress"] = progress
-    result = (search_tool(scope["service"], scope["channel"], **query) if search_tool is not None
-              else search_public_terms(web_client, scope["service"], scope["channel"], **query))
+    extraction_scope = {
+        "服务": scope["service"], "渠道": scope["channel"], "套餐": scope["plan"],
+        "指定网页": links, "重点": FOCUS[focus], "用户问题": question,
+        "当前有效上下文": calculation_context or {},
+    }
+    if region:
+        extraction_scope["订阅地区"] = region
+    first = {}
+    findings, cautions, actions = [], [], []
+
+    def extract(selected, *, assess_gaps=False, gap=""):
+        if progress:
+            progress("checking_sources", f"正在分析 {len(selected)} 页相关条款…")
+        prompt = {**extraction_scope, "本轮补查重点": gap} if gap else extraction_scope
+        try:
+            evidence = extract_with_model(client, selected, prompt, assess_gaps=assess_gaps)
+        except ModelError:
+            return None
+        # Validate each model response exclusively against the pages in that call.
+        facts, risks = review_extraction(evidence, selected, scope=scope)
+        entries = evidence.get("observations", [])
+        entries = [item for item in entries[:20] if isinstance(item, dict)
+                   and item.get("field") in PUBLIC_OBSERVATIONS] if isinstance(entries, list) else []
+        steps = review_observations({**evidence, "observations": entries}, selected, [], model_led=model_led)
+        for _, _, source in steps:
+            source["requires_review"] = True
+        findings.extend(facts)
+        cautions.extend(risks)
+        actions.extend(steps)
+        return evidence
+
+    def assess(pages):
+        raw = web_materials({"status": "complete", "pages": pages}, turn)
+        selected, analysis = select_evidence(raw, question, focus, links, scope=scope,
+                                             max_pages=MAX_ANALYSIS_PAGES - 1, max_chars=6000)
+        if not selected:
+            return None  # Continue discovery; these pages cannot be cited.
+        evidence = extract(selected, assess_gaps=True)
+        first.update(analysis=analysis, evidence=evidence, raw_count=len(raw), selected=selected)
+        request = (evidence or {}).get("follow_up")
+        if not isinstance(request, dict):
+            return "", ""
+        topic, source = request.get("topic"), request.get("source_id")
+        urls = {m.id: m.url for m in selected}
+        if (not isinstance(topic, str) or topic not in FOLLOW_UP_TOPICS
+                or not isinstance(source, str) or source and source not in urls):
+            return "", ""
+        analysis["follow_up"] = {"topic": topic, "source_id": source, "status": "no_new_evidence"}
+        return topic, urls.get(source, "")
+
+    if model_led and search_tool is search_public_web:
+        query["assess"] = assess
+    service = public_service(scope["service"], scope["service"])
+    channel = scope["channel"] if scope["channel"] in CHANNELS else ""
+    if not service and not links:
+        return {"status": "needs_query", "message": "请只提供服务的公开名称或链接。"}, [], [], [], None
+    result = (search_tool(service, channel, **query) if search_tool is not None
+              else search_public_terms(web_client, service, channel, **query))
     if links and result["status"] != "complete":
         result["message"] = "这次没读到可引用的公开条款。可以直接发页面文字、截图或协议。"
     materials = web_materials(result, turn)
     if not materials:
         return result, [], [], [], None
-    materials, analysis = select_evidence(materials, question, focus, links)
+    if first:
+        analysis, evidence, selected = first["analysis"], first["evidence"], first["selected"]
+        follow = analysis.get("follow_up")
+        if follow:
+            checks = [q for q in result["research"]["queries"] if q.get("by") == "model"]
+            if not checks:
+                follow["status"] = "time_limit"
+            elif checks[0]["status"] == "error":
+                follow["status"] = "search_error"
+            additional, more = select_evidence(
+                materials[first["raw_count"]:], question, focus, links, scope=scope, prior=selected,
+                max_pages=MAX_ANALYSIS_PAGES - len(selected), max_chars=MAX_ANALYSIS_CHARS - analysis["input_chars"])
+            for key in ("retrieved_pages", "selected_pages", "input_chars", "scope_mismatches", "sources", "omitted"):
+                analysis[key] += more[key]
+            analysis["excerpted"] |= more["excerpted"]
+            if additional:
+                supplement = extract(additional, gap=FOLLOW_UP_TOPICS[follow["topic"]][0])
+                follow["status"] = "complete" if supplement is not None else "analysis_error"
+                if supplement is None:
+                    result["note"] = "补查页面未能完成分析，已保留首轮结果。"
+    else:
+        selected, analysis = select_evidence(materials, question, focus, links, scope=scope)
+        if not selected:
+            analysis["status"] = "scope_mismatch" if analysis["scope_mismatches"] else "no_relevant_terms"
+            result["analysis"] = analysis
+            return result, [], [], [], None
+        evidence = extract(selected)
     result["analysis"] = analysis
-    if progress:
-        progress("checking_sources", f"已读取 {analysis['retrieved_pages']} 页，正在分析其中 {len(materials)} 页的相关条款…")
-    try:
-        extraction = extract_with_model(client, materials, {
-            "服务": scope["service"], "渠道": scope["channel"], "套餐": scope["plan"],
-            "指定网页": links, "重点": FOCUS[focus], "用户问题": question,
-            "当前有效上下文": calculation_context or {},
-        })
-        findings, cautions = review_extraction(extraction, materials, scope=scope)
-        # Public instructions can support a suggested path, never this user's account state.
-        entries = extraction.get("observations", [])
-        entries = [item for item in entries[:20] if isinstance(item, dict) and item.get("field") in PUBLIC_OBSERVATIONS] if isinstance(entries, list) else []
-        actions = review_observations({"observations": entries[:20], "cautions": extraction.get("cautions", []),
-                                       "findings": extraction.get("findings", [])}, materials, [], model_led=model_led)
-        for _, _, evidence in actions:
-            evidence["requires_review"] = True
-    except ModelError:
+    if evidence is None:
         analysis["status"] = "error"
         result["note"] = "已读取公开网页，但本次模型未完成条款分析。来源已保留，可以打开原文或稍后重试。"
         return result, [], [], [], None
     analysis["status"] = "complete" if findings or cautions or actions else "no_relevant_terms"
-    return result, findings, cautions, actions, (extraction, materials)
+    return result, findings, cautions, actions, (evidence, selected)
 
 
 def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None, *, previous=None, prepared_content=None,
-                 web_search=None, progress=None):
+                 web_search=None, progress=None, allow_web=True):
     if data.get("consent") is not True:
         raise ValueError("请先预览并确认要发送给模型的材料。")
     previous = previous or {}
@@ -178,14 +258,33 @@ def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None, 
              "channel": explicit.get("channel", "").strip() or identified["channel"],
              "plan": explicit.get("plan", "").strip()}
     old_scope = previous.get("scope", {"service": previous.get("service", ""), "channel": previous.get("channel", "")})
+    region = requested_region(message, explicit.get("region", "").strip())
+    # New models distinguish the user's intended region from pasted terms.
+    # Older profiles can still use an unambiguous region in the question.
+    if (not explicit.get("region") and "region" in plan and region != plan["region"]
+            and not previous.get("public_materials")):
+        region = ""
+    if region or old_scope.get("region"):
+        named["region"] = region
     changed = any(value and old_scope.get(key) and normalized_name(value) != normalized_name(old_scope[key]) for key, value in named.items())
+    newly_scoped = previous.get("public_materials") and any(
+        named.get(key) and not old_scope.get(key) for key in ("region", "channel"))
+    if newly_scoped or changed:
+        changed = True
+        # Retain the target of "what about Hong Kong?" without carrying over
+        # prices, links or account conclusions from another region or store.
+        if kind != "new_task" and (region or named["channel"]) and not named["service"]:
+            named["service"] = old_scope.get("service", "")
+            named["channel"] = named["channel"] or old_scope.get("channel", "")
+            if old_scope.get("region") and not region:
+                named["region"] = old_scope["region"]
     model_new_task = plan.get("same_subscription") is False
     active = previous if previous and kind != "new_task" and not changed and not model_new_task else {}
     scope = {key: value or active.get("scope", old_scope if active else {}).get(key, "") for key, value in named.items()}
     # Model-detected task changes must also exclude old public sources from
     # validation, even if the intake saw them while deciding task continuity.
     if active:
-        materials += cached_materials
+        materials += [m for m in cached_materials if not mismatch_reason(m.url, m.label, scope, m.content)]
     diagnostics = []
     current, cautions = review_extraction(intake, materials, corroborate=True, diagnostics=diagnostics, scope=scope)
     model_led = data.get("analysis_mode") == "model" or (data.get("analysis_mode") != "legacy" and "duration_intent" in plan)
@@ -210,7 +309,9 @@ def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None, 
         links = active.get("web_links", [])[:3]
     should_browse = plan.get("allow_web") is not False and not OFFLINE_REQUEST.search(message)
     search = None
-    if should_browse and (links or (search_requested and scope["service"])):
+    if not allow_web and should_browse and (saw_link or links or search_requested):
+        search = {"status": "disabled", "message": "邀请试用仅分析提供的文字，请粘贴相关条款。"}
+    elif should_browse and (links or (search_requested and scope["service"])):
         try:
             web_client = None if web_search is not None else client if web_client_factory is None else web_client_factory(client)
             if progress:
@@ -256,7 +357,9 @@ def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None, 
         "reply_language": plan.get("reply_language") or active.get("reply_language", "zh-CN"),
         "has_search": search is not None,
         "web_links": links or active.get("web_links", []),
-        "public_materials": remember_public_materials(active, web_materials(search, turn) if search else []),
+        "public_materials": remember_public_materials(active, [
+            m for m in web_materials(search, turn) if not mismatch_reason(m.url, m.label, scope, m.content)
+        ] if search else []),
         "user_messages": remember_user_messages(active, message, turn, kind),
         "findings": unique(active.get("findings", []) + current),
         "observations": unique(active.get("observations", []) + observations),
@@ -290,5 +393,5 @@ def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None, 
         answer["search"] = search
         explain_search_outcome(answer)
     if changed or kind == "new_task" or (previous and model_new_task):
-        answer["scope_notice"] = "已按新的服务、渠道或套餐建立任务，未沿用上一项订阅的依据。"
+        answer["scope_notice"] = "已按新的服务、地区、渠道或套餐建立任务，未沿用上一项订阅的依据。"
     return AnalyzedTurn(message, attachments, answer, context, pending)

@@ -7,6 +7,7 @@ from evidence_scope import annotate_scope, surrounding_quote, source_quote
 
 from materials import FILE_TYPES, MAX_FILES, MAX_FILE_SIZE, MAX_MESSAGE_CHARS, MAX_TOTAL_SIZE
 from model_api import CAUTIONS
+from web_scope import REGIONS
 from subscription import FIELDS, PRICE_QUALIFIER, EXTRA_COST, TIERED_PRICING, extract, read_clauses
 
 
@@ -24,6 +25,7 @@ def capabilities():
         "max_file_bytes": MAX_FILE_SIZE,
         "max_total_bytes": MAX_TOTAL_SIZE,
         "max_message_chars": MAX_MESSAGE_CHARS,
+        "regions": {code: item[0].split()[0] for code, item in REGIONS.items()},
     }
 
 

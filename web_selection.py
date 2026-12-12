@@ -9,6 +9,8 @@ from dataclasses import replace
 import re
 from urllib.parse import urlsplit
 
+from web_scope import mismatch_reason, url_region
+
 
 MAX_ANALYSIS_CHARS = 9000
 MAX_PAGE_CHARS = 3000
@@ -43,7 +45,9 @@ def article_key(material):
     return material.url
 
 
-def select_evidence(materials, question, focus="overview", links=()):
+def select_evidence(materials, question, focus="overview", links=(), *, scope=None,
+                    max_pages=MAX_ANALYSIS_PAGES, max_chars=MAX_ANALYSIS_CHARS, prior=()):
+    scope = scope or {}
     explicit = [key for key, pattern in TOPICS.items() if re.search(pattern, question, re.I)]
     defaults = {"cost": ["price", "renewal"], "renewal": ["renewal", "price"],
                 "cancel": ["cancel", "renewal"], "refund": ["refund", "cancel"]}
@@ -59,15 +63,25 @@ def select_evidence(materials, question, focus="overview", links=()):
         for pattern in SPECIAL:
             if re.search(pattern, material.label, re.I) and not re.search(pattern, question, re.I):
                 value -= 35
+        if scope.get("region") and url_region(material.url) == scope["region"]:
+            value += 50
         if material.url in links:
             value += 100
         # A small language preference breaks ties between article translations.
         value += 2 if bool(re.search(r"[\u3400-\u9fff]", material.label)) == chinese else 0
         return value
 
-    selected, skipped, seen, texts = [], [], set(), set()
-    remaining = MAX_ANALYSIS_CHARS
+    selected, skipped = [], []
+    seen = {article_key(item) for item in prior}
+    texts = {"".join(item.content.split()) for item in prior}
+    remaining = max_chars
+    mismatches = 0
     for material in sorted(materials, key=page_score, reverse=True):
+        reason = mismatch_reason(material.url, material.label, scope, material.content)
+        if reason:
+            skipped.append({"url": material.url, "reason": reason})
+            mismatches += 1
+            continue
         if (len(materials) > 1 and "/collections/" in material.url and material.url not in links):
             skipped.append({"url": material.url, "reason": "navigation_index"})
             continue
@@ -79,7 +93,7 @@ def select_evidence(materials, question, focus="overview", links=()):
         if key in seen or normalized in texts:
             skipped.append({"url": material.url, "reason": "duplicate_article"})
             continue
-        if len(selected) >= MAX_ANALYSIS_PAGES or remaining < 600:
+        if len(selected) >= max_pages or remaining < 600:
             skipped.append({"url": material.url, "reason": "analysis_budget"})
             continue
         seen.add(key)
@@ -88,7 +102,8 @@ def select_evidence(materials, question, focus="overview", links=()):
         selected.append(replace(material, content=text))
         remaining -= len(text)
     return selected, {"status": "pending", "retrieved_pages": len(materials),
-                      "selected_pages": len(selected), "input_chars": MAX_ANALYSIS_CHARS - remaining,
+                      "selected_pages": len(selected), "input_chars": max_chars - remaining,
+                      "scope_mismatches": mismatches,
                       "sources": [{"url": m.url, "source_id": m.id, "chars": len(m.content)} for m in selected],
                       "omitted": skipped, "excerpted": any(len(m.content) != len(next(x.content for x in materials if x.id == m.id)) for m in selected)}
 

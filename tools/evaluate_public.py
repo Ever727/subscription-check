@@ -2,7 +2,8 @@
 
 Source JSON files must contain url, captured_at and text. Full source snapshots,
 prompts and responses stay in myworkspace; no keys or personal data are exported.
-Freezing is offline. --run explicitly starts at most 20 calls, without retries.
+Freezing and --summarize are offline. --run explicitly starts at most four
+Agent calls and one baseline call per case, without automatic retries.
 """
 
 import argparse
@@ -17,12 +18,17 @@ import time
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT))
+from answer_writer import compose_answer
 from chat_agent import analyze_chat
 from materials import prepare_turn
 from model_api import connect, output_text_parts, turn_content
 from model_profiles import ProfileStore
 
 
+PLAN_VERSION = 2
+SCOPE = "model_full_reply_fixed_materials"
+MODES = ("agent", "baseline")
+CALLS_PER_CASE = {"agent": 4, "baseline": 1}
 CASES = [
     ("AD01", "adobe", "我还没开通 Adobe，年度按月付和无需年约的月度计划一样吗？想知道提前取消的差别。", "区分年约按月付与无年约月付；保留直接购买、14 天后和可能产生取消费的条件。"),
     ("AD02", "adobe", "我在 Adobe 官网买的年度按月收费计划已超过首次购买 14 天，现在取消有什么费用和权益影响？", "可能收取剩余合约应付金额的 50%；本月计费期结束；不编造当前金额或退款到账。"),
@@ -56,11 +62,18 @@ def code_digest():
                   {"tools/evaluate_public.py": sha256(Path(__file__).read_bytes()).hexdigest()})
 
 
+def limits(count):
+    return {"calls_per_case": dict(CALLS_PER_CASE), "max_calls": count * sum(CALLS_PER_CASE.values()),
+            "max_total_tokens": 150000, "timeout_seconds": 85, "retries": 0}
+
+
 def freeze(directory, model_id):
+    if any((directory / name).exists() for name in ("started.json", "report.json", "review.json", "summary.json")):
+        raise ValueError("该目录已有验收记录，请使用新目录保留原始批次。")
     profile = ProfileStore(ROOT / "private-data/model-profiles.json").read()[0][model_id]
     sources = {}
     for name in sorted({c[1] for c in CASES}):
-        page = json.loads((directory / (name + ".json")).read_text())
+        page = json.loads((directory / (name + ".json")).read_text(encoding="utf-8"))
         text = page["text"]
         if name == "spotify":
             text = text[text.index("How to cancel Premium plans"):].split("Related Articles")[0].strip()
@@ -70,87 +83,203 @@ def freeze(directory, model_id):
             raise ValueError("来源正文不完整或过长：" + name)
         sources[name] = {"url": page["url"], "captured_at": page["captured_at"], "text": text,
                          "sha256": sha256(text.encode()).hexdigest(), "retrieval": page.get("retrieval", "production page reader")}
-    plan = {"created_at": datetime.now(timezone.utc).isoformat(), "sources": sources,
+    plan = {"version": PLAN_VERSION, "scope": SCOPE, "analysis_mode": "model",
+            "created_at": datetime.now(timezone.utc).isoformat(), "sources": sources,
             "cases": [dict(zip(("id", "source", "question", "manual_criteria"), c)) for c in CASES],
             "profile": asdict(profile), "baseline_prompt": BASELINE, "code_digest": code_digest(),
-            "limits": {"max_calls": 20, "max_total_tokens": 150000, "timeout_seconds": 85, "retries": 0},
-            "scope": "10 new public-text scenarios from 4 pages; paired one-turn material analysis, no live web comparison"}
+            "limits": limits(len(CASES))}
     plan["digest"] = digest(plan)
     write(directory / "plan.json", plan)
-    print("已冻结 10 个场景；尚未调用模型。", flush=True)
+    print(f"已冻结 {len(CASES)} 个公开材料场景。尚未调用模型。执行上限 {plan['limits']['max_calls']} 次。", flush=True)
+    return plan
+
+
+def load_plan(directory):
+    plan = json.loads((directory / "plan.json").read_text(encoding="utf-8"))
+    if (plan.get("version") != PLAN_VERSION or plan.get("scope") != SCOPE or plan.get("analysis_mode") != "model"
+            or not plan.get("cases") or plan.get("limits") != limits(len(plan["cases"]))
+            or plan.get("digest") != digest({k: v for k, v in plan.items() if k != "digest"})):
+        raise ValueError("旧版计划、调用上限或材料不匹配，请在新目录重新冻结。")
+    return plan
+
+
+class BudgetExceeded(RuntimeError):
+    pass
+
+
+def total_tokens(calls):
+    total = 0
+    for call in calls:
+        usage = call.get("usage", {})
+        # Some compatible endpoints report only the input and output counts.
+        total += usage.get("total_tokens",
+                           usage.get("input_tokens", usage.get("prompt_tokens", 0))
+                           + usage.get("output_tokens", usage.get("completion_tokens", 0)))
+    return total
+
+
+def visible_text(result):
+    return "".join(part["text"] for part in output_text_parts(result)).strip()
+
+
+class Metered:
+    def __init__(self, connection, case_id, mode, report, save):
+        self.report, self.mode, self.save = report, mode, save
+        self.label = case_id + ":" + mode
+        self.client = connect(connection)
+        self.client.timeout = report["limits"]["timeout_seconds"]
+
+    def create(self, **options):
+        calls, budget = self.report["calls"], self.report["limits"]
+        if (len(calls) >= budget["max_calls"] or total_tokens(calls) >= budget["max_total_tokens"]
+                or sum(call["label"] == self.label for call in calls) >= budget["calls_per_case"][self.mode]):
+            raise BudgetExceeded("达到本组调用上限或本批用量停止阈值。")
+        call = {"label": self.label, "status": "started", "request": options}
+        calls.append(call)
+        self.save()
+        start = time.monotonic()
+        try:
+            result = self.client.create(**options)
+            # Responses can include provider-only reasoning and transport fields.
+            # Keep only the output text actually available to the application.
+            call.update(status="responded", output_text=visible_text(result))
+            return result
+        except Exception as error:
+            call.update(status="error", error_type=type(error).__name__)
+            raise
+        finally:
+            usage = self.client.last_usage or {}
+            call.update(seconds=round(time.monotonic() - start, 3),
+                        usage={key: value for key, value in usage.items() if type(value) is int and value >= 0})
+            self.save()
+
+
+def no_web(*args, **kwargs):
+    raise RuntimeError("固定材料对照禁止搜索")
+
+
+def evaluate(mode, client, payload, content, baseline_prompt):
+    if mode == "agent":
+        result = analyze_chat(payload, lambda: client, prepared_content=content, web_search=no_web)
+        reply = compose_answer(client, result.message, result.answer, result.context)
+        paragraphs = [p["text"] for p in reply["paragraphs"]]
+        visible = "\n\n".join(paragraphs + ([reply["follow_up"]] if reply.get("follow_up") else []))
+        return {"status": reply["status"], "visible_answer": visible, "answer": result.answer}
+    result = client.create(instructions=baseline_prompt, input=[{"role": "user", "content": content}])
+    text = visible_text(result)
+    return {"status": "complete" if text else "unavailable", "visible_answer": text, "answer": text}
 
 
 def run(directory):
-    plan = json.loads((directory / "plan.json").read_text())
-    if plan["digest"] != digest({k: v for k, v in plan.items() if k != "digest"}) or plan["code_digest"] != code_digest():
-        raise ValueError("计划或程序已更改，请重新冻结材料。")
+    plan = load_plan(directory)
+    if plan["code_digest"] != code_digest():
+        raise ValueError("程序已更改，请重新冻结材料。")
     connection = ProfileStore(ROOT / "private-data/model-profiles.json").resolve(plan["profile"]["id"])
     if asdict(connection.profile) != plan["profile"]:
         raise ValueError("模型参数已变化，请重新冻结。")
     # A batch cannot silently repeat failed or completed paid requests.
-    with (directory / "started.json").open("x") as claim:
+    with (directory / "started.json").open("x", encoding="utf-8") as claim:
         json.dump({"plan": plan["digest"], "started_at": datetime.now(timezone.utc).isoformat()}, claim)
-    report = {"plan_digest": plan["digest"], "profile": plan["profile"], "calls": [], "cases": [], "manual_review": "pending"}
+    records = [{**case, **{mode: {"status": "not_started"} for mode in MODES}} for case in plan["cases"]]
+    report = {"version": PLAN_VERSION, "scope": SCOPE, "plan_digest": plan["digest"], "profile": plan["profile"],
+              "limits": plan["limits"], "calls": [], "cases": records, "manual_review": "pending"}
+
     def save():
         write(directory / "report.json", report)
-    class Metered:
-        def __init__(self, label):
-            self.client = connect(connection)
-            self.label = label
-        def create(self, **options):
-            total = sum(c.get("usage", {}).get("total_tokens", 0) for c in report["calls"])
-            if len(report["calls"]) >= plan["limits"]["max_calls"] or total >= plan["limits"]["max_total_tokens"]:
-                raise RuntimeError("本批调用或用量达到停止阈值。")
-            call = {"label": self.label, "status": "started", "request": options}
-            report["calls"].append(call); save()
-            start = time.monotonic()
+
+    save()
+    for record in records:
+        print("正在验证 " + record["id"], flush=True)
+        text = plan["sources"][record["source"]]["text"]
+        payload = {"message": "不要联网。\n" + record["question"], "consent": True, "analysis_mode": "model",
+                   "attachments": [{"name": record["source"] + "-official-terms.txt",
+                                    "data": base64.b64encode(text.encode()).decode()}]}
+        _, materials, _ = prepare_turn(payload, 1)
+        content = turn_content(materials, {})
+        for mode in MODES:
+            start, before = time.monotonic(), len(report["calls"])
+            record[mode] = {"status": "running"}
             try:
-                result = self.client.create(**options)
-                call.update(status="responded", response=result)
-                return result
+                client = Metered(connection, record["id"], mode, report, save)
+                record[mode] = evaluate(mode, client, payload, content, plan["baseline_prompt"])
+            except BudgetExceeded:
+                record[mode] = {"status": "budget_exhausted"}
             except Exception as error:
-                call.update(status="error", error=str(error))
-                raise
-            finally:
-                call.update(seconds=round(time.monotonic() - start, 2), usage=self.client.last_usage)
-                save()
-    for case in plan["cases"]:
-        print("正在验证 " + case["id"], flush=True)
-        text = plan["sources"][case["source"]]["text"]
-        payload = {"message": "不要联网。\n" + case["question"], "consent": True,
-                   "attachments": [{"name": case["source"] + "-official-terms.txt", "data": base64.b64encode(text.encode()).decode()}]}
-        record = {"id": case["id"], "question": case["question"], "manual_criteria": case["manual_criteria"]}
-        report["cases"].append(record)
-        for mode in ("agent", "baseline"):
-            client = Metered(case["id"] + ":" + mode)
-            try:
-                if mode == "agent":
-                    result = analyze_chat(payload, lambda: client,
-                        web_search=lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("固定材料对照禁止搜索")))
-                    record[mode] = {"status": "complete", "answer": result.answer, "context": result.context}
-                else:
-                    _, materials, _ = prepare_turn(payload, 1)
-                    result = client.create(instructions=plan["baseline_prompt"], input=[{"role": "user", "content": turn_content(materials, {})}])
-                    record[mode] = {"status": "complete", "answer": "".join(p["text"] for p in output_text_parts(result))}
-            except Exception as error:
-                record[mode] = {"status": "error", "error": str(error)}
+                # Never retain raw exception strings that may include credentials.
+                record[mode] = {"status": "error", "error_type": type(error).__name__}
+            calls = report["calls"][before:]
+            record[mode].update(call_count=len(calls), seconds=round(time.monotonic() - start, 3),
+                                reported_tokens=total_tokens(calls))
             save()
-        print(case["id"], record["agent"]["status"], record["baseline"]["status"], flush=True)
-    print("批次完成；结果需依据预先记录的标准复核，不自动宣称正确率。", flush=True)
+        print(record["id"], record["agent"]["status"], record["baseline"]["status"], flush=True)
+    review = {"plan_digest": plan["digest"], "report_digest": digest(report),
+              "instructions": "对照 plan.json 原文和每题标准，复核 report.json 的 visible_answer 与可见引用。逐组填 pass 或 fail，未评分留空。未完成或错误不能记为通过。",
+              "cases": {case["id"]: {"agent": "", "baseline": "", "notes": ""} for case in records}}
+    write(directory / "review.json", review)
+    summarize(directory)
+    print("批次已结束。请在 review.json 逐题复核后运行 --summarize。", flush=True)
+    return report
+
+
+def summarize(directory):
+    """Score all frozen cases, including failed, skipped and ungraded attempts."""
+    plan = load_plan(directory)
+    report = json.loads((directory / "report.json").read_text(encoding="utf-8"))
+    review = json.loads((directory / "review.json").read_text(encoding="utf-8"))
+    identifiers = [case["id"] for case in plan["cases"]]
+    if (report.get("plan_digest") != plan["digest"] or review.get("plan_digest") != plan["digest"]
+            or review.get("report_digest") != digest(report)
+            or [case["id"] for case in report["cases"]] != identifiers
+            or set(review["cases"]) != set(identifiers)):
+        raise ValueError("复核表、原始报告和冻结计划不匹配。")
+    summary = {"plan_digest": plan["digest"], "scope": SCOPE, "denominator": len(identifiers),
+               "metric": "通过数为经人工复核通过的题数，分母为全部冻结题数。未完成、失败及未评均不计为通过。"}
+    for mode in MODES:
+        counts = {"passed": 0, "failed": 0, "ungraded": 0, "not_answered": 0, "statuses": {},
+                  "call_count": 0, "reported_tokens": 0, "seconds": 0}
+        for case in report["cases"]:
+            item = case[mode]
+            status = item["status"]
+            counts["statuses"][status] = counts["statuses"].get(status, 0) + 1
+            for key in ("call_count", "reported_tokens", "seconds"):
+                counts[key] += item.get(key, 0)
+            verdict = review["cases"][case["id"]][mode]
+            if verdict not in ("pass", "fail", "", None):
+                raise ValueError("评分只接受 pass、fail 或空值。")
+            if status not in ("complete", "partial") or not item.get("visible_answer", "").strip():
+                if verdict == "pass":
+                    raise ValueError(f"{case['id']} {mode} 未产生可评分回答，不能标记通过。")
+                counts["not_answered"] += 1
+            elif verdict == "pass":
+                counts["passed"] += 1
+            elif verdict == "fail":
+                counts["failed"] += 1
+            else:
+                counts["ungraded"] += 1
+        counts["seconds"] = round(counts["seconds"], 3)
+        counts["pass_rate"] = None if counts["ungraded"] else counts["passed"] / len(identifiers)
+        summary[mode] = counts
+    write(directory / "summary.json", summary)
+    for mode in MODES:
+        group = summary[mode]
+        print(f"{mode} 人工通过 {group['passed']}/{len(identifiers)}，未评分 {group['ungraded']}，未完成 {group['not_answered']}，调用 {group['call_count']} 次。")
+    return summary
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
-    parser.add_argument("--model-id")
-    parser.add_argument("--run", action="store_true")
+    operation = parser.add_mutually_exclusive_group(required=True)
+    operation.add_argument("--model-id", help="冻结公开材料，不调用模型")
+    operation.add_argument("--run", action="store_true", help="按已冻结计划执行真实模型请求")
+    operation.add_argument("--summarize", action="store_true", help="离线汇总人工复核表")
     args = parser.parse_args()
     if args.run:
         run(args.directory)
-    elif args.model_id:
-        freeze(args.directory, args.model_id)
+    elif args.summarize:
+        summarize(args.directory)
     else:
-        parser.error("冻结需要 --model-id；执行已有计划使用 --run。")
+        freeze(args.directory, args.model_id)
 
 
 if __name__ == "__main__":

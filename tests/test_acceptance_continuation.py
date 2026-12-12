@@ -10,7 +10,7 @@ from unittest.mock import patch
 
 from tests.acceptance.cases import select_cases
 from tests.acceptance.checks import review_decisions
-from tests.acceptance.runner import FixedClient, images_for, load_prefix, prepare_continuation, run_batch, validate_plan
+from tests.acceptance.runner import EVALUATION_SCOPE, FixedClient, images_for, load_prefix, prepare_continuation, run_batch, validate_plan
 from model_profiles import read_profile
 
 
@@ -21,7 +21,10 @@ class SequenceClient(FixedClient):
 
     def create(self, **options):
         self.count += 1
-        self.response = next(self.responses)
+        self.response = deepcopy(next(self.responses))
+        # New providers return current schema fields; live legacy extraction
+        # must still match the old fields retained in continuation caches.
+        self.response["plan"].update(duration_intent="none", stage="pre_subscription", reply_language="en")
         self.last_usage = {"prompt_tokens": 1, "completion_tokens": 1, "total_tokens": 2}
         self.last_response_meta = {"finish_reason": "stop", "content_state": "text"}
         return super().create(**options)
@@ -62,6 +65,8 @@ class ContinuationTest(unittest.TestCase):
         self.assertEqual(plan["planned_replay_turns"], 2)
         self.assertEqual(plan["planned_api_calls"], 1)
         self.assertEqual(plan["limits"]["max_calls"], 1)
+        self.assertEqual(plan["evaluation_scope"], EVALUATION_SCOPE)
+        self.assertEqual(plan["analysis_mode"], "legacy")
         preflight = json.loads((self.root / "plan/preflight/report.json").read_text(encoding="utf-8"))
         self.assertEqual(preflight["calls"], [])
         self.assertFalse(preflight["passed"])  # A ready preview is not a completed acceptance case.
@@ -149,7 +154,23 @@ class ContinuationTest(unittest.TestCase):
         source["mode"] = "live"
         source["cases"][0]["turns"][1]["number"] = 3
         self.source.write_text(json.dumps(source), encoding="utf-8")
-        with self.assertRaises(ValueError):
+        with self.assertRaisesRegex(ValueError, "轮次不连续"):
+            load_prefix(self.source, self.cases[0])
+
+    def test_old_legacy_report_can_be_replayed_but_model_reports_cannot(self):
+        source = json.loads(self.source_bytes)
+        source["evaluation_scope"] = "evidence_extraction_and_state"
+        source.pop("analysis_mode")
+        self.source.write_text(json.dumps(source), encoding="utf-8")
+        self.assertEqual(len(load_prefix(self.source, self.cases[0])["prefix"]), 2)
+        source["analysis_mode"] = "model"
+        self.source.write_text(json.dumps(source), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "不是旧提取"):
+            load_prefix(self.source, self.cases[0])
+        source["analysis_mode"] = "legacy"
+        source["evaluation_scope"] = "model_calculation"
+        self.source.write_text(json.dumps(source), encoding="utf-8")
+        with self.assertRaisesRegex(ValueError, "不是旧提取"):
             load_prefix(self.source, self.cases[0])
 
 

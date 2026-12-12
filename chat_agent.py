@@ -87,7 +87,7 @@ def conversation_stage(plan, active, kind, observations):
     return "unknown"
 
 
-def look_up(client, web_client, links, scope, focus, turn, search_tool=None, progress=None, question=""):
+def look_up(client, web_client, links, scope, focus, turn, search_tool=None, progress=None, question="", *, model_led=False):
     query = {"links": links, "focus": FOCUS[focus]}
     if search_tool is not None and progress:
         query["progress"] = progress
@@ -112,7 +112,7 @@ def look_up(client, web_client, links, scope, focus, turn, search_tool=None, pro
         entries = extraction.get("observations", [])
         entries = [item for item in entries[:20] if isinstance(item, dict) and item.get("field") in PUBLIC_OBSERVATIONS] if isinstance(entries, list) else []
         actions = review_observations({"observations": entries[:20], "cautions": extraction.get("cautions", []),
-                                       "findings": extraction.get("findings", [])}, materials, [])
+                                       "findings": extraction.get("findings", [])}, materials, [], model_led=model_led)
         for _, _, evidence in actions:
             evidence["requires_review"] = True
     except ModelError:
@@ -156,6 +156,11 @@ def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None, 
     if progress:
         progress("checking_materials", "正在核对材料中的条件与来源…")
     plan = intake["plan"]
+    if data.get("analysis_mode") == "model":
+        # Production cannot silently fall back to the fixed-fee engine when a
+        # compatible provider omits a new schema field. The writer can still
+        # interpret the original question and request the generic calculator.
+        plan.setdefault("duration_intent", "none")
     explicit_search, requested_service = requested_search(message)
     identified = {"service": public_service(plan.get("service"), message) or requested_service,
                   "channel": plan.get("channel") if plan.get("channel") in CHANNELS else ""}
@@ -172,7 +177,8 @@ def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None, 
     scope = {key: value or active.get("scope", old_scope if active else {}).get(key, "") for key, value in named.items()}
     diagnostics = []
     current, cautions = review_extraction(intake, materials, corroborate=True, diagnostics=diagnostics, scope=scope)
-    observations = review_observations(intake, materials, diagnostics)
+    model_led = "duration_intent" in plan
+    observations = review_observations(intake, materials, diagnostics, model_led=model_led)
     focus = plan.get("focus")
     focus = focus if isinstance(focus, str) and focus in FOCUS else "overview"
     links, saw_link = public_links(message)
@@ -187,7 +193,7 @@ def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None, 
             if progress:
                 progress("routing", "查询对象：" + (scope["service"] or "提供的公开链接"))
                 progress("searching", "正在查找相关订阅条款…")
-            search, more_findings, more_cautions, web_actions = look_up(client, web_client, links, scope, focus, turn, web_search, progress, message)
+            search, more_findings, more_cautions, web_actions = look_up(client, web_client, links, scope, focus, turn, web_search, progress, message, model_led=model_led)
             current += more_findings
             cautions += more_cautions
             observations += web_actions
@@ -213,6 +219,7 @@ def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None, 
                                           previous_conflict=active.get("duration_conflict", False), diagnostics=diagnostics)
     context = {
         "version": 2, "task_id": active.get("task_id") or uuid4().hex,
+        "analysis_mode": "model" if model_led else "legacy",
         "turn": turn, "months": months, "duration_conflict": duration_conflict,
         "service": scope["service"], "channel": scope["channel"], "scope": scope,
         "focus": focus, "stage": conversation_stage(plan, active, kind, observations), "update_kind": kind,
@@ -224,6 +231,7 @@ def analyze_chat(data, client_factory=ResponsesClient, web_client_factory=None, 
         "cautions": list(risks.values()), "audit": active.get("audit", []),
         "result_turn": turn if kind == "result" else active.get("result_turn"),
         "diagnostics": diagnostics,
+        "calculation_requests": active.get("calculation_requests", []),
     }
     for field, _, evidence in context["observations"]:
         historical = field in PAGE_OBSERVATIONS and evidence.get("turn", 0) < (context.get("result_turn") or 0)

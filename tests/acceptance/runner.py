@@ -1,4 +1,8 @@
-"""Isolated batch driver using the production preview/chat/confirm handlers."""
+"""Legacy extraction/fixed-cost regression through isolated application handlers.
+
+This runner deliberately disables the answer writer and does not exercise the
+production model-planned calculation flow. Live mode measures extraction only.
+"""
 import base64
 from copy import deepcopy
 from dataclasses import asdict
@@ -14,6 +18,7 @@ from unittest.mock import patch
 from uuid import uuid4
 
 import app
+import chat_agent
 from tests.acceptance.cases import select_cases
 from tests.acceptance.checks import evaluate, model_findings, review_decisions
 from tests.acceptance.report import atomic, write_plan_html, write_report
@@ -26,9 +31,11 @@ ROOT = Path(__file__).resolve().parents[2]
 OUTPUT = ROOT / "myworkspace" / "acceptance"
 IMAGE_ROOT = ROOT / "docs" / "acceptance" / "images"
 VERSION = 1
-CODE_FILES = ("app.py", "agent.py", "answer_writer.py", "chat_agent.py", "duration.py", "exit_task.py", "materials.py",
+EVALUATION_SCOPE = "legacy_extraction_fixed_cost_and_state"
+LEGACY_PLAN_FIELDS = ("same_subscription", "months", "duration_quote", "duration_explicit", "focus", "service", "channel")
+CODE_FILES = ("app.py", "agent.py", "answer_writer.py", "calculation_tool.py", "chat_agent.py", "duration.py", "exit_task.py", "materials.py",
               "model_api.py", "model_profiles.py", "subscription.py", "task_types.py", "sessions.py", "conversations.py",
-              "web_tools.py", "web_research.py", "web_evidence.py", "evidence_scope.py", "analysis_jobs.py", "tests/__init__.py")
+              "web_tools.py", "web_research.py", "web_selection.py", "web_evidence.py", "evidence_scope.py", "analysis_jobs.py", "tests/__init__.py")
 
 
 def digest(data):
@@ -82,7 +89,7 @@ def build_plan(cases, *, base_url="https://api.deepseek.com", model="deepseek-fl
     plan = {"version": VERSION, "batch_id": uuid4().hex, "created_at": now(), "profile": asdict(profile), "code_digest": code_digest(),
             "definitions_digest": digest(cases), "cases": material_manifest(cases, images), "planned_turns": turns,
             "planned_api_calls": api_calls, "planned_replay_turns": replay_count,
-            "evaluation_scope": "evidence_extraction_and_state",
+            "evaluation_scope": EVALUATION_SCOPE, "analysis_mode": "legacy",
             "limits": {"max_calls": max_calls, "max_total_tokens": max_total_tokens, "timeout_seconds": timeout,
                        "retries": 0}, "data_kind": "public_synthetic_only"}
     if continuation:
@@ -102,6 +109,8 @@ def validate_plan(plan, approval):
     unsigned = {k: v for k, v in plan.items() if k != "approval"}
     if not approval or approval != plan.get("approval") or digest(unsigned) != approval:
         raise ValueError("批次确认标识不匹配或计划被修改；不会调用模型。")
+    if plan.get("evaluation_scope") != EVALUATION_SCOPE or plan.get("analysis_mode") != "legacy":
+        raise ValueError("本工具只支持旧提取、固定费用及状态的兼容验收；不支持新模型计算验收。请重新生成计划。")
     cases = select_cases(identifiers=[c["id"] for c in plan["cases"]])
     images = images_for(cases)
     if plan["code_digest"] != code_digest() or plan["definitions_digest"] != digest(cases):
@@ -145,6 +154,11 @@ def load_prefix(path, case):
     data = json.loads(raw)
     if data.get("version") != VERSION or data.get("mode") != "live":
         raise ValueError("补测只能从真实 API 批次报告开始；模拟结果不能冒充真实历史。")
+    scope = data.get("evaluation_scope")
+    legacy = (scope == EVALUATION_SCOPE and data.get("analysis_mode") == "legacy")
+    historical = (scope == "evidence_extraction_and_state" and data.get("analysis_mode") in (None, "legacy"))
+    if not (legacy or historical):
+        raise ValueError("历史报告不是旧提取与固定费用验收；不能复用为本工具的兼容补测。")
     selected = [c for c in data.get("cases", []) if c.get("id") == case["id"]]
     if len(selected) != 1 or selected[0].get("planned_turns") != len(case["steps"]):
         raise ValueError("历史报告中没有匹配的多轮用例。")
@@ -237,8 +251,8 @@ def public_extraction(response):
         return {}
     result = {"plan": {}}
     if isinstance(value.get("plan"), dict):
-        result["plan"] = {k: v[:500] if isinstance(v, str) else v for k, v in value["plan"].items() if k in (
-            "same_subscription", "months", "duration_quote", "duration_explicit", "focus", "service", "channel") and isinstance(v, (str, bool, int, type(None)))}
+        result["plan"] = {k: v[:500] if isinstance(v, str) else v for k, v in value["plan"].items()
+                          if k in LEGACY_PLAN_FIELDS and isinstance(v, (str, bool, int, type(None)))}
     for key in ("findings", "observations", "cautions"):
         result[key] = [{k: v[:500] for k, v in entry.items() if k in (
             "field", "value", "quote", "source_id", "location", "kind") and isinstance(v, str)}
@@ -364,7 +378,7 @@ def run_batch(cases, images, profile, directory, *, mode="offline", key="", limi
     limits = limits or {"max_calls": sum(len(c["steps"]) for c in cases), "max_total_tokens": 100000, "timeout_seconds": 85}
     report = {"version": VERSION, "mode": mode, "started_at": now(), "status": "running", "code_digest": code_digest(),
               "profile": asdict(profile), "planned_turns": sum(len(c["steps"]) for c in cases),
-              "evaluation_scope": "evidence_extraction_and_state",
+              "evaluation_scope": EVALUATION_SCOPE, "analysis_mode": "legacy",
               "max_calls": limits["max_calls"], "max_total_tokens": limits["max_total_tokens"],
               "unit_tests": unit_tests, "calls": [], "cases": [
                   {"id": c["id"], "title": c["title"], "frozen": c["frozen"], "planned_turns": len(c["steps"]),
@@ -383,6 +397,22 @@ def run_batch(cases, images, profile, directory, *, mode="offline", key="", limi
         inner = connect(connection) if live else FixedClient()
     inner.timeout = limits["timeout_seconds"]
     measured = MeasuredClient(inner, report, checkpoint, live=live)
+    original_analyze = app.analyze_chat
+    original_plan_turn = chat_agent.plan_turn
+
+    def legacy_analyze(data, *args, **kwargs):
+        # Local to this regression process: the production handler remains model-only.
+        return original_analyze({**data, "analysis_mode": "legacy"}, *args, **kwargs)
+
+    def legacy_plan_turn(*args, **kwargs):
+        # A current provider follows TURN_FORMAT and may return duration_intent,
+        # which otherwise enables model mode independently of analysis_mode.
+        # Use exactly the old plan fields retained by the replay record so live
+        # extraction and its later cached replay exercise the same legacy path.
+        intake = deepcopy(original_plan_turn(*args, **kwargs))
+        intake["plan"] = {k: v for k, v in intake["plan"].items() if k in LEGACY_PLAN_FIELDS}
+        return intake
+
     # No normal app process, config, history, or entered key is read or modified.
     with tempfile.TemporaryDirectory(prefix="subscription-batch-") as temporary:
         history = ConversationStore(Path(temporary) / "history.sqlite3")
@@ -390,6 +420,8 @@ def run_batch(cases, images, profile, directory, *, mode="offline", key="", limi
         sessions = Sessions(history)
         network_guard = patch.object(socket.socket, "connect", side_effect=AssertionError("offline network denied"))
         with patch.multiple(app, HISTORY=history, SESSIONS=sessions, PROFILES=Profiles(connection)), \
+                patch.object(app, "analyze_chat", side_effect=legacy_analyze), \
+                patch.object(chat_agent, "plan_turn", side_effect=legacy_plan_turn), \
                 patch.object(app, "compose_answer", return_value=None), \
                 patch.object(app, "connect", return_value=measured), \
                 patch.object(app, "search_public_web", side_effect=ModelError("此材料验收批次不包含公开网页查询。")):

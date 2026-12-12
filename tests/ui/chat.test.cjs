@@ -474,6 +474,118 @@ test('written markup remains plain text and a failed editor preserves references
   assert.equal(h.q('.answer-written').textContent.includes(fixture.evidence.quote), false);
 });
 
+function calculationFixture() {
+  const fixture = writtenFixture();
+  const source = { ...fixture.evidence, id: 'price-source', quote: '首月9元，第2至4个月每月19元，此后每月29元。',
+    scope_quote: '', requires_review: false, method: '公开网页摘录' };
+  const calculation = { id: 'C1', label: '半年使用费用', expression: 'first + promotional * intro_months + renewal * regular_months',
+    formula: '9 + 19 × 3 + 29 × 2', result: '124.00', unit: 'CNY', purpose: 'planned_cost',
+    assumptions: ['使用六个月，价格在测算期间不变。'], source_ids: ['R1'], status: 'complete' };
+  fixture.data.analysis_mode = 'model';
+  fixture.data.duration_explicit = true;
+  fixture.data.presentation = { focus: 'cost' };
+  fixture.data.calculations = [calculation];
+  fixture.data.reply = { status: 'complete', language: 'zh-CN', follow_up: '', sources: {
+    R1: source,
+    C1: { source: '计算工具', source_id: 'C1', quote: '9 + 19 × 3 + 29 × 2 = 124.00 CNY', method: '计算工具', requires_review: false },
+  }, paragraphs: [{ text: '按这些阶段价格，使用半年共124.00元。', citations: ['C1'] }] };
+  return { ...fixture, source, calculation };
+}
+
+test('model calculation restores public formula and assumptions inside the existing evidence panel', async t => {
+  const fixture = calculationFixture();
+  const h = await boot(t, { restore: true, saved: [{ ...savedTurn, answer: fixture.data }] });
+  await waitFor(() => h.q('.calculation-evidence'));
+  assert.equal(h.q('.answer-written').querySelectorAll('.answer-paragraph').length, 1);
+  assert.equal(h.q('.answer-written .calculation-evidence'), null);
+  assert.doesNotMatch(h.q('.answer-written').textContent, /first|promotional|regular_months/);
+  assert.equal(h.q('.calculation-evidence').closest('details'), h.q('.answer-evidence'));
+  assert.equal(h.q('.answer-evidence').open, false);
+  assert.equal(h.q('.answer-evidence details'), null);
+  assert.match(h.q('.calculation-formula').textContent, /9 \+ 19 × 3 \+ 29 × 2 = 124\.00 人民币元/);
+  assert.match(h.q('.calculation-assumptions').textContent, /使用六个月/);
+  assert.match(h.q('.evidence-list').textContent, /首月9元/);
+  h.q('.calculation-record .reference-link').click();
+  assert.equal(h.q('.answer-evidence').open, true);
+  assert.equal(h.state.starts, 0);
+});
+
+test('model calculations do not reopen the legacy cost checklist', async t => {
+  const fixture = calculationFixture();
+  fixture.data.reviews = [{ evidence_id: 'price-source', field: 'cycle', label: '周期', evidence: { ...fixture.source, requires_review: true } }];
+  fixture.data.cautions = [{ id: 'phase-risk', message: '分阶段价格', affects: ['cost'], evidence: fixture.source }];
+  const h = await boot(t, { restore: true, saved: [{ ...savedTurn, answer: fixture.data }] });
+  await waitFor(() => h.q('.answer-written'));
+  assert.equal(h.q('.review-section'), null);
+});
+
+test('model calculation failures and pending confirmations never display a tentative result or the legacy estimate', async t => {
+  const fixture = calculationFixture();
+  fixture.data.reply.status = 'partial';
+  fixture.data.reply.paragraphs = [{ text: '需要补充或确认材料后再计算。', citations: [] }];
+  fixture.data.reply.sources = {};
+  fixture.data.estimate = { amount: '999.00 元', months: 6, notes: [], formula: '旧公式', extra_period: null };
+  fixture.data.calculations = [
+    { ...fixture.calculation, label: '未完成的计算', status: 'error', result: '888.00', expression: '888', error: 'untrusted 888', source_ids: [] },
+    { ...fixture.calculation, label: '需确认的计算', status: 'needs_confirmation', result: '777.00', expression: '777', source_ids: [] },
+  ];
+  const h = await boot(t, { restore: true, saved: [{ ...savedTurn, answer: fixture.data }] });
+  await waitFor(() => h.q('.calculation-evidence'));
+  assert.doesNotMatch(h.q('.assistant-body').textContent, /999|888|777|旧公式|untrusted/);
+  assert.equal(h.q('.calculation-formula'), null);
+  assert.equal(h.q('.estimate'), null);
+  assert.match(h.q('.calculation-evidence').textContent, /本次计算未完成/);
+  assert.match(h.q('.calculation-evidence').textContent, /确认相关识别结果/);
+  assert.equal(h.q('.answer-evidence .evidence-section').hidden, true);
+});
+
+test('pending model calculation exposes only related image and PDF evidence confirmations', async t => {
+  const fixture = calculationFixture();
+  const imageSource = { ...fixture.source, id: 'image-price', source_id: 'F1', method: '模型读图', requires_review: true };
+  const pdfSource = { ...fixture.source, id: 'pdf-policy', source_id: 'F2', method: '模型读文档', requires_review: true, quote: '每年预付99元。' };
+  fixture.data.reply.sources = { R1: imageSource, R2: pdfSource, R3: fixture.source };
+  fixture.data.reply.paragraphs = [{ text: '确认图片和文件中的价格后即可计算。', citations: ['R1', 'R2'] }];
+  fixture.data.calculations = [{ ...fixture.calculation, status: 'needs_confirmation', source_ids: ['R1', 'R2', 'R3'] }];
+  fixture.data.reviews = [
+    { evidence_id: 'image-price', field: 'pricing_terms', label: '图片价格', evidence: imageSource },
+    { evidence_id: 'pdf-policy', field: 'policy_terms', label: '文件计费条款', evidence: pdfSource },
+    { evidence_id: 'unrelated-image', field: 'minimum', label: '无关图片', evidence: { ...imageSource, id: 'unrelated-image', quote: '另一份无关材料' } },
+    { evidence_id: 'price-source', field: 'cycle', label: '网页周期', evidence: { ...fixture.source, requires_review: true } },
+  ];
+  const h = await boot(t, { restore: true, saved: [{ ...savedTurn, answer: fixture.data }] });
+  await waitFor(() => h.q('.review-section'));
+  assert.equal(h.q('.review-section').querySelectorAll('button').length, 2);
+  assert.match(h.q('.review-section').textContent, /图片价格/);
+  assert.match(h.q('.review-section').textContent, /文件计费条款/);
+  assert.doesNotMatch(h.q('.review-section').textContent, /无关图片|网页周期/);
+  assert.equal(h.q('.review-section').closest('details'), null);
+  h.q('.review-section button').click();
+  await waitFor(() => h.state.confirmations.length === 1 && !h.q('.review-section button'));
+  assert.equal(h.state.confirmations[0].decisions[0].evidence_id, 'image-price');
+});
+
+test('model-led answers retain genuine conflict and correction choices', async t => {
+  const fixture = calculationFixture();
+  fixture.data.reviews = [
+    { evidence_id: 'conflict', field: 'renewal_price', label: '价格冲突', replace: true, evidence: fixture.source },
+    { evidence_id: 'correction', field: 'minimum', label: '用户更正', evidence: { ...fixture.source, provenance: 'user_correction' } },
+  ];
+  const h = await boot(t, { restore: true, saved: [{ ...savedTurn, answer: fixture.data }] });
+  await waitFor(() => h.q('.review-section'));
+  assert.equal(h.q('.review-section').querySelectorAll('button').length, 2);
+  assert.match(h.q('.review-section').textContent, /选用这条依据/);
+  assert.match(h.q('.review-section').textContent, /用户更正/);
+});
+
+test('legacy written answers still expose their previously computed estimate on editor failure', async t => {
+  const fixture = writtenFixture();
+  fixture.data.reply.status = 'unavailable';
+  fixture.data.estimate = { amount: '51.00 元', months: 3, notes: [], formula: '1 + 2 × 25', extra_period: null };
+  const h = await boot(t, { restore: true, saved: [{ ...savedTurn, answer: fixture.data }] });
+  await waitFor(() => h.q('.estimate'));
+  assert.match(h.q('.estimate').textContent, /51\.00 元/);
+});
+
 if (process.env.SUBSCRIPTION_WRITTEN_SAMPLE) {
   test('saved real GPT policy reply keeps its price, Chinese prose and citations on restore', async t => {
     const sample = JSON.parse(fs.readFileSync(process.env.SUBSCRIPTION_WRITTEN_SAMPLE, 'utf8'));
@@ -489,6 +601,82 @@ if (process.env.SUBSCRIPTION_WRITTEN_SAMPLE) {
     }
     assert.equal(h.state.starts, 0);
   });
+}
+
+// Optional local model-run artifacts: a JSON array of paths, or objects with
+// { file, absentAmounts: ["180"] } for scenario-specific negative expectations.
+// These replay the saved HTTP result in memory; no model or history API is used.
+if (process.env.SUBSCRIPTION_CALCULATION_SAMPLES) {
+  const samples = JSON.parse(process.env.SUBSCRIPTION_CALCULATION_SAMPLES);
+  assert.ok(Array.isArray(samples), 'SUBSCRIPTION_CALCULATION_SAMPLES must be a JSON array');
+  for (const entry of samples) {
+    const specification = typeof entry === 'string' ? { file: entry } : entry;
+    test('saved model calculations restore their reply and evidence: ' + path.basename(specification.file), async t => {
+      const sample = JSON.parse(fs.readFileSync(specification.file, 'utf8'));
+      const result = sample.job.result;
+      const data = result.answer;
+      const restoredTurn = sample.restored.turns.find(turn => turn.number === result.number);
+      assert.deepEqual(restoredTurn.answer, data, 'the saved turn retains the actual model result');
+      assert.equal(data.analysis_mode, 'model');
+      assert.ok(data.calculations.some(calculation => calculation.status === 'complete'));
+      const h = await boot(t, { restore: true, saved: sample.restored.turns });
+      await waitFor(() => h.q('.calculation-evidence'), 'restored calculation evidence');
+      const main = h.q('.answer-written');
+      const details = h.q('.answer-evidence');
+      const paragraphs = [...main.querySelectorAll('.answer-paragraph')];
+      assert.equal(main.closest('details'), null);
+      assert.equal(details.open, false);
+      assert.equal(h.q('.assistant-body details details'), null);
+      assert.equal(h.q('.answer-written .calculation-evidence'), null);
+      assert.equal(h.q('.calculation-evidence').closest('details'), details);
+      assert.equal(h.q('.estimate'), null, 'model results never acquire a legacy estimate block');
+      assert.equal(h.q('.review-section'), null, 'ordinary model calculations need no extra confirmation');
+      assert.equal(paragraphs.length, data.reply.paragraphs.length);
+      assert.equal(new Set(paragraphs.map(paragraph => paragraph.textContent)).size, paragraphs.length);
+      const assertCitations = (node, references) => {
+        const targets = [...node.querySelectorAll('.reference-link')]
+          .map(link => h.window.document.getElementById(link.hash.slice(1)));
+        assert.ok(targets.every(target => target && details.contains(target)), 'citations open evidence in this answer');
+        for (const reference of references || []) {
+          const source = data.reply.sources[reference];
+          assert.ok(source, 'the referenced original or calculation exists: ' + reference);
+          assert.ok(targets.some(target => target.textContent.includes(source.quote)), 'the citation retains its original quote: ' + reference);
+        }
+      };
+      data.reply.paragraphs.forEach((paragraph, index) => {
+        assert.equal(paragraphs[index].firstChild.textContent, paragraph.text);
+        assertCitations(paragraphs[index], paragraph.citations);
+      });
+      const records = [...h.window.document.querySelectorAll('.calculation-record')];
+      assert.equal(records.length, data.calculations.length);
+      data.calculations.forEach((calculation, index) => {
+        const record = records[index];
+        if (calculation.status === 'complete') {
+          const amount = calculation.result.replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '');
+          assert.ok(main.textContent.includes(amount), 'the successful amount is visible without opening details');
+          assert.ok(record.querySelector('.calculation-formula').textContent.includes(calculation.result));
+          assert.ok(record.querySelector('.calculation-formula').textContent.includes(calculation.formula || calculation.expression));
+          for (const assumption of calculation.assumptions || []) {
+            assert.ok(record.querySelector('.calculation-assumptions').textContent.includes(assumption));
+          }
+          // Calculation inputs cite the original R sources; the prose may cite C results.
+          assertCitations(record, calculation.source_ids);
+        } else {
+          assert.equal(record.querySelector('.calculation-formula'), null, 'an unsuccessful operation has no displayed amount');
+          assert.equal(data.reply.sources[calculation.id], undefined, 'failed tool output cannot become a factual citation');
+          assert.ok(data.reply.paragraphs.every(paragraph => !(paragraph.citations || []).includes(calculation.id)));
+        }
+      });
+      for (const amount of specification.absentAmounts || []) {
+        assert.equal(h.q('.assistant-body').textContent.includes(amount), false, 'no uncomputed amount appears: ' + amount);
+      }
+      h.q('.calculation-record .reference-link').click();
+      assert.equal(details.open, true);
+      assert.equal(h.state.starts, 0);
+      assert.equal(h.state.previews.length, 0);
+      assert.equal(h.state.confirmations.length, 0);
+    });
+  }
 }
 
 if (process.env.SUBSCRIPTION_REPLY_SAMPLE) {

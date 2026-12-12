@@ -1,13 +1,14 @@
 """Write a readable reply from checked evidence, without inventing source links.
 
-Extraction and arithmetic remain independent. This final call uses the same
-approved model and only the question, checked evidence and calculation result.
+The approved model chooses applicable evidence and arithmetic. A bounded tool
+checks cited inputs and executes expressions before the model writes its reply.
 """
 
 from copy import deepcopy
 from decimal import Decimal
 import json
 import re
+import unicodedata
 
 from model_api import ModelError, records, STRING, structured_json
 
@@ -38,21 +39,48 @@ FORMAT = {
     }, "required": ["paragraphs", "follow_up"], "additionalProperties": False},
 }
 
+TOOL_FORMAT = deepcopy(FORMAT)
+TOOL_FORMAT["name"] = "subscription_agent_reply"
+TOOL_FORMAT["schema"]["properties"]["calculations"] = records({
+    "id": STRING, "label": STRING, "expression": STRING, "unit": STRING, "purpose": STRING,
+    "inputs": records({"name": STRING, "value": STRING, "unit": STRING, "source_id": STRING, "quote": STRING}),
+    "assumptions": {"type": "array", "items": STRING},
+})
+TOOL_FORMAT["schema"]["required"].append("calculations")
+
+MODEL_INSTRUCTIONS = INSTRUCTIONS.replace(
+    "你是订阅有数的回答编辑。把输入中已核对引用的资料整理成直接、自然、简洁的回答。",
+    "你是订阅有数的订阅分析助手。理解用户问题，从已核对引用的资料中选择适用依据，按需调用计算工具，并直接回答。"
+).replace(
+    "calculation 有结果时，优先准确说明金额和测算时长，并保留其假设；这是从首期开始的示例，不是未付余额。calculation 为 null 时不得自行计算总额，只报告有依据的标价。对费用测算确实缺少的条件可简短说明，但一般政策查询不能要求用户补齐全部计算字段。",
+    "由你决定问题需要哪些信息、适用哪种计费方案和是否需要计算。已有资料能回答的部分直接回答，只追问会改变本轮答案的缺项。不要要求填写整套费用字段。") + """
+当前采用模型主导模式。你负责理解语义、判断条款适用性、构建计算方案和解释结果；工具只执行算术与引用检查。旧字段 status/requires_review 不代表普通政策必须由用户逐项确认。旧的固定月费公式不是本次计算依据。
+区分计划使用支出、最低承诺支出、剩余账单、取消费、年付实付与折合月价；不要自动把最低承诺期限当成使用时长。缺退款说明不妨碍计算明确的订阅费，未知的税费或取消费不可按零处理，可以明确范围后给已知部分。
+如果需要任何派生数值（总额、折算、比较差额、百分比），调用 calculations 工具，先不要猜结果。没有计算需求时 calculations=[]，直接返回 paragraphs 和 follow_up。
+计算请求每项：id 为 C1、C2…；label 用回答语言写要算什么；purpose 明确结果含义；unit 为 CNY/USD/EUR/GBP 等原币种，或 number/percent；expression 为使用输入变量的加减乘除括号。输入最多20个，name 使用简短英文变量名，value 为十进制字符串，unit 为币种或 count/month/year/percent/number，source_id 使用 evidence 的 id 或 user，quote 原样复制对应证据中的连续原文（user 指当前 question）。每个金额、时长、数量都有来源。可以从“半年”理解出6个月，由你负责语义转换；不要在无金额原文里填金额。
+表达式只允许数字常量0、1、100，其他数值都要命名输入并引用依据；阶段数量可用 total_months - intro_months 等表达式推导。inputs 只列本算式实际使用的变量。expression 必须逐项使用 inputs 的 name，不能把输入数字直接代入表达式。例如原文“每月20元”，用户说“用半年”，有效请求是 expression="price * months"，inputs=[{"name":"price","value":"20","unit":"CNY","source_id":"R1","quote":"每月20元"},{"name":"months","value":"6","unit":"month","source_id":"user","quote":"用半年"}]；expression="20 * 6" 无效，即使数字有来源也不例外。
+不得在expression中执行代码或调用函数。最多6项计算，可用相同原文分别做两种情境。需要比较前序结果时，source_id 可引用本批前面已成功完成的 C 项，value 和 unit 必须等于该结果，quote 可留空（由工具补为真实结果）；不得引用后序、未确认或失败的计算。也可以用完整变量表达式直接计算差额。不同币种分别呈现，不推测汇率。assumptions 用回答语言列出必要假设和计算范围，不包含隐藏思考过程。
+请求工具时 paragraphs=[]、follow_up=""，工具执行后会再给你 tool_results。看到 tool_results 后 calculations 必须为空，只根据成功结果组织最终回答。可引用成功计算的 C id，同时引用必要原条款。失败和 needs_confirmation 不含可用结果，说明所缺项或请核对相应图片/PDF识别，不得绕开工具心算替代。本轮不会自动重试工具。
+以前的用户计算条件也是条件而不是服务商政策；新问题或已选定证据优先。图片/PDF提取需确认时先报告已识别价格，不声称用户已确认。
+"""
+
 HAN = re.compile(r"[\u3400-\u9fff]")
 ENGLISH_SENTENCE = re.compile(r"\b[A-Za-z]+(?:[ ,;:'’\-]+[A-Za-z]+){7,}\b")
 PRICE_FIELDS = {"pricing_terms", "first_price", "renewal_price"}
-AMOUNT = r"\d+(?:,\d{3})*(?:\.\d+)?"
-MONEY = re.compile(r"(?:(US\$|USD|CNY|RMB|EUR|GBP|[$€£¥￥])\s*(" + AMOUNT + r")|(" + AMOUNT + r")\s*(美元|美金|人民币|欧元|英镑|USD|CNY|RMB|EUR|GBP|元))", re.I)
-CURRENCIES = {"us$": "usd", "$": "usd", "美元": "usd", "美金": "usd", "cny": "cny", "rmb": "cny", "人民币": "cny", "元": "cny", "¥": "cny", "￥": "cny", "€": "eur", "欧元": "eur", "£": "gbp", "英镑": "gbp"}
 
 
 def money_tokens(text):
-    values = set()
-    for match in MONEY.finditer(text):
-        prefix, amount, amount_after, suffix = match.groups()
-        currency = (prefix or suffix).lower()
-        values.add((CURRENCIES.get(currency, currency), Decimal((amount or amount_after).replace(",", ""))))
-    return values
+    from calculation_tool import monetary_tokens
+    return {(currency.lower(), value) for currency, value in monetary_tokens(text)}
+
+
+def percent_tokens(text):
+    """Recognize an explicit percentage unit, without interpreting its meaning."""
+    normalized = unicodedata.normalize("NFKC", text).replace("−", "-")
+    amount = r"[+-]?(?:[0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)(?:\.[0-9]+)?"
+    pattern = rf"(?<![A-Za-z0-9.])(?P<after>{amount})\s*(?:%|percent\b|per\s+cent\b)|百分之\s*(?P<before>{amount})(?![0-9.]|,[0-9])"
+    return {Decimal((match["after"] or match["before"]).replace(",", ""))
+            for match in re.finditer(pattern, normalized, re.I)}
 
 
 def reply_language(message, context=None):
@@ -94,6 +122,16 @@ def evidence_registry(answer):
             keys[key] = ref
             entries[ref] = {"source": deepcopy(source), "fields": [], "values": []}
         entry = entries[keys[key]]
+        if source.get("requires_review"):
+            # One paragraph may back several independently confirmed fields.
+            # A confirmed field must not mark the whole visual quote verified.
+            # Retain an outstanding evidence id so the UI can still offer the
+            # matching confirmation, and preserve all pending field names.
+            pending_fields = entry["source"].get("pending_fields", [])
+            if not entry["source"].get("requires_review"):
+                entry["source"] = deepcopy(source)
+            entry["source"]["requires_review"] = True
+            entry["source"]["pending_fields"] = list(dict.fromkeys(pending_fields + [field]))
         if field not in entry["fields"]:
             entry["fields"].append(field)
         if value not in entry["values"]:
@@ -130,6 +168,8 @@ def validate_paragraph(item, registry, language, answer):
         permitted |= money_tokens(json.dumps(answer["estimate"], ensure_ascii=False))
     if not money_tokens(text) <= permitted:
         raise ValueError("unsupported amount or currency")
+    if not percent_tokens(text) <= percent_tokens(cited_text):
+        raise ValueError("unsupported percentage")
     if re.search(r"自然月|calendar month", text, re.I) and not re.search(r"自然月|calendar month", cited_text, re.I):
         raise ValueError("unsupported calendar-month precision")
     for amount in re.findall(r"(?:至少|at least)\s*(\d+)\s*(?:小时|hours?)", text, re.I):
@@ -181,6 +221,20 @@ def validate_reply(payload, registry, language, answer, *, allow_partial=False):
     follow_up = "" if omitted else payload.get("follow_up", "")
     if not isinstance(follow_up, str) or len(follow_up) > 350:
         raise ValueError("invalid follow-up")
+    # Follow-ups are displayed alongside the grounded paragraphs. They have no
+    # citation field, but must not become an escape hatch for invented prices,
+    # failed calculations, or model-authored links.
+    if re.search(r"https?://|适用条件原文|待核对|\[\d+\]", follow_up):
+        raise ValueError("raw details in follow-up")
+    follow_up_evidence = "\n".join(entry["source"].get("quote", "") + "\n" + entry["source"].get("scope_quote", "")
+                                   for entry in registry.values())
+    allowed_follow_up_money = money_tokens(follow_up_evidence)
+    if answer.get("estimate"):
+        allowed_follow_up_money |= money_tokens(json.dumps(answer["estimate"], ensure_ascii=False))
+    if not money_tokens(follow_up) <= allowed_follow_up_money:
+        raise ValueError("unsupported amount or currency in follow-up")
+    if not percent_tokens(follow_up) <= percent_tokens(follow_up_evidence):
+        raise ValueError("unsupported percentage in follow-up")
     text = "\n".join(p["text"] for p in paragraphs) + "\n" + follow_up
     if len(text) > 6500:
         raise ValueError("reply too long")
@@ -218,13 +272,26 @@ def compose_answer(client, message, answer, context, progress=None):
     language = reply_language(message, context)
     context["reply_language"] = language
     registry = evidence_registry(answer)
+    model_led = context.get("analysis_mode") == "model"
+    if model_led:
+        answer.update(analysis_mode="model", estimate=None, cost_questions=[])
+        # Older snapshots may have cached user-supplied prices as generic
+        # conditions. Prices belong to the current evidence/review lifecycle;
+        # they must not bypass a later correction through this history cache.
+        context["calculation_requests"] = [quote for quote in context.get("calculation_requests", [])
+                                           if isinstance(quote, str) and quote.strip() and not money_tokens(quote)][-12:]
+        for quote in context.get("calculation_requests", [])[-12:]:
+            ref = "R" + str(len(registry) + 1)
+            registry[ref] = {"source": {"source": "之前的用户计算条件", "quote": quote, "scope_quote": "", "requires_review": False},
+                             "fields": ["user_request"], "values": [quote]}
     search = answer.get("search", {})
     calculating = context.get("focus") == "cost" and context.get("months") is not None
     content = {
         "question": message, "language": language, "scope": context.get("scope", {}),
         "stage": context.get("stage"), "focus": context.get("focus", "overview"),
         "months": context.get("months"), "calculation": answer.get("estimate"),
-        "calculation_status": "ready" if answer.get("estimate") else "awaiting_confirmation" if answer.get("needs_review") else "missing_terms",
+        "duration_unclear": bool(context.get("duration_conflict")),
+        "calculation_status": "model_planning" if model_led else "ready" if answer.get("estimate") else "awaiting_confirmation" if answer.get("needs_review") else "missing_terms",
         "cost_missing": answer.get("cost_questions", []) if calculating else [],
         "review_state": {"conflicts": [{"field": row["field"], "values": row["values"]} for row in answer.get("facts", []) if row.get("status") == "conflict"],
                          "applied_selections": [item["selected_record"] for item in context.get("audit", []) if item.get("action") == "user_selected_applicable_evidence"]},
@@ -254,10 +321,60 @@ def compose_answer(client, message, answer, context, progress=None):
         answer.update(reply=reply, answer_version=4)
         return reply
     try:
-        response = client.create(instructions=INSTRUCTIONS,
+        instructions = MODEL_INSTRUCTIONS if model_led else INSTRUCTIONS
+        output_format = TOOL_FORMAT if model_led else FORMAT
+        response = client.create(instructions=instructions,
                                  input=[{"role": "user", "content": [{"type": "input_text", "text": json.dumps(content, ensure_ascii=False)}]}],
-                                 text={"format": FORMAT}, reasoning={"effort": "low"})
-        reply = validate_reply(structured_json(response), registry, language, answer, allow_partial=True)
+                                 text={"format": output_format}, reasoning={"effort": "low"})
+        payload = structured_json(response)
+        if model_led and isinstance(payload, dict) and payload.get("calculations"):
+            from calculation_tool import execute_calculations
+            if progress:
+                progress("calculating", "正在按条款和你的问题执行计算…")
+            plans = payload["calculations"]
+            results = execute_calculations(plans, registry, message)
+            answer["calculations"] = results
+            for result in results:
+                if result.get("status") != "complete":
+                    continue
+                ref = result["id"]
+                unit = result["unit"]
+                # Only the executed value enters monetary grounding. Labels
+                # and assumptions are model prose, not new price evidence.
+                quote = result["result"] + " " + unit
+                registry[ref] = {"source": {"source": "计算工具", "quote": quote, "scope_quote": "", "requires_review": False,
+                                           "method": "计算工具", "input_sources": result.get("source_ids", [])},
+                                 "fields": ["calculation", "pricing_terms"] if re.fullmatch(r"[A-Z]{3}", unit) else ["calculation"],
+                                 "values": [result["result"] + " " + unit]}
+            requests = list(context.get("calculation_requests", []))
+            for result in results:
+                if result.get("status") != "complete":
+                    continue
+                # Only tool-checked, successfully used non-monetary inputs
+                # become reusable user conditions. Raw failed plans and pending
+                # corrections cannot turn into confirmed historical evidence.
+                for item in result.get("inputs", []):
+                    quote = item.get("quote", "")
+                    if (item.get("source_id") == "user" and not re.fullmatch(r"[A-Z]{3}", item.get("unit", ""))
+                            and quote and not money_tokens(quote) and quote not in requests):
+                        requests.append(quote)
+            context["calculation_requests"] = requests[-12:]
+            content["tool_results"] = results
+            content["evidence"] = [{**entry["source"], "id": ref, "fields": entry["fields"], "values": entry["values"]} for ref, entry in registry.items()]
+            if progress:
+                progress("writing_answer", "正在整理计算结果、适用条件和引用…")
+            response = client.create(instructions=instructions,
+                                     input=[{"role": "user", "content": [{"type": "input_text", "text": json.dumps(content, ensure_ascii=False)}]}],
+                                     text={"format": TOOL_FORMAT}, reasoning={"effort": "low"})
+            payload = structured_json(response)
+            if isinstance(payload, dict) and payload.get("calculations"):
+                raise ValueError("additional calculation round not allowed")
+        reply = validate_reply(payload, registry, language, answer, allow_partial=True)
+        completed = [item for item in answer.get("calculations", []) if item.get("status") == "complete" and re.fullmatch(r"[A-Z]{3}", item.get("unit", ""))]
+        if completed and not any(item["id"] in paragraph["citations"]
+                                 and money_tokens(item["result"] + " " + item["unit"]) <= money_tokens(paragraph["text"])
+                                 for item in completed for paragraph in reply["paragraphs"]):
+            raise ValueError("computed result omitted from answer")
     except (ModelError, ValueError, TypeError, RecursionError):
         # No automatic paid retry, and never present raw extraction as a
         # successful natural-language answer when the editor failed.

@@ -7,6 +7,7 @@ import threading
 import time
 import unittest
 from unittest.mock import patch
+from copy import deepcopy
 
 import app
 from conversations import ConversationStore
@@ -14,7 +15,24 @@ from sessions import Sessions
 from model_profiles import ProfileStore
 from mock_app import MockClient
 from analysis_jobs import AnalysisJobs
-from test_agent import PNG, upload
+from test_agent import PNG, upload, client_with
+from test_model_calculation_flow import QUESTION, intake, calculation, response
+
+
+class HttpModelClient(MockClient):
+    """Adapt ordinary fixed replies to the model-led, no-calculation contract."""
+
+    def create(self, **options):
+        if options.get("text", {}).get("format", {}).get("name") == "subscription_agent_reply":
+            options = deepcopy(options)
+            options["text"]["format"]["name"] = "subscription_reply"
+            result = super().create(**options)
+            item = result["output"][0]["content"][0]
+            payload = json.loads(item["text"])
+            payload["calculations"] = []
+            item["text"] = json.dumps(payload)
+            return result
+        return super().create(**options)
 
 
 class HttpTest(unittest.TestCase):
@@ -26,7 +44,7 @@ class HttpTest(unittest.TestCase):
         history.initialize()
         profiles = ProfileStore(root / "models.json")
         profiles.save({"model": "fake", "base_url": "http://127.0.0.1:1/mock", "auth": "none", "protocol": "chat", "images": True})
-        self.client = MockClient()
+        self.client = HttpModelClient()
         for target, value in (("app.HISTORY", history), ("app.SESSIONS", Sessions(history)), ("app.PROFILES", profiles), ("app.JOBS", AnalysisJobs())):
             patcher = patch(target, value)
             patcher.start()
@@ -90,6 +108,34 @@ class HttpTest(unittest.TestCase):
         self.assertEqual(updated["answer"]["reply"]["status"], "outdated")
         self.assertEqual(self.connect.call_count, calls)
         self.assertTrue(updated["answer"]["reply"]["sources"])
+
+    def test_http_model_tool_plan_executes_and_restores_its_result(self):
+        identifier = "f" * 32
+        client = client_with(intake(), response(calculations=[calculation()]),
+                             response([{"text": "按给定价格，使用半年共124元。", "citations": ["C1", "R1"]}]))
+        self.connect.return_value = client
+        status, preview = self.request("/api/preview", {"conversation_id": identifier, "after_turn": 0,
+                                                        "revision": 0, "message": QUESTION})
+        self.assertEqual(status, 200)
+        client.create.assert_not_called()
+        status, sent = self.request("/api/chat", {"preview_id": preview["preview_id"], "consent": True})
+        self.assertEqual(status, 200)
+        self.assertTrue(sent["saved"])
+        self.assertEqual(client.create.call_count, 3)
+        self.assertEqual(client.create.call_args_list[0].kwargs["input"][0]["content"], preview["content"])
+        self.assertIsNone(sent["answer"]["estimate"])
+        self.assertEqual(sent["answer"]["calculations"][0]["result"], "124.00")
+        self.assertEqual(sent["answer"]["reply"]["status"], "complete")
+        final_input = json.loads(client.create.call_args.kwargs["input"][0]["content"][0]["text"])
+        self.assertEqual(final_input["tool_results"][0]["result"], "124.00")
+        status, restored = self.request("/api/conversations/" + identifier)
+        self.assertEqual(status, 200)
+        self.assertEqual(restored["turns"][0]["answer"]["calculations"], sent["answer"]["calculations"])
+        self.assertEqual(restored["turns"][0]["answer"]["reply"], sent["answer"]["reply"])
+        self.assertEqual(client.create.call_count, 3)
+        self.assertEqual(self.request("/api/conversations/delete", {"conversation_id": identifier,
+                                                                    "revision": restored["revision"]})[0], 200)
+        self.assertEqual(self.request("/api/conversations/" + identifier)[0], 410)
 
     def test_thirty_wrong_content_types_return_415_not_connection_reset(self):
         for _ in range(30):

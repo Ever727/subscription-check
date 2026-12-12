@@ -37,6 +37,10 @@ STATES = {"passed": "通过", "failed": "未通过", "needs_manual_review": "待
 CATEGORIES = {"evidence": "依据与引用", "unknown_boundary": "未知边界", "conclusion": "关键结论",
               "cost": "费用示例", "workflow": "更正与上下文", "false_alarm": "正常材料误报",
               "risk": "真实风险提醒", "isolation": "服务及渠道隔离", "privacy": "读图核对要求"}
+LEGACY_NOTICE = ("本批次只验证旧版提取、固定费用公式及会话状态的兼容路径（legacy）。"
+                 "兼容处理只读取旧版计划字段。"
+                 "真实 API 模式每个新测轮次仅调用一次模型提取；不调用模型计算规划、通用计算工具或最终回答编辑器，"
+                 "不能计作当前生产模式的模型计算或完整回答验收。")
 
 
 def page(title, content):
@@ -76,8 +80,8 @@ def write_report(directory, report, secret=""):
     if data.get("continuation"):
         mode = "补测准备 · 历史响应离线核对" if data["continuation"]["preflight_only"] else "补测 · 历史响应回放加新的 API 追问"
     content = f'<p class="note">{mode}。模拟核对由脚本执行，不是人工验收。浏览器遮盖与理解体验仍需少量人工抽查。</p>'
-    if data.get("evaluation_scope") == "evidence_extraction_and_state":
-        content += '<p class="note">本批次仅评估取证、计算及状态维护；不调用最终回答编辑器，不评价自然语言回答质量。</p>'
+    if data.get("evaluation_scope") in ("evidence_extraction_and_state", "legacy_extraction_fixed_cost_and_state"):
+        content += '<p class="note">' + LEGACY_NOTICE + '</p>'
     content += f'<p>运行状态：<strong>{state}</strong>；范围：{len(data["cases"])} 个用例 / {data["planned_turns"]} 轮；模型调用尝试：{len(calls)} / {data["max_calls"]}。</p>'
     if data["mode"] == "offline":
         content += '<p>以上调用均为固定响应回放；外部 API 调用：<strong>0 次</strong>。</p>'
@@ -124,7 +128,10 @@ def write_report(directory, report, secret=""):
 
 def write_plan_html(path, plan, images):
     content = '<p class="note">此文件仅为发送计划，尚未调用模型。只包含仓库内公开模拟材料；截图里的账号也是模拟数据。本计划不验证浏览器遮盖操作。</p>'
-    content += '<pre>' + pretty({k: plan[k] for k in ("approval", "profile", "limits", "planned_turns", "code_digest")}) + '</pre>'
+    if plan.get("evaluation_scope") in ("evidence_extraction_and_state", "legacy_extraction_fixed_cost_and_state"):
+        content += '<p class="note">' + LEGACY_NOTICE + '</p>'
+    content += '<pre>' + pretty({k: plan[k] for k in ("approval", "profile", "limits", "planned_turns", "code_digest",
+                                                   "evaluation_scope", "analysis_mode") if k in plan}) + '</pre>'
     if plan.get("continuation"):
         continued = plan["continuation"]
         content += f'<p class="note">新补测计划：前 {plan["planned_replay_turns"]} 轮只离线复用已有响应；仅后 {plan["planned_api_calls"]} 轮调用模型。原批次不会重新启动。</p>'

@@ -1,9 +1,28 @@
-"""Conservative checks for an explicit user-requested calculation duration."""
+"""Model-led duration intent with provenance checks and legacy compatibility.
+
+New plans decide intent semantically; this module checks their shape and quoted
+source, not whether the user happened to use one of our old request patterns.
+The 1–24-month regex grammar below is retained only for older plans that do not
+carry ``duration_intent``.
+"""
 
 import re
 import unicodedata
 
 
+# Resource bound, not a supported-plan catalogue. Other units can use months=None
+# and flow to the general calculation tool without inheriting an old duration.
+MAX_CONTEXT_MONTHS = 1200
+DIRECT_HEADING = re.compile(r"^(?:my (?:question|request)|user request|calculation request)\s*[:：]", re.I)
+REFERENCE_HEADING = re.compile(
+    r"^(?:(?:以下|这是|以下是)?(?:模拟)?材料(?:原文)?|(?:以下|这是|以下是)?(?:模拟)?(?:订阅)?条款"
+    r"|(?:source|quoted|pasted|reference) (?:text|material)|materials?|terms|page text|quotation)"
+    r"(?:如下|写着)?\s*[:：]", re.I
+)
+SINGLE_QUOTED = re.compile(r"‘[^’]*(?:’|$)")
+
+
+# Legacy-only duration grammar. New model plans never use it for intent.
 DIGITS = "零一二三四五六七八九"
 MONTH_NUMBERS = {str(n): n for n in range(1, 25)}
 MONTH_NUMBERS.update({DIGITS[n]: n for n in range(1, 10)})
@@ -39,6 +58,55 @@ REQUEST_HEADING = re.compile(r"^(?:我的请求|我的问题|用户请求|计算
 COST_END = r"(?:(?:请)?(?:帮我|给我)?(?:从首期开始)?(?:一共|总共)?(?:计算|测算|算)(?:一下)?(?:总费用|费用|总价|成本)(?:是多少)?|(?:从首期开始)?(?:一共|总共)?多少钱|(?:总费用|总价|成本)(?:是多少|多少钱)|(?:请)?说明能否确定总价)"
 COST_SUFFIX = re.compile(r"[,，、]?\s*" + COST_END + r"(?:[,，]?\s*并(?:解释|说明)(?:续费和取消条件|取消和续费条件))?[？?]?$")
 SCENARIO = re.compile(r"(?:那|那么)?(?:如果)?(?:我)?只?(?:使用|用|订阅)\s*" + COUNT + r"[,，、]\s*" + COST_END + r"[？?]?")
+
+
+def direct_request_quote(message, quote):
+    """Check that at least one exact occurrence is outside marked material.
+
+    This is a structural provenance boundary only. It does not decide whether
+    the statement expresses a wish, a hypothetical scenario, or a duration;
+    those interpretations belong to the model's duration_intent decision.
+    """
+    if not isinstance(quote, str) or not quote.strip() or not isinstance(message, str):
+        return False
+    quote = quote.strip()
+
+    def mask(text):
+        return re.sub(r"[^\r\n]", "\ufff0", text)
+
+    # Mask in place rather than deleting, so separate passages cannot join into
+    # an apparently continuous request. Newlines remain as source boundaries.
+    text = QUOTED.sub(lambda match: mask(match[0]), message)
+    text = SINGLE_QUOTED.sub(lambda match: mask(match[0]), text)
+    visible, material_block = [], False
+    for line in text.splitlines(keepends=True):
+        heading = re.sub(r"^#{1,6}\s+", "", line.lstrip())
+        if REQUEST_HEADING.match(heading) or DIRECT_HEADING.match(heading):
+            material_block = False
+        elif MATERIAL_HEADING.match(heading) or REFERENCE_HEADING.match(heading):
+            material_block = True
+        visible.append(mask(line) if material_block or heading.startswith(">") else line)
+    return quote in "".join(visible)
+
+
+def model_goal_months(plan, message, previous, previous_conflict, diagnostics):
+    intent = plan.get("duration_intent")
+    if intent == "inherit":
+        return previous, previous_conflict
+    if intent == "none":
+        return None, False
+    if intent == "unclear":
+        diagnostics.append({"stage": "conflict", "field": "months", "reason": "模型判断本轮使用时长尚未明确，未沿用此前时长"})
+        return None, True
+    months = plan.get("months")
+    if (intent == "explicit" and direct_request_quote(message, plan.get("duration_quote"))
+            and (months is None or type(months) is int and 1 <= months <= MAX_CONTEXT_MONTHS)):
+        diagnostics.append({"stage": "model_selected", "field": "months",
+                            "reason": "已采用模型识别的使用时长；引用对应本轮用户请求" if months is not None
+                            else "本轮请求使用其他时间单位，已清除此前月份并交由计算方案处理"})
+        return months, False
+    diagnostics.append({"stage": "rejected", "field": "months", "reason": "时长意图格式或用户请求引用无效，未沿用此前时长"})
+    return None, True
 
 
 def requested_months(clause):
@@ -85,6 +153,10 @@ def user_requests(message):
 
 def goal_months(plan, message, previous, *, previous_conflict=False, diagnostics=None):
     diagnostics = diagnostics if diagnostics is not None else []
+    if "duration_intent" in plan:
+        return model_goal_months(plan, message, previous, previous_conflict, diagnostics)
+    # Compatibility with saved extraction fixtures and older providers. New
+    # structured plans always provide duration_intent and bypass this grammar.
     requests = list(user_requests(message))
     values = {months for months, _ in requests}
     months, quote = plan.get("months"), plan.get("duration_quote")

@@ -14,6 +14,7 @@ from model_api import ModelError, connect as connect_model
 from chat_agent import analyze_chat
 from test_agent import COMPLETE_TERMS, OFFER, PNG, TERMS, client_with, extracted, finding, turn, upload
 from test_chat import cited_excerpt
+from answer_writer import compose_answer
 
 FIRST_CHAT = "a" * 32
 SECOND_CHAT = "b" * 32
@@ -50,9 +51,9 @@ class ConversationTest(unittest.TestCase):
         return app.preview_request({"conversation_id": identifier, "revision": revision, "after_turn": after,
                                     "model_id": PROFILE.id, "message": OFFER + TERMS, **data})
 
-    def send(self, response=None, identifier=FIRST_CHAT, **data):
+    def send(self, response=None, identifier=FIRST_CHAT, writer_responses=(), **data):
         preview = self.preview(identifier, **data)
-        client = client_with(response or turn(*COMPLETE_TERMS))
+        client = client_with(response or turn(*COMPLETE_TERMS), *writer_responses)
         with patch("app.connect", return_value=client):
             result = app.chat_request({"preview_id": preview["preview_id"], "consent": True, "model_id": PROFILE.id})
         return result, client
@@ -128,7 +129,11 @@ class ConversationTest(unittest.TestCase):
     def test_automatic_save_survives_idle_time_and_restart_with_files_and_context(self):
         entries = [{**entry, "source_id": "F1"} for entry in COMPLETE_TERMS]
         result, _ = self.send(turn(*entries), message="", attachments=[upload("private-original-name.png", PNG)])
-        self.assertTrue(result["answer"]["needs_review"])
+        # An attachment without a calculation request still retains its review
+        # controls, but must not manufacture a one-month cost example.
+        self.assertIsNone(result["answer"]["estimate"])
+        self.assertTrue(result["answer"]["reviews"])
+        self.assertTrue(all(row["evidence"]["requires_review"] for row in result["answer"]["reviews"]))
         self.assertEqual(result["attachments"][0]["name"], "attachment-1.png")
         self.assertTrue(result["saved"])
         self.now += SESSION_TTL * 3
@@ -143,10 +148,34 @@ class ConversationTest(unittest.TestCase):
         decisions = [{"evidence_id": r["evidence_id"], "action": "confirm"} for r in result["answer"]["reviews"]]
         reviewed = app.confirm_request({"conversation_id": FIRST_CHAT, "turn": 1, "revision": result["revision"],
                                        "confirmed": True, "decisions": decisions})
-        self.assertEqual(reviewed["answer"]["estimate"]["amount"], "1.00 元")
-        follow, _ = self.send(turn(same_subscription=True, months=3, duration_quote="按三个月算", focus="cost"), message="按三个月算")
-        self.assertEqual(follow["answer"]["estimate"]["amount"], "51.00 元")
+        self.assertIsNone(reviewed["answer"]["estimate"])
+        self.assertFalse(reviewed["answer"]["reviews"])
+        plan = {"id": "C1", "label": "三个月费用", "purpose": "计划使用支出", "unit": "CNY",
+                "expression": "first + renewal * (months - 1)", "assumptions": ["价格在三个月内不变。"],
+                "inputs": [
+                    {"name": "first", "value": "1", "unit": "CNY", "source_id": "R1", "quote": "首月 1 元"},
+                    {"name": "renewal", "value": "25", "unit": "CNY", "source_id": "R2", "quote": "次月起每月 25 元"},
+                    {"name": "months", "value": "3", "unit": "month", "source_id": "user", "quote": "按三个月算"},
+                ]}
+        def reply(paragraphs, calculations):
+            return {"output": [{"type": "message", "content": [{"type": "output_text", "text": json.dumps({
+                "paragraphs": paragraphs, "calculations": calculations, "follow_up": ""})}]}]}
+        with patch("app.compose_answer", compose_answer):
+            follow, client = self.send(
+                turn(same_subscription=True, months=3, duration_intent="explicit", duration_quote="按三个月算", focus="cost"),
+                message="按三个月算", writer_responses=(reply([], [plan]),
+                    reply([{"text": "三个月共51元：首月1元，之后两个月每月25元。", "citations": ["C1", "R1", "R2"]}], [])))
+        self.assertEqual(client.create.call_count, 3)
+        self.assertIsNone(follow["answer"]["estimate"])
+        self.assertEqual(follow["answer"]["reply"]["status"], "complete")
+        self.assertEqual(follow["answer"]["calculations"][0]["status"], "complete")
+        self.assertEqual(follow["answer"]["calculations"][0]["result"], "51.00")
+        self.assertEqual(follow["answer"]["reply"]["sources"]["C1"]["method"], "计算工具")
         self.assertFalse(any(source["requires_review"] for _, _, source in self.store.snapshot(FIRST_CHAT)["context"]["findings"]))
+        restored = Sessions(self.store).read(FIRST_CHAT)
+        self.assertEqual(restored["turns"][-1]["answer"]["calculations"], follow["answer"]["calculations"])
+        self.assertEqual(restored["turns"][-1]["answer"]["reply"], follow["answer"]["reply"])
+        self.assertEqual(client.create.call_count, 3)
 
     def test_failed_turn_leaves_prior_state_unchanged_and_can_retry(self):
         first, _ = self.send()

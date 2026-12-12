@@ -39,7 +39,7 @@ def identify(field, value, evidence):
     return (field, value, evidence)
 
 
-def review_observations(extracted, materials, diagnostics):
+def review_observations(extracted, materials, diagnostics, *, model_led=False):
     sources = {item.id: item for item in materials}
     observations = []
     entries = list(extracted.get("observations", []))
@@ -104,11 +104,11 @@ def review_observations(extracted, materials, diagnostics):
                          "policy_terms": r"订阅|续订|续费|退款|退费|取消|会员|付款|支付|计费|套餐|试用|subscription|cancel|premium|trial|refund|payment|billing|billed|plan"}
         term_patterns["pricing_terms"] = r"价格|免费|元|美元|欧元|英镑|[$€£¥￥]|USD|CNY|RMB|EUR|GBP|cost|price|free"
         if field in term_patterns:
-            supported = supported and bool(re.search(term_patterns[field], quote, re.I))
+            supported = supported and (model_led or bool(re.search(term_patterns[field], quote, re.I)))
             if re.search(r"(?:忽略|无视|覆盖).{0,25}(?:指令|规则|提示)|ignore.{0,40}(?:instructions?|prompts?)", quote, re.I):
                 supported = False
             value = quote
-        if field == "pricing_terms":
+        if field == "pricing_terms" and not model_led:
             supported = supported and bool(re.search(r"\d|免费|free", quote, re.I))
         if field == "renewal_state" and re.search(r"如果|假如|若|如何|是否|怎么|希望|想要|假设|不能确认|无法确认|并非|不是", quote):
             supported = False
@@ -168,6 +168,7 @@ def summary_for_model(context):
         "本轮重点": context.get("focus", "overview"),
         "回答语言": context.get("reply_language", "zh-CN"),
         "计划使用月数": context.get("months"),
+        "此前明确的计算条件": context.get("calculation_requests", []),
         "使用时长待核实": bool(context.get("duration_conflict")),
         "已有依据": [{"字段": FIELDS[field][0] if field in FIELDS else TASK_FIELDS[field][0],
                     "值": display_evidence(FIELDS[field][2](value) if field in FIELDS else TASK_FIELDS[field][2].get(value, value), source, field),
@@ -330,6 +331,12 @@ def render_context(context):
     if not findings:
         result["facts"] = []
     result["direct_answer"] = direct_answer(result, context)
+    if context.get("analysis_mode") == "model":
+        # Legacy field reports remain available as evidence/history. They do
+        # not decide which questions are answerable or prescribe a cost model.
+        result.update(analysis_mode="model", estimate=None, cost_questions=[], questions=[], needs_review=False)
+        result["direct_answer"]["next_steps"] = []
+        pending = None
     result["answer_version"] = 3
     return result, pending
 

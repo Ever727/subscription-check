@@ -10,11 +10,13 @@ from contextlib import redirect_stdout
 from unittest.mock import patch
 
 import app
+import chat_agent
 from tests.acceptance.cases import select_cases
 from tests.acceptance.checks import evaluate, review_decisions, supported_record
 from tests.acceptance.report import write_report
-from tests.acceptance.runner import (BatchStopped, FixedClient, MeasuredClient, build_plan, claim_plan, digest, images_for,
-                               public_extraction, run_batch, validate_plan)
+from tests.acceptance.runner import (BatchStopped, CODE_FILES, EVALUATION_SCOPE, FixedClient, MeasuredClient,
+                                    build_plan, claim_plan, digest, images_for, public_extraction, run_batch,
+                                    save_plan, validate_plan)
 from model_api import ModelError
 from model_profiles import read_profile
 
@@ -40,6 +42,8 @@ class AcceptanceRunnerTest(unittest.TestCase):
             cases, actual_images, actual_profile = validate_plan(plan, plan["approval"])
         self.assertEqual(plan["planned_turns"], 9)
         self.assertEqual(plan["limits"]["max_calls"], 9)
+        self.assertEqual(plan["evaluation_scope"], EVALUATION_SCOPE)
+        self.assertEqual(plan["analysis_mode"], "legacy")
         self.assertEqual(images, actual_images)
         self.assertEqual([c["id"] for c in cases], ["01A", "03A", "05A", "06A"])
         self.assertFalse(actual_profile.web)
@@ -69,6 +73,38 @@ class AcceptanceRunnerTest(unittest.TestCase):
             with self.assertRaises(ValueError):
                 validate_plan(plan, plan["approval"])
 
+    def test_new_calculation_and_web_modules_invalidate_approved_plan(self):
+        plan, _ = build_plan(select_cases(identifiers="01A"))
+        original_read = Path.read_bytes
+        for name in ("calculation_tool.py", "web_selection.py"):
+            with self.subTest(name=name):
+                self.assertIn(name, CODE_FILES)
+                def changed_read(path):
+                    return original_read(path) + (b"\n# changed" if path.name == name else b"")
+                with patch.object(Path, "read_bytes", changed_read), \
+                        patch("tests.acceptance.runner.connect", side_effect=AssertionError("no provider")) as provider:
+                    with self.assertRaisesRegex(ValueError, "程序或用例已经变化"):
+                        validate_plan(plan, plan["approval"])
+                    provider.assert_not_called()
+
+    def test_legacy_plan_cannot_be_relabelled_as_production_model_coverage(self):
+        plan, _ = build_plan(select_cases(identifiers="01A"))
+        for key, value in (("analysis_mode", "model"), ("evaluation_scope", "model_calculation")):
+            with self.subTest(key=key):
+                altered = deepcopy(plan)
+                altered[key] = value
+                altered["approval"] = digest({k: v for k, v in altered.items() if k != "approval"})
+                with self.assertRaisesRegex(ValueError, "旧提取"):
+                    validate_plan(altered, altered["approval"])
+
+    def test_plan_html_explains_legacy_scope_before_sending(self):
+        plan, images = build_plan(select_cases(identifiers="01A"))
+        save_plan(plan, images, self.output)
+        html = (self.output / "plan.html").read_text(encoding="utf-8")
+        self.assertIn("旧版提取、固定费用公式", html)
+        self.assertIn("不能计作当前生产模式", html)
+        self.assertIn(EVALUATION_SCOPE, html)
+
     def test_plan_cannot_be_claimed_twice_even_from_another_copy(self):
         approval = "a" * 64
         claim_plan(approval, root=self.output)
@@ -88,16 +124,43 @@ class AcceptanceRunnerTest(unittest.TestCase):
             select_cases(identifiers="../private-data")
 
     def test_free_run_uses_real_workflow_and_restores_global_stores(self):
-        original = (app.SESSIONS, app.HISTORY, app.PROFILES)
-        with patch("tests.acceptance.runner.connect", side_effect=AssertionError("no provider")):
+        original = (app.SESSIONS, app.HISTORY, app.PROFILES, app.analyze_chat, chat_agent.plan_turn)
+        with patch("tests.acceptance.runner.connect", side_effect=AssertionError("no provider")), \
+                patch.object(app, "analyze_chat", wraps=app.analyze_chat) as analyzed:
             report = self.run_cases(select_cases(identifiers="05A,06A"))
+            self.assertEqual(analyzed.call_count, 6)
+            self.assertTrue(all(call.args[0]["analysis_mode"] == "legacy" for call in analyzed.call_args_list))
         self.assertTrue(report["passed"])
         self.assertEqual(len(report["calls"]), 6)
-        self.assertEqual(original, (app.SESSIONS, app.HISTORY, app.PROFILES))
+        self.assertEqual(original, (app.SESSIONS, app.HISTORY, app.PROFILES, app.analyze_chat, chat_agent.plan_turn))
+        self.assertEqual(report["evaluation_scope"], EVALUATION_SCOPE)
+        self.assertEqual(report["analysis_mode"], "legacy")
         correction = report["cases"][1]["turns"][1]
         self.assertTrue(correction["first_answer"]["reviews"])
         self.assertFalse(correction["after_review_answer"]["reviews"])
         self.assertEqual(report["cases"][1]["turns"][2]["first_answer"]["estimate"]["amount"], "61.00 元")
+
+    def test_current_schema_response_stays_on_legacy_cost_and_duration_path(self):
+        received_modes = []
+        original_analyze = app.analyze_chat
+
+        def capture_context(*args, **kwargs):
+            result = original_analyze(*args, **kwargs)
+            received_modes.append(result.context["analysis_mode"])
+            return result
+
+        cases = select_cases(identifiers="06A")
+        for step in cases[0]["steps"]:
+            # This field would clear months and select model rendering without
+            # the runner's explicit compatibility projection.
+            step["mock"]["plan"].update(duration_intent="none", stage="pre_subscription", reply_language="en")
+        with patch.object(app, "analyze_chat", side_effect=capture_context):
+            report = self.run_cases(cases)
+        self.assertTrue(report["passed"])
+        self.assertEqual(received_modes, ["legacy", "legacy", "legacy"])
+        turns = report["cases"][0]["turns"]
+        self.assertEqual(turns[-1]["first_answer"]["estimate"]["amount"], "61.00 元")
+        self.assertNotIn("duration_intent", turns[-1]["extraction"]["plan"])
 
     def test_offline_network_attempt_is_blocked(self):
         class ErrantClient(FixedClient):
@@ -262,6 +325,7 @@ class AcceptanceRunnerTest(unittest.TestCase):
         self.assertIn("&lt;img", html)
         self.assertIsNone(data["usage"]["cost_cny"])
         self.assertEqual(data["usage"]["usage_reported_calls"], 0)
+        self.assertIn("不能计作当前生产模式", html)
 
 
 if __name__ == "__main__":

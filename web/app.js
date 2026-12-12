@@ -843,9 +843,46 @@ function renderAnswer(body, data, id, number) {
   body.replaceChildren(...nodes);
 }
 
+function calculationEvidence(calculations, sources, evidence, english) {
+  const section = element("section", "", "evidence-section calculation-evidence");
+  section.append(element("h3", english ? "Calculation details" : "计算依据"));
+  const units = english ? { number: "", count: "", percent: "%" }
+    : { CNY: "人民币元", USD: "美元", EUR: "欧元", GBP: "英镑", number: "", count: "", percent: "%", month: "个月", year: "年" };
+  for (const calculation of calculations) {
+    const row = element("section", "", "calculation-record");
+    const label = element("h4", calculation.label || (english ? "Calculation" : "费用计算"));
+    label.append(evidence.cite((calculation.source_ids || []).map(ref => sources?.[ref]).filter(Boolean)));
+    row.append(label);
+    if (calculation.status === "complete" && typeof calculation.result === "string"
+        && /^-?\d+(?:\.\d+)?$/.test(calculation.result)) {
+      const unit = units[calculation.unit] ?? calculation.unit ?? "";
+      const expression = calculation.formula || calculation.expression || "";
+      // Formulas and assumptions are public calculation records. They belong
+      // with the citations, not in a second copy of the main answer.
+      row.append(element("p", (english ? "Formula: " : "计算式：") + expression + " = "
+        + calculation.result + (unit ? " " + unit : ""), "calculation-formula"));
+      const assumptions = (calculation.assumptions || []).filter(value => typeof value === "string" && value.trim());
+      if (assumptions.length) {
+        row.append(element("p", english ? "Assumptions" : "计算前提", "hint"));
+        const list = element("ul", "", "calculation-assumptions");
+        for (const assumption of assumptions) list.append(element("li", assumption));
+        row.append(list);
+      }
+    } else {
+      row.append(element("p", calculation.status === "needs_confirmation"
+        ? (english ? "Confirm the relevant extraction before calculating." : "确认相关识别结果后即可计算。")
+        : (english ? "This calculation did not complete. See the reply for details." : "本次计算未完成，请查看回答中的说明。"), "answer-note"));
+    }
+    section.append(row);
+  }
+  return section;
+}
+
 function renderWrittenAnswer(body, data, id, number) {
   const reply = data.reply;
   const english = reply.language?.startsWith("en");
+  const modelMode = data.analysis_mode === "model";
+  const calculations = Array.isArray(data.calculations) ? data.calculations.filter(item => item && typeof item === "object") : [];
   const evidence = evidencePanel(id, number, english);
   const nodes = [];
   if (data.analysis_process?.length || data.search) nodes.push(analysisProcess(data.analysis_process, data.search));
@@ -880,9 +917,16 @@ function renderWrittenAnswer(body, data, id, number) {
   // where it affects an account observation, correction, or requested calculation.
   const accountFields = new Set(["renewal_state", "entitlement", "entitlement_end", "obligation", "observed_at", "next_billing_at"]);
   const costFields = new Set(["first_price", "renewal_price", "cycle", "minimum", "auto_renewal", "cutoff", "after_cancel"]);
-  const calculating = data.presentation?.focus === "cost" && data.duration_explicit === true;
+  const calculating = !modelMode && data.presentation?.focus === "cost" && data.duration_explicit === true;
+  const awaitingSources = calculations.filter(item => item.status === "needs_confirmation")
+    .flatMap(item => (item.source_ids || []).map(ref => reply.sources?.[ref]).filter(Boolean));
+  const calculationReview = review => modelMode && review.evidence?.requires_review
+    && /模型读图|模型读文档/.test(review.evidence.method || "")
+    && awaitingSources.some(source => (source.id && (source.id === review.evidence_id || source.id === review.evidence.id))
+      || evidenceKey(source) === evidenceKey(review.evidence));
   const reviews = (data.reviews || []).filter(review => accountFields.has(review.field)
     || (calculating && costFields.has(review.field))
+    || calculationReview(review)
     || review.replace
     || ["user_correction", "post_operation_material"].includes(review.evidence?.provenance));
   const hasObligation = data.task?.items?.some(item => item.field === "obligation" && item.values?.length);
@@ -890,7 +934,7 @@ function renderWrittenAnswer(body, data, id, number) {
     && (calculating || (hasObligation && caution.affects?.includes("obligation"))));
   if (reviews.length || actionableCautions.length) {
     const section = element("section", "", "answer-followup review-section");
-    section.append(element("h3", english ? "Confirm the relevant evidence" : calculating ? "用于测算的数据" : "页面识别结果"));
+    section.append(element("h3", english ? "Confirm the relevant evidence" : calculating || reviews.some(calculationReview) ? "用于测算的数据" : "页面识别结果"));
     for (const review of reviews) {
       const row = element("div", "", "review-item");
       const label = element("p", english ? review.field.replaceAll("_", " ") : review.label);
@@ -930,16 +974,21 @@ function renderWrittenAnswer(body, data, id, number) {
   // extraction as a successful answer or hiding useful conclusions in details.
   if (reply.status !== "complete") {
     evidence.cite(Object.values(reply.sources || {}));
-    if (data.estimate) {
+    if (data.estimate && !modelMode) {
       if (english) main.append(element("p", "Cost example from the first billing period: "
         + data.estimate.amount.replace("元", "CNY") + " over " + data.estimate.months
         + " month(s). This is not an outstanding account balance.", "answer-paragraph"));
       else main.append(estimateBlock(data));
     }
   }
+  if (calculations.length) {
+    evidence.node.append(calculationEvidence(calculations, reply.sources, evidence, english));
+    evidence.summary.textContent = english ? "Sources and calculations" : "查看引用与计算";
+  }
   nodes.push(main);
-  if (evidence.entries.size || data.review_history?.length) {
-    evidence.summary.textContent += " · " + evidence.entries.size + (english ? " references" : " 处引用");
+  evidence.sources.hidden = !evidence.entries.size;
+  if (evidence.entries.size || data.review_history?.length || calculations.length) {
+    if (evidence.entries.size) evidence.summary.textContent += " · " + evidence.entries.size + (english ? " references" : " 处引用");
     nodes.push(evidence.node);
   }
   body.replaceChildren(...nodes);

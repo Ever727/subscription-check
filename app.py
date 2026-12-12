@@ -86,7 +86,7 @@ def run_chat(draft, connection, control=None):
                 raise ModelError("请在模型配置里为网页工具选择一个支持联网的 Responses 模型。")
             return client if selected == connection else connect(selected)
 
-        turn = analyze_chat({**draft["payload"], "consent": True}, lambda: client, preview_web_client,
+        turn = analyze_chat({**draft["payload"], "consent": True, "analysis_mode": "model"}, lambda: client, preview_web_client,
                             previous=draft["previous"], prepared_content=draft["content"],
                             web_search=search_public_web if draft.get("web_connection") is None else None,
                             progress=control.progress if control else None)

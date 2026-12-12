@@ -11,6 +11,7 @@ from conversations import HistoryError, CONVERSATION_CHANGED, attachment_info, c
 from exit_task import apply_review, render_context, summary_for_model, task_report, unique, explain_search_outcome
 from materials import prepare_turn, FILE_TYPES, word_text
 from model_api import turn_content
+from web_scope import REGIONS
 from evidence_scope import annotate_scope, display_evidence
 from answer_writer import invalidate_reply
 from conversation_context import input_context, followup_materials
@@ -18,6 +19,47 @@ from conversation_context import input_context, followup_materials
 SESSION_TTL = 60 * 60
 PREVIEW_TTL = 5 * 60
 MAX_PREVIEW_BYTES = 50 * 1024 * 1024
+
+
+def retain_calculation_reviews(answer, previous):
+    """Keep pending controls across decisions without reviving any old totals."""
+    if previous.get("analysis_mode") != "model" or "reply" not in answer:
+        return
+    pending = previous.get("recalculation", {}).get("review_ids")
+    if pending is None:
+        sources = previous.get("reply", {}).get("sources", {})
+        blocked = [sources[ref] for item in previous.get("calculations", [])
+                   if item.get("status") == "needs_confirmation"
+                   for ref in item.get("source_ids", []) if ref in sources]
+        if not blocked:
+            return
+        # The writer can merge several fields from the same quoted paragraph
+        # under one R id. Retain every matching review id, not just the first.
+        identity = ("source", "url", "source_id", "turn", "quote", "scope_quote", "location")
+        pending = set()
+        for review in previous.get("reviews", []):
+            evidence = review["evidence"]
+            if not (evidence.get("requires_review") and (
+                    evidence.get("method") in ("模型读图", "模型读文档")
+                    or evidence.get("provenance") == "user_correction")):
+                continue
+            if any(source.get("id") == review["evidence_id"] or all(
+                    evidence.get(key) == source.get(key) for key in identity) for source in blocked):
+                pending.add(review["evidence_id"])
+        if not pending:
+            return
+    remaining = [row["evidence_id"] for row in answer.get("reviews", []) if row["evidence_id"] in pending]
+    answer["recalculation"] = {"review_ids": remaining}
+    reply = answer["reply"]
+    english = reply.get("language", "").startswith("en")
+    if english or reply.get("language", "").startswith("zh"):
+        if remaining:
+            message = (f"Please check the remaining {len(remaining)} calculation input(s)." if english
+                       else f"已更新依据。还有 {len(remaining)} 项计算依据需要核对。")
+        else:
+            message = ("The calculation inputs have been reviewed. Preview the question again to recalculate."
+                       if english else "计算依据已核对。可预览原问题，确认发送后重新测算。")
+        reply["paragraphs"] = [{"text": message, "citations": []}]
 
 
 class Sessions:
@@ -84,8 +126,10 @@ class Sessions:
             if normalized.get("update_kind", "supplement") not in ("supplement", "correction", "result", "new_task"):
                 raise ValueError("请选择材料用途。")
             scope = normalized.get("scope", {})
-            if not isinstance(scope, dict) or any(k not in ("service", "channel", "plan") or not isinstance(v, str) or len(v) > 80 for k, v in scope.items()):
+            if not isinstance(scope, dict) or any(k not in ("service", "channel", "plan", "region") or not isinstance(v, str) or len(v) > 80 for k, v in scope.items()):
                 raise ValueError("请检查服务、渠道和套餐名称。")
+            if scope.get("region") and scope["region"] not in REGIONS:
+                raise ValueError("请从列表选择订阅地区，或直接在问题中说明。")
             if not isinstance(normalized.get("attachments", []), list):
                 raise ValueError("附件格式有误。")
             for index, item in enumerate(normalized.get("attachments", []), 1):
@@ -101,6 +145,8 @@ class Sessions:
             content = turn_content(materials + followup_materials(previous, message), summary)
             purposes = {"supplement": "条款或补充材料", "correction": "更正之前的识别", "result": "本次操作后的结果页面", "new_task": "另一项订阅"}
             scope_text = "；".join(label + "：" + (scope.get(key) or "待确认") for key, label in (("service", "服务"), ("channel", "购买渠道"), ("plan", "套餐")))
+            if scope.get("region"):
+                scope_text += "；订阅地区：" + REGIONS[scope["region"]][0]
             content.insert(0, {"type": "input_text", "text": "用户指定的范围：" + scope_text + "\n本次材料用途：" + purposes[normalized.get("update_kind", "supplement")]})
             # DOCX is always converted locally; the preview and provider see exactly the same text.
             for part in content:
@@ -227,6 +273,7 @@ class Sessions:
             answer, pending = render_context(context)
             turns = deepcopy(state["turns"])
             invalidate_reply(answer, turns[-1]["answer"])
+            retain_calculation_reviews(answer, turns[-1]["answer"])
             for key in ("search", "scope_notice", "material_notice", "analysis_process"):
                 if key in turns[-1]["answer"]:
                     answer[key] = turns[-1]["answer"][key]

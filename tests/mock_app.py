@@ -23,13 +23,13 @@ from exit_task import PATTERNS
 
 class MockClient:
     def create(self, **options):
-        if options.get("text", {}).get("format", {}).get("name") == "subscription_reply":
+        if options.get("text", {}).get("format", {}).get("name") in ("subscription_reply", "subscription_agent_reply"):
             data = json.loads(options["input"][0]["content"][0]["text"])
             evidence = data["evidence"]
             rows = [{"text": "固定模拟摘录（非真实模型分析）：" + row["quote"], "citations": [row["id"]]} for row in evidence[:7]]
             if data.get("calculation") and rows:
                 rows[0]["text"] = "固定模拟测算：" + data["calculation"]["amount"] + "。" + rows[0]["text"]
-            payload = {"paragraphs": rows or [{"text": "固定模拟：没有取得可引用资料。", "citations": []}], "follow_up": ""}
+            payload = {"paragraphs": rows or [{"text": "固定模拟：没有取得可引用资料。", "citations": []}], "follow_up": "", "calculations": []}
             return {"output": [{"type": "message", "content": [{"type": "output_text", "text": json.dumps(payload)}]}]}
         findings, observations = [], []
         stage, focus = "unknown", "overview"

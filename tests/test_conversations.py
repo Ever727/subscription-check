@@ -58,6 +58,15 @@ class ConversationTest(unittest.TestCase):
             result = app.chat_request({"preview_id": preview["preview_id"], "consent": True, "model_id": PROFILE.id})
         return result, client
 
+    def test_explicit_region_is_in_preview_and_task_scope(self):
+        preview = self.preview(scope={"region": "HK"})
+        self.assertIn("香港", preview["content"][0]["text"])
+        with patch("app.connect", return_value=client_with(turn(*COMPLETE_TERMS, region="US"))):
+            app.chat_request({"preview_id": preview["preview_id"], "consent": True})
+        self.assertEqual(self.store.snapshot(FIRST_CHAT)["context"]["scope"]["region"], "HK")
+        with self.assertRaises(ValueError):
+            self.preview(scope={"region": "not a valid region"})
+
     def test_preview_is_temporary_and_successful_turn_is_automatically_saved(self):
         preview = self.preview()
         self.assertEqual(self.store.list(), [])

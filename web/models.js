@@ -45,6 +45,7 @@ export function setupModels(post, onChange) {
   let webId = "";
   let editing;
   let busy = false;
+  let trial = false;
 
   const selected = () => profiles.find((profile) => profile.id === selectedId);
 
@@ -89,7 +90,22 @@ export function setupModels(post, onChange) {
   }
 
   function update(next, prefer = selectedId) {
+    trial = next.trial === true;
     profiles = next.models || [];
+    picker.hidden = trial;
+    document.querySelector("#open-model-settings").hidden = trial;
+    if (trial) {
+      // The host chooses the model. Do not overwrite a local model preference
+      // or offer any settings, key entry or provider discovery in this mode.
+      selectedId = next.default_model_id || profiles[0]?.id || "";
+      const fixed = selected();
+      picker.replaceChildren(...(fixed ? [option(fixed.id, fixed.label)] : []));
+      picker.disabled = true;
+      if (dialog.open) dialog.close();
+      dialog.hidden = true;
+      onChange();
+      return;
+    }
     selectedId = profiles.some((profile) => profile.id === prefer) ? prefer : (next.default_model_id || profiles[0]?.id || "");
     webId = next.web_model_id || "";
     syncPicker();
@@ -142,6 +158,7 @@ export function setupModels(post, onChange) {
   }
 
   function open() {
+    if (trial) return;
     if (!dialog.open) {
       if (!busy) fill(selected());
       dialog.showModal();
@@ -162,7 +179,7 @@ export function setupModels(post, onChange) {
   }
 
   async function perform(waitText, action) {
-    if (busy) return;
+    if (trial || busy) return;
     lockControls(true);
     message(waitText);
     try {
@@ -175,6 +192,7 @@ export function setupModels(post, onChange) {
   }
 
   picker.addEventListener("change", () => {
+    if (trial) return;
     if (picker.value === "manage") {
       picker.value = selectedId;
       open();
@@ -241,7 +259,7 @@ export function setupModels(post, onChange) {
     });
   });
   webPicker.addEventListener("change", () => {
-    if (busy) return;
+    if (trial || busy) return;
     const id = webPicker.value;
     lockControls(true);
     webStatus.hidden = false;
@@ -258,7 +276,7 @@ export function setupModels(post, onChange) {
   return {
     open, selected, update,
     disable(value) {
-      picker.disabled = value;
+      picker.disabled = trial || value;
     },
   };
 }

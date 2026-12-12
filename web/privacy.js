@@ -110,21 +110,28 @@ function blobURL(data) {
 
 export function previewDialog(preview, signal) {
   if (signal?.aborted) return Promise.resolve(false);
-  const dialog = node("dialog", "", "privacy-dialog");
+  const dialog = node("dialog", "", "privacy-dialog send-preview");
   const urls = [];
   const heading = node("h2", "确认这次发送的内容");
   heading.id = "send-preview-title";
   heading.tabIndex = -1;
   heading.setAttribute("autofocus", "");
   dialog.setAttribute("aria-labelledby", heading.id);
-  dialog.append(heading);
-  dialog.append(node("p", "接收方：" + preview.recipient), node("p", "模型：" + preview.model));
+  const body = node("div", "", "preview-body");
+  body.tabIndex = 0;
+  body.setAttribute("role", "region");
+  body.setAttribute("aria-label", "接收方和发送内容");
+  dialog.append(heading, body);
+  body.append(node("p", "接收方：" + preview.recipient), node("p", "模型：" + preview.model));
   if (preview.web_recipient) {
-    dialog.append(node("p", "网页查询服务：" + preview.web_recipient));
-    if (preview.web_model) dialog.append(node("p", "网页查询模型：" + preview.web_model));
+    body.append(node("p", "网页查询服务：" + preview.web_recipient));
+    if (preview.web_model) body.append(node("p", "网页查询模型：" + preview.web_model));
   }
-  dialog.append(node("p", "会话内容和分析结果自动保存在这台电脑，可从历史会话继续或删除。", "hint"));
-  dialog.append(node("p", "以下是本轮材料和会携带的历史摘要。公开链接和查询请求会使用网页工具，查询时发送相关公开链接、服务名称和购买渠道。", "hint"));
+  body.append(node("p", preview.storage_notice || "会话内容和分析结果自动保存在这台电脑，可从历史会话继续或删除。", "hint"));
+  const webNotice = preview.web_mode === "disabled"
+    ? "邀请试用不联网查找条款。"
+    : "联网查询可能发送公开链接、服务名、地区和购买渠道。缺少关键条款时，内置搜索可补查一轮。";
+  body.append(node("p", "以下是本轮材料和会携带的历史摘要。" + webNotice + "计算输入有误时，模型可根据已有材料修正一次。", "hint"));
   const materials = node("div", "", "preview-materials");
   for (const part of preview.content) {
     if (part.type === "input_text") {
@@ -144,7 +151,7 @@ export function previewDialog(preview, signal) {
       materials.append(link, node("p", "此文件将整体发送，请先在外部工具完成脱敏。", "hint"));
     }
   }
-  dialog.append(materials);
+  body.append(materials);
   const check = node("input");
   check.type = "checkbox";
   const label = node("label", "", "review-consent");
@@ -156,7 +163,7 @@ export function previewDialog(preview, signal) {
   check.addEventListener("change", () => { send.disabled = !check.checked; });
   const actions = node("div", "", "dialog-actions");
   actions.append(back, send);
-  dialog.append(label, actions, node("p", "本机清除不能撤回已发送给模型服务商的材料。", "hint"));
+  dialog.append(label, actions, node("p", "删除会话不能撤回已发送给模型服务商的材料。", "hint"));
   document.body.append(dialog);
   return new Promise(resolve => {
     let accepted = false;

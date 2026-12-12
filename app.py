@@ -65,18 +65,36 @@ def chat_request(data):
 
 
 def start_chat(data):
-    connection = PROFILES.resolve(data.get("model_id"))
-    draft = SESSIONS.consume(data, connection.profile)
-    try:
-        return JOBS.submit(lambda control: run_chat(draft, connection, control))
-    except Exception:
-        SESSIONS.failed(draft)
-        raise
+    return start_analysis(data, PROFILES.resolve(data.get("model_id")), SESSIONS, JOBS)
 
 
-def run_chat(draft, connection, control=None):
+def start_analysis(data, connection, sessions, jobs, **options):
+    # Start, commit and delete all take the job lock before the session lock.
+    with jobs.lock:
+        draft = sessions.consume(data, connection.profile)
+        try:
+            def work(control):
+                return run_chat(draft, connection, control, sessions=sessions, **options)
+            return jobs.submit(work, conversation_id=draft["id"])
+        except Exception:
+            sessions.failed(draft)
+            raise
+
+
+def delete_conversation(data, *, sessions=None, jobs=None):
+    sessions = sessions or SESSIONS
+    jobs = jobs or JOBS
+    with jobs.lock:
+        result = sessions.end(data, delete=True)
+        jobs.forget_conversation(data["conversation_id"])
+        return result
+
+
+def run_chat(draft, connection, control=None, *, sessions=None, client_factory=None, allow_web=True):
+    sessions = sessions or SESSIONS
+    client_factory = client_factory or connect
     try:
-        client = connect(connection)
+        client = client_factory(connection)
 
         def preview_web_client(_):
             selected = draft.get("web_connection")
@@ -84,10 +102,10 @@ def run_chat(draft, connection, control=None):
                 raise ModelError("网页工具配置已变更，请重新发送。")
             if not selected.profile.web:
                 raise ModelError("请在模型配置里为网页工具选择一个支持联网的 Responses 模型。")
-            return client if selected == connection else connect(selected)
+            return client if selected == connection else client_factory(selected)
 
         turn = analyze_chat({**draft["payload"], "consent": True, "analysis_mode": "model"}, lambda: client, preview_web_client,
-                            previous=draft["previous"], prepared_content=draft["content"],
+                            previous=draft["previous"], prepared_content=draft["content"], allow_web=allow_web,
                             web_search=search_public_web if draft.get("web_connection") is None else None,
                             progress=control.progress if control else None)
         compose_answer(client, turn.message, turn.answer, turn.context,
@@ -99,10 +117,10 @@ def run_chat(draft, connection, control=None):
         def save():
             if control:
                 turn.answer["analysis_process"] = control.events()
-            return SESSIONS.append(draft, turn, connection.profile.label)
+            return sessions.append(draft, turn, connection.profile.label)
         return control.commit(save) if control else save()
     finally:
-        SESSIONS.failed(draft)
+        sessions.failed(draft)
 
 
 def confirm_request(data):
@@ -130,7 +148,7 @@ POST_HANDLERS = {
     "/api/confirm": confirm_request,
     "/api/conversations/save": lambda data: SESSIONS.save(data),
     "/api/conversations/end": lambda data: SESSIONS.end(data),
-    "/api/conversations/delete": lambda data: SESSIONS.end(data, delete=True),
+    "/api/conversations/delete": delete_conversation,
     "/api/models/save": lambda data: PROFILES.save(data),
     "/api/models/test": lambda data: test_connection(model_connection(data)),
     "/api/models/discover": discover_models,
@@ -206,7 +224,8 @@ class Handler(BaseHTTPRequestHandler):
         name, content_type = asset
         self.send_content(200, content_type, (WEB / name).read_bytes())
 
-    def get_history(self, path):
+    def get_history(self, path, sessions=None):
+        sessions = sessions or SESSIONS
         if not self.local_origin():
             self.send_json(403, {"error": "请在本机打开历史会话。"})
             return
@@ -214,11 +233,11 @@ class Handler(BaseHTTPRequestHandler):
         attachment = FILE_PATH.fullmatch(path)
         try:
             if path == HISTORY_PATH:
-                self.send_json(200, {"conversations": HISTORY.list()})
+                self.send_json(200, {"conversations": sessions.history.list()})
             elif chat:
-                self.send_json(200, SESSIONS.read(chat[1]))
+                self.send_json(200, sessions.read(chat[1]))
             elif attachment:
-                name, content_type, content = SESSIONS.attachment(attachment[1], int(attachment[2]), int(attachment[3]))
+                name, content_type, content = sessions.attachment(attachment[1], int(attachment[2]), int(attachment[3]))
                 self.send_content(200, content_type, content, filename=name)
             else:
                 self.send_json(404, {"error": "页面不存在。"})
@@ -227,14 +246,19 @@ class Handler(BaseHTTPRequestHandler):
         except sqlite3.Error:
             self.send_json(500, {"error": HISTORY_FAILURE})
 
+    preview_limit = MAX_BODY
+
+    def post_handler(self):
+        return POST_HANDLERS.get(self.path)
+
     def do_POST(self):
-        handler = POST_HANDLERS.get(self.path)
+        handler = self.post_handler()
         try:
             length = int(self.headers.get("Content-Length", "0"))
         except ValueError:
             self.send_json(400, {"error": "无法读取请求长度。"})
             return
-        limit = MAX_BODY if self.path == "/api/preview" else 24_000
+        limit = self.preview_limit if self.path == "/api/preview" else 24_000
         if not 0 < length <= limit:
             self.send_json(413, {"error": "提交内容过大或为空。"})
             return

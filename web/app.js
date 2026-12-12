@@ -20,6 +20,8 @@ const chatWorkspace = document.querySelector("#chat-workspace");
 const chatScroll = document.querySelector("#chat-scroll");
 const chatTitle = document.querySelector("#chat-title");
 const mobileLayout = window.matchMedia("(max-width: 740px)");
+const logout = document.querySelector("#trial-logout");
+const trialQuota = document.querySelector("#trial-quota");
 
 const draft = [];
 const filesByTurn = new Map();
@@ -40,6 +42,7 @@ let active = { id: "", turn: 0, revision: 0, saved: false, load: null };
 let preparingFiles = false;
 let historyVersion = 0;
 let config;
+let leavingTrial = false;
 const modelControls = setupModels(post, () => {
   errorMessage("");
   updateComposer();
@@ -58,25 +61,68 @@ function errorMessage(text) {
 }
 
 function conversationBusy() {
-  return preparingFiles || Boolean(active.load) || pendingChats.has(active.id);
+  return leavingTrial || preparingFiles || Boolean(active.load) || pendingChats.has(active.id);
+}
+
+function trialExhausted() {
+  return config?.trial === true && config.remaining_turns === 0;
+}
+
+function showTrialQuota(remaining) {
+  if (!config?.trial || !Number.isInteger(remaining)) return;
+  // A focus refresh from another tab can finish after our latest accepted send.
+  if (remaining > config.remaining_turns) return;
+  config.remaining_turns = remaining;
+  trialQuota.hidden = false;
+  trialQuota.textContent = remaining > 0 ? "试用剩余 " + remaining + " 轮" : "试用次数已用完";
+  trialQuota.title = remaining > 0 ? "每次确认发送使用一轮" : "仍可查看和删除已有会话";
+  document.querySelector("#examples").hidden = trialExhausted();
+  if (trialExhausted()) {
+    message.placeholder = "本邀请码的试用次数已用完，仍可查看和删除历史会话。";
+    document.querySelector("#welcome-description").textContent = message.placeholder;
+  }
+}
+
+async function refreshTrialQuota() {
+  if (!config?.trial || leavingTrial || trialExhausted()) return;
+  try {
+    const settings = await jsonRequest("/api/config");
+    showTrialQuota(settings.remaining_turns);
+    updateComposer();
+  } catch { /* Retain the last known quota. Server checks each subsequent send. */ }
+}
+
+function leaveTrial() {
+  if (leavingTrial) return;
+  leavingTrial = true;
+  try { sessionStorage.removeItem("subscription-active-jobs"); } catch { /* Storage is optional. */ }
+  ++historyVersion;
+  openConversation("", false);
+  historyList.replaceChildren();
+  location.replace("/");
 }
 
 function updateComposer() {
   message.style.height = "auto";
   message.style.height = Math.min(message.scrollHeight, 180) + "px";
   const busy = conversationBusy();
-  send.disabled = busy || (!message.value.trim() && !draft.length);
+  const blocked = busy || trialExhausted();
+  send.disabled = blocked || (!message.value.trim() && !draft.length);
   send.textContent = pendingChats.has(active.id) ? "处理中…" : "预览并发送";
-  attach.disabled = busy;
-  message.readOnly = busy;
+  attach.disabled = blocked || !config;
+  message.readOnly = blocked;
   modelControls.disable(busy);
-  for (const field of document.querySelectorAll("#task-inputs input, #task-inputs select")) field.disabled = busy;
+  for (const field of document.querySelectorAll("#task-inputs input, #task-inputs select")) field.disabled = blocked;
   document.querySelector("#delete-chat").hidden = !active.saved;
   document.querySelector("#delete-chat").disabled = busy;
-  for (const button of document.querySelectorAll("[data-review-turn]")) button.disabled = busy || Number(button.dataset.reviewTurn) !== active.turn;
+  for (const button of document.querySelectorAll("[data-review-turn]")) {
+    button.disabled = busy || Number(button.dataset.reviewTurn) !== active.turn ||
+      (trialExhausted() && button.classList.contains("preview-recalculation"));
+  }
 }
 
 function storeJobs() {
+  if (leavingTrial) return;
   try { sessionStorage.setItem("subscription-active-jobs", JSON.stringify([...runningJobs].map(([id, job]) => [id, job.job_id, job.expectedNumber]))); }
   catch { /* Saving opaque progress tokens is optional. */ }
 }
@@ -90,6 +136,7 @@ async function pollAnalysis(id) {
       result = await jsonRequest("/api/jobs/" + encodeURIComponent(job.job_id));
       failures = 0;
     } catch (error) {
+      if (leavingTrial) throw error;
       if (error.status === 404) {
         runningJobs.delete(id); pendingChats.delete(id); storeJobs();
         throw error;
@@ -159,7 +206,7 @@ async function stopAnalysis(id) {
 
 function retryAnalysis(id) {
   const record = pendingTurns.get(id);
-  if (!record || active.id !== id || conversationBusy()) return;
+  if (!record || active.id !== id || conversationBusy() || trialExhausted()) return;
   if (message.value.trim() || draft.length) {
     record.error = "输入框里还有新草稿，请先处理草稿再重试这一轮。";
     paintPendingTurn(id);
@@ -168,7 +215,7 @@ function retryAnalysis(id) {
   message.value = record.text;
   draft.push(...record.files.map(file => ({ ...file, url: URL.createObjectURL(file.file) })));
   document.querySelector("#update-kind").value = record.updateKind;
-  for (const key of ["service", "channel", "plan"]) document.querySelector("#scope-" + key).value = record.scope[key] || "";
+  for (const key of ["service", "channel", "plan", "region"]) document.querySelector("#scope-" + key).value = record.scope[key] || "";
   discardPendingTurn(id);
   renderDraft(); updateComposer();
   form.requestSubmit();
@@ -210,7 +257,7 @@ function paintPendingTurn(id) {
   failure.hidden = !failure.textContent;
   stop.hidden = !runningJobs.has(id);
   stop.disabled = record.status === "cancelling";
-  retry.hidden = runningJobs.has(id) || !(record.text || record.files?.length);
+  retry.hidden = trialExhausted() || runningJobs.has(id) || !(record.text || record.files?.length);
   resume.hidden = record.status !== "disconnected";
 }
 
@@ -315,7 +362,7 @@ function renderDraft() {
 }
 
 async function addFiles(files) {
-  if (conversationBusy()) return;
+  if (conversationBusy() || trialExhausted()) return;
   if (!config) {
     errorMessage("暂时无法读取附件设置，请刷新页面后重试。");
     return;
@@ -332,11 +379,12 @@ async function addFiles(files) {
     let suffix = file.name.match(/\.[^.]+$/)?.[0].toLowerCase() || "";
     const format = config.file_types[suffix];
     if (!format) {
-      issue ||= "支持 PNG、JPG、WebP、PDF、DOCX、TXT 和 Markdown。";
+      issue ||= config.trial ? "试用仅支持 TXT 和 Markdown（.md）文本文件。" : "支持 PNG、JPG、WebP、PDF、DOCX、TXT 和 Markdown。";
     } else if (draft.length >= config.max_files) {
       issue ||= "每条消息最多可加 " + config.max_files + " 个附件。";
     } else if (!file.size || file.size > config.max_file_bytes || bytes + file.size > config.max_total_bytes) {
-      issue ||= "请添加有效文件。单个文件最多 8 MB，合计最多 20 MB。";
+      issue ||= config.trial ? "请添加非空文本文件，单个文件最多 " + Math.ceil(config.max_file_bytes / 1024) + " KiB。"
+        : "请添加有效文件。单个文件最多 8 MB，合计最多 20 MB。";
     } else {
       try {
         if (format.kind === "image") {
@@ -442,7 +490,7 @@ function openConversation(id, navigate = true) {
   active.preview?.abort();
   active.fileEdit?.abort();
   active = { id, turn: 0, revision: 0, saved: false, load: null };
-  for (const field of document.querySelectorAll("#task-inputs input")) field.value = "";
+  for (const field of document.querySelectorAll(".scope-inputs input, .scope-inputs select")) field.value = "";
   document.querySelector("#update-kind").value = "supplement";
   clearDraft();
   filesByTurn.clear();
@@ -500,22 +548,43 @@ async function restoreConversation(view) {
 
 async function loadSetup() {
   const [settings, examples] = await Promise.allSettled([
-    fetch("/api/config").then((response) => response.json()),
+    jsonRequest("/api/config"),
     fetch("/examples.json").then((response) => response.json()),
   ]);
   if (settings.status === "fulfilled" && settings.value.file_types) {
     config = settings.value;
+    const regions = document.querySelector("#scope-region");
+    for (const [code, name] of Object.entries(config.regions || {})) {
+      const option = element("option", name);
+      option.value = code;
+      regions.append(option);
+    }
     fileInput.accept = Object.keys(config.file_types).join(",");
+    fileInput.multiple = config.max_files > 1;
     message.maxLength = config.max_message_chars;
+    const storage = document.querySelector("#storage-notice");
+    const description = document.querySelector("#welcome-description");
+    storage.hidden = description.hidden = false;
+    if (config.trial) {
+      logout.hidden = false;
+      storage.textContent = config.storage_notice;
+      description.textContent = "请只使用演示材料。粘贴文字或添加 TXT、MD 文件即可开始。试用期间不联网查询。";
+      message.placeholder = "粘贴演示条款，或添加 TXT、MD 文件。请勿提交个人信息。";
+      showTrialQuota(config.remaining_turns);
+    } else {
+      document.querySelector("#delete-chat").textContent = "删除本机历史";
+      message.placeholder = "粘贴条款或链接，添加截图或文件，也可以说「帮我查这个会员怎么续费」。";
+    }
     modelControls.update(config);
-  } else if (settings.status === "fulfilled" && settings.value.error) {
-    errorMessage(settings.value.error);
+  } else {
+    errorMessage(settings.reason?.message || settings.value?.error || "无法读取配置，请刷新后重试。");
   }
   if (examples.status === "fulfilled" && Array.isArray(examples.value)) {
     for (const example of examples.value) {
       const button = element("button", example.label, "example");
       button.type = "button";
       button.addEventListener("click", () => {
+        if (trialExhausted()) return;
         message.value = example.message;
         errorMessage("");
         updateComposer();
@@ -643,10 +712,24 @@ function webBlock(result) {
     const reads = Array.isArray(research.reads) ? research.reads : [];
     const details = element("section", "", "research-details");
     details.append(element("h3", `查找记录 · ${queries.length} 次搜索 · ${research.source_count || 0} 页正文`));
+    const gap = result.analysis?.follow_up;
+    const skipped = result.analysis?.scope_mismatches;
+    if (skipped) details.append(element("p", "已排除 " + skipped + " 页地区或购买渠道不符的资料。", "hint"));
+    if (gap) {
+      const notes = {
+        complete: "已分析补查取得的新正文，具体结论见回答和引用。",
+        no_new_evidence: "补查未取得可用的新正文。",
+        time_limit: "已达到网页查找时限，未再补查。",
+        search_error: "本次补查未完成，已保留首轮资料。",
+        analysis_error: "未能分析补查页面，已保留首轮资料。",
+      };
+      if (notes[gap.status]) details.append(element("p", notes[gap.status], "hint"));
+    }
     if (queries.length) {
       const list = element("ol");
       for (const query of queries) {
-        list.append(element("li", query.query + (query.status === "error" ? "（本次搜索未完成）" : "")));
+        const label = query.by === "model" ? "补查" + (query.topic || "相关条款") + " · " : "";
+        list.append(element("li", label + query.query + (query.status === "error" ? "（本次搜索未完成）" : "")));
       }
       details.append(list);
     }
@@ -678,9 +761,11 @@ async function jsonRequest(path, options) {
     response = await fetch(path, options);
     data = await response.json();
   } catch {
-    throw new Error("暂时无法连接本地服务，请重试。");
+    throw new Error(config?.trial ? "暂时无法连接试用服务，请重试。" : "暂时无法连接服务，请重试。");
   }
   if (!response.ok) {
+    if (response.status === 401 && (config?.trial || path === "/api/config")) leaveTrial();
+    if (response.status === 429 && (path === "/api/preview" || path === "/api/chat/start")) refreshTrialQuota();
     const error = new Error(data.error || "这次请求未完成，请重试。");
     error.status = response.status;
     throw error;
@@ -740,9 +825,9 @@ function estimateBlock(data, evidence, english = false) {
   return block;
 }
 
-function renderAnswer(body, data, id, number) {
+function renderAnswer(body, data, id, number, originalQuestion) {
   if (data.reply?.paragraphs?.length || (data.analysis_mode === "model" && Array.isArray(data.reply?.paragraphs))) {
-    renderWrittenAnswer(body, data, id, number);
+    renderWrittenAnswer(body, data, id, number, originalQuestion);
     return;
   }
   const nodes = [];
@@ -874,11 +959,30 @@ function renderAnswer(body, data, id, number) {
   body.replaceChildren(...nodes);
 }
 
+function archivedFormula(calculation) {
+  // Older saved results only contain a variable expression and checked inputs.
+  const values = new Map((calculation.inputs || []).map(item => [item.name, item.value]));
+  const expression = calculation.expression || "";
+  if (!expression || !values.size || !/^[a-zA-Z0-9_+*/().\s-]+$/.test(expression)) return "";
+  let complete = true;
+  const formula = expression.replace(/[a-zA-Z][a-zA-Z0-9_]*/g, name => {
+    const value = values.get(name);
+    if (typeof value !== "string" || !/^[+-]?\d+(?:\.\d+)?$/.test(value)) { complete = false; return ""; }
+    return value.startsWith("-") ? "(" + value + ")" : value;
+  });
+  return complete ? formula.replaceAll("*", "×").replaceAll("/", "÷") : "";
+}
+
 function calculationEvidence(calculations, sources, evidence, english) {
   const section = element("section", "", "evidence-section calculation-evidence");
   section.append(element("h3", english ? "Calculation details" : "计算依据"));
   const units = english ? { number: "", count: "", percent: "%" }
-    : { CNY: "人民币元", USD: "美元", EUR: "欧元", GBP: "英镑", number: "", count: "", percent: "%", month: "个月", year: "年" };
+    : { CNY: "人民币元", USD: "美元", EUR: "欧元", GBP: "英镑", number: "", count: "", percent: "%", month: "个月", year: "年",
+      week: "周", day: "天", hour: "小时" };
+  const quantity = (value, unit) => {
+    const suffix = units[unit] ?? unit ?? "";
+    return value + (suffix ? " " + suffix : "");
+  };
   for (const calculation of calculations) {
     const row = element("section", "", "calculation-record");
     const label = element("h4", calculation.label || (english ? "Calculation" : "费用计算"));
@@ -886,12 +990,24 @@ function calculationEvidence(calculations, sources, evidence, english) {
     row.append(label);
     if (calculation.status === "complete" && typeof calculation.result === "string"
         && /^-?\d+(?:\.\d+)?$/.test(calculation.result)) {
-      const unit = units[calculation.unit] ?? calculation.unit ?? "";
-      const expression = calculation.formula || calculation.expression || "";
+      const expression = calculation.formula || archivedFormula(calculation);
       // Formulas and assumptions are public calculation records. They belong
       // with the citations, not in a second copy of the main answer.
-      row.append(element("p", (english ? "Formula: " : "计算式：") + expression + " = "
-        + calculation.result + (unit ? " " + unit : ""), "calculation-formula"));
+      const prefix = expression ? (english ? "Formula: " : "计算式：") + expression + " = " : (english ? "Result: " : "结果：");
+      row.append(element("p", prefix + quantity(calculation.result, calculation.unit), "calculation-formula"));
+      const inputs = element("ul", "", "calculation-inputs");
+      for (const input of calculation.inputs || []) {
+        if (!input || typeof input.value !== "string" || !/^[+-]?\d+(?:\.\d+)?$/.test(input.value)) continue;
+        const source = sources?.[input.source_id];
+        const earlier = calculations.find(item => item.id === input.source_id && item.status === "complete");
+        const origin = earlier?.label || (input.source_id === "user" ? (english ? "Your question" : "本轮提问")
+          : source?.source || (english ? "Source" : "原文"));
+        const quote = !earlier && input.quote ? "「" + input.quote + "」" : "";
+        const item = element("li", origin + quote + " → " + quantity(input.value, input.unit));
+        if (source) item.append(evidence.cite([source]));
+        inputs.append(item);
+      }
+      if (inputs.children.length) row.append(element("p", english ? "Inputs and sources" : "数值与来源", "hint"), inputs);
       const assumptions = (calculation.assumptions || []).filter(value => typeof value === "string" && value.trim());
       if (assumptions.length) {
         row.append(element("p", english ? "Assumptions" : "计算前提", "hint"));
@@ -909,7 +1025,7 @@ function calculationEvidence(calculations, sources, evidence, english) {
   return section;
 }
 
-function renderWrittenAnswer(body, data, id, number) {
+function renderWrittenAnswer(body, data, id, number, originalQuestion) {
   const reply = data.reply;
   const english = reply.language?.startsWith("en");
   const modelMode = data.analysis_mode === "model";
@@ -921,6 +1037,7 @@ function renderWrittenAnswer(body, data, id, number) {
   main.lang = reply.language || "zh-CN";
   for (const paragraph of reply.paragraphs) {
     const row = element("p", paragraph.text, "answer-paragraph");
+    if (paragraph.kind === "risk" || paragraph.kind === "comparison") row.classList.add("answer-" + paragraph.kind);
     row.append(evidence.cite((paragraph.citations || []).map(ref => reply.sources?.[ref]).filter(Boolean)));
     main.append(row);
   }
@@ -954,10 +1071,12 @@ function renderWrittenAnswer(body, data, id, number) {
   const calculationReviewIds = Array.isArray(data.calculation_review_ids) ? new Set(data.calculation_review_ids) : null;
   const awaitingSources = calculations.filter(item => item.status === "needs_confirmation")
     .flatMap(item => (item.source_ids || []).map(ref => reply.sources?.[ref]).filter(Boolean));
+  const remaining = modelMode ? data.recalculation?.review_ids : undefined;
   const calculationReview = review => modelMode && review.evidence?.requires_review
-    && /模型读图|模型读文档/.test(review.evidence.method || "")
-    && awaitingSources.some(source => (source.id && (source.id === review.evidence_id || source.id === review.evidence.id))
-      || evidenceKey(source) === evidenceKey(review.evidence));
+    && (remaining?.includes(review.evidence_id)
+      || /模型读图|模型读文档/.test(review.evidence.method || "")
+        && awaitingSources.some(source => (source.id && (source.id === review.evidence_id || source.id === review.evidence.id))
+          || evidenceKey(source) === evidenceKey(review.evidence)));
   const reviews = (data.reviews || []).filter(review => accountFields.has(review.field)
     || (calculating && costFields.has(review.field) && (calculationReviewIds === null || calculationReviewIds.has(review.evidence_id)))
     || calculationReview(review)
@@ -972,7 +1091,9 @@ function renderWrittenAnswer(body, data, id, number) {
     for (const review of reviews) {
       const row = element("div", "", "review-item");
       const label = element("p", english ? review.field.replaceAll("_", " ") : review.label);
-      if (review.field === "cost_input") label.append(document.createTextNode("：" + review.value));
+      if (review.field === "cost_input" || (calculationReview(review) && review.value)) {
+        label.append(document.createTextNode((english ? ": " : "：") + review.value));
+      }
       label.append(evidence.cite([review.evidence]));
       row.append(label, reviewButton(body, id, number, review.evidence_id, review.replace ? "replace" : "confirm",
         english ? (review.replace ? "Use this evidence" : "Confirm extraction")
@@ -988,6 +1109,26 @@ function renderWrittenAnswer(body, data, id, number) {
       section.append(row);
     }
     main.append(section);
+  }
+  if (Array.isArray(remaining) && !remaining.length && id === active.id && number === active.turn) {
+    const preview = element("button", english ? "Preview recalculation" : "预览原问题并重新测算", "secondary preview-recalculation");
+    preview.type = "button";
+    preview.dataset.reviewTurn = String(number);
+    preview.addEventListener("click", () => {
+      if (active.id !== id || number !== active.turn || conversationBusy() || !preview.isConnected) return;
+      if (message.value.trim() || draft.length || document.querySelector("#update-kind").value !== "supplement"
+          || Array.from(document.querySelectorAll(".scope-inputs input, .scope-inputs select")).some(field => field.value.trim())) {
+        errorMessage(english ? "Please finish your current draft before recalculating." : "输入框里还有草稿或补充说明，请先处理后再重新测算。");
+        return;
+      }
+      // Use only the reviewed conversation context. Never reattach a file or
+      // bypass the normal preview, model choice and explicit send consent.
+      message.value = originalQuestion?.trim() || (english
+        ? "Recalculate using the reviewed evidence and the previous conditions." : "请按刚核对的依据和上一次的条件重新测算。");
+      updateComposer();
+      form.requestSubmit();
+    });
+    main.append(preview);
   }
   if (data.review_history?.length) {
     const audit = element("section", "", "evidence-section review-history");
@@ -1082,17 +1223,17 @@ function appendTurn(text, files, modelLabel) {
 function appendSavedTurn(saved, id) {
   filesByTurn.set(saved.number, saved.attachments);
   const turn = appendTurn(saved.message, saved.attachments, saved.model_label);
-  renderAnswer(turn.body, saved.answer, id, saved.number);
+  renderAnswer(turn.body, saved.answer, id, saved.number, saved.message);
   return turn;
 }
 
 form.addEventListener("submit", async (event) => {
   event.preventDefault();
-  if (conversationBusy() || (!message.value.trim() && !draft.length)) return;
+  if (conversationBusy() || trialExhausted() || (!message.value.trim() && !draft.length)) return;
   const model = modelControls.selected();
   if (!model?.ready) {
-    errorMessage(config ? "请先在模型配置里添加可用模型。" : "暂时无法连接本地服务，请刷新页面。");
-    if (config) modelControls.open();
+    errorMessage(config?.trial ? "试用模型暂不可用，请稍后重试。" : config ? "请先在模型配置里添加可用模型。" : "暂时无法连接服务，请刷新页面。");
+    if (config && !config.trial) modelControls.open();
     return;
   }
   if (draft.some((item) => item.kind === "image" && !model.images || item.suffix === ".pdf" && !model.pdf)) {
@@ -1110,9 +1251,9 @@ form.addEventListener("submit", async (event) => {
   const text = message.value;
   const files = [...draft];
   const updateKind = document.querySelector("#update-kind").value;
-  const scope = Object.fromEntries(["service", "channel", "plan"].map(key => [key, document.querySelector("#scope-" + key).value.trim()]));
+  const scope = Object.fromEntries(["service", "channel", "plan", "region"].map(key => [key, document.querySelector("#scope-" + key).value.trim()]));
   const turn = appendTurn(text, files, model.label);
-  const pending = element("p", "正在本机准备发送预览…");
+  const pending = element("p", config?.trial ? "正在准备发送预览…" : "正在本机准备发送预览…");
   pending.dataset.pending = "";
   turn.body.append(pending);
   turn.assistant.scrollIntoView({ block: "nearest" });
@@ -1138,6 +1279,7 @@ form.addEventListener("submit", async (event) => {
     }
     pending.textContent = "正在提交已确认的材料…";
     const started = await post("/api/chat/start", { preview_id: preview.preview_id, consent: true, model_id: model.id });
+    showTrialQuota(started.remaining_turns);
     // The accepted message owns separate attachment URLs. Clearing the composer
     // must not revoke images that are now visible in the conversation.
     const sentFiles = files.map(file => ({ ...file, url: URL.createObjectURL(file.file) }));
@@ -1151,7 +1293,7 @@ form.addEventListener("submit", async (event) => {
     if (active === view) {
       clearDraft();
       document.querySelector("#update-kind").value = "supplement";
-      for (const field of document.querySelectorAll("#task-inputs input")) field.value = "";
+      for (const field of document.querySelectorAll(".scope-inputs input, .scope-inputs select")) field.value = "";
     }
     paintPendingTurn(id);
     updateComposer();
@@ -1233,6 +1375,21 @@ for (const control of [document.querySelector("#history-close"), historyBackdrop
   control.addEventListener("click", () => expandHistory(false, true));
 }
 document.querySelector("#open-model-settings").addEventListener("click", () => expandHistory(false));
+logout.addEventListener("click", async () => {
+  if (!config?.trial || logout.disabled) return;
+  const note = document.querySelector("#trial-logout-error");
+  logout.disabled = true;
+  note.hidden = true;
+  try {
+    await post("/api/logout", {});
+    leaveTrial();
+  } catch (error) {
+    if (leavingTrial) return;
+    note.textContent = error.message;
+    note.hidden = false;
+    logout.disabled = false;
+  }
+});
 mobileLayout.addEventListener("change", () => expandHistory(false));
 document.addEventListener("keydown", (event) => {
   if (historyPanel.dataset.open !== "true" || document.querySelector("dialog[open]")) return;
@@ -1246,6 +1403,7 @@ document.addEventListener("keydown", (event) => {
 });
 window.addEventListener("popstate", () => openConversation(locationConversation(), false));
 window.addEventListener("focus", loadHistory);
+window.addEventListener("focus", refreshTrialQuota);
 
 openConversation(locationConversation(), false);
 loadHistory();

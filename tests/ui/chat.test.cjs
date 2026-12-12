@@ -58,7 +58,8 @@ async function boot(t, options = {}) {
     if (url === '/api/preview/cancel') { state.previewCancelled++; return response({}); }
     if (url === '/api/confirm') {
       state.confirmations.push(body);
-      state.saved = state.saved.map(turn => turn.number === body.turn ? { ...turn, answer: { ...turn.answer, reviews: [] } } : turn);
+      state.saved = state.saved.map(turn => turn.number === body.turn ? { ...turn,
+        answer: options.reviewAnswer?.(turn.answer, body) ?? { ...turn.answer, reviews: [] } } : turn);
       return response({ revision: 2 });
     }
     if (url === '/api/chat/start') {
@@ -626,7 +627,17 @@ test('pending model calculation exposes only related image and PDF evidence conf
     { evidence_id: 'unrelated-image', field: 'minimum', label: '无关图片', evidence: { ...imageSource, id: 'unrelated-image', quote: '另一份无关材料' } },
     { evidence_id: 'price-source', field: 'cycle', label: '网页周期', evidence: { ...fixture.source, requires_review: true } },
   ];
-  const h = await boot(t, { restore: true, saved: [{ ...savedTurn, answer: fixture.data }] });
+  const originalQuestion = '请按截图和文件中的价格比较年付与月付。';
+  const h = await boot(t, { restore: true, saved: [{ ...savedTurn, message: originalQuestion, answer: fixture.data,
+    attachments: [{ name: 'masked.png', kind: 'image', url: '/api/conversations/' + identifier + '/1/1' }] }],
+    reviewAnswer: (previous, body) => {
+      const reviews = previous.reviews.filter(row => row.evidence_id !== body.decisions[0].evidence_id);
+      const review_ids = reviews.filter(row => ['image-price', 'pdf-policy'].includes(row.evidence_id)).map(row => row.evidence_id);
+      const updated = { ...previous, reviews, recalculation: { review_ids },
+        reply: { ...previous.reply, status: 'outdated', paragraphs: [{ text: '依据已更新。', citations: [] }] } };
+      delete updated.calculations;
+      return updated;
+    } });
   await waitFor(() => h.q('.review-section'));
   assert.equal(h.q('.review-section').querySelectorAll('button').length, 2);
   assert.match(h.q('.review-section').textContent, /图片价格/);
@@ -634,8 +645,78 @@ test('pending model calculation exposes only related image and PDF evidence conf
   assert.doesNotMatch(h.q('.review-section').textContent, /无关图片|网页周期/);
   assert.equal(h.q('.review-section').closest('details'), null);
   h.q('.review-section button').click();
-  await waitFor(() => h.state.confirmations.length === 1 && !h.q('.review-section button'));
+  await waitFor(() => h.state.confirmations.length === 1 && h.q('.review-section')?.querySelectorAll('button').length === 1);
   assert.equal(h.state.confirmations[0].decisions[0].evidence_id, 'image-price');
+  assert.match(h.q('.review-section').textContent, /文件计费条款/);
+  assert.equal(h.q('.preview-recalculation'), null);
+  h.q('.review-section button').click();
+  await waitFor(() => h.state.confirmations.length === 2 && h.q('.preview-recalculation'));
+  assert.equal(h.state.confirmations[1].decisions[0].evidence_id, 'pdf-policy');
+  assert.equal(h.q('.review-section'), null);
+  assert.equal(h.state.previews.length, 0);
+  assert.equal(h.state.starts, 0);
+  h.state.previewOK = false;
+  h.q('.preview-recalculation').click();
+  await waitFor(() => h.state.previewCancelled === 1);
+  assert.equal(h.state.previews[0].message, originalQuestion);
+  assert.equal(h.state.previews[0].update_kind, 'supplement');
+  assert.deepEqual(h.state.previews[0].attachments, []);
+  assert.equal(h.state.starts, 0);
+  assert.equal(h.q('#message').value, originalQuestion);
+  h.q('#message').value = '另一条草稿';
+  h.q('.preview-recalculation').click();
+  assert.equal(h.state.previews.length, 1);
+  assert.equal(h.q('#message').value, '另一条草稿');
+});
+
+test('only the latest reviewed question can be previewed again after reopening history', async t => {
+  const fixture = calculationFixture();
+  fixture.data.recalculation = { review_ids: [] };
+  fixture.data.reply.status = 'outdated';
+  delete fixture.data.calculations;
+  const h = await boot(t, { restore: true, saved: [
+    { ...savedTurn, answer: fixture.data }, { ...savedTurn, number: 2, message: '', answer: fixture.data },
+  ] });
+  await waitFor(() => h.q('.preview-recalculation'));
+  assert.equal(h.window.document.querySelectorAll('.preview-recalculation').length, 1);
+  const preview = h.q('.preview-recalculation');
+  assert.equal(preview.dataset.reviewTurn, '2');
+  h.state.previewGate = deferred();
+  preview.click();
+  await waitFor(() => h.state.previews.length === 1);
+  assert.equal(h.state.previews[0].after_turn, 2);
+  assert.match(h.state.previews[0].message, /按刚核对的依据/);
+  assert.equal(h.state.starts, 0);
+  h.q('#new-chat').click();
+  h.state.previewGate.resolve(true);
+  await waitFor(() => h.state.previewCancelled === 1);
+  assert.equal(h.state.starts, 0);
+  assert.equal(h.q('#message').value, '');
+});
+
+test('older variable expressions use checked inputs and show the source of each quantity', async t => {
+  const fixture = calculationFixture();
+  delete fixture.calculation.formula;
+  fixture.calculation.inputs = [
+    { name: 'first', value: '9', unit: 'CNY', source_id: 'R1', quote: '首月9元' },
+    { name: 'promotional', value: '19', unit: 'CNY', source_id: 'R1', quote: '每月19元' },
+    { name: 'intro_months', value: '3', unit: 'month', source_id: 'R1', quote: '第2至4个月' },
+    { name: 'renewal', value: '29', unit: 'CNY', source_id: 'R1', quote: '此后每月29元' },
+    { name: 'regular_months', value: '2', unit: 'month', source_id: 'user', quote: '以原价续费两个月' },
+  ];
+  fixture.data.reply.paragraphs = [
+    { kind: 'comparison', text: '比较结果', citations: ['C1'] },
+    { kind: 'risk', text: '续费有变化', citations: ['R1'] },
+  ];
+  const h = await boot(t, { restore: true, saved: [{ ...savedTurn, answer: fixture.data }] });
+  await waitFor(() => h.q('.calculation-inputs'));
+  assert.match(h.q('.calculation-formula').textContent, /9 \+ 19 × 3 \+ 29 × 2 = 124\.00/);
+  assert.doesNotMatch(h.q('.calculation-evidence').textContent, /regular_months|promotional/);
+  assert.match(h.q('.calculation-inputs').textContent, /本轮提问「以原价续费两个月」 → 2 个月/);
+  assert.equal(h.q('.calculation-inputs').querySelectorAll('.reference-link').length, 4);
+  for (const kind of ['risk', 'comparison']) {
+    assert.ok(h.q('.answer-paragraph.answer-' + kind + ' .reference-link'));
+  }
 });
 
 test('model-led answers retain genuine conflict and correction choices', async t => {
@@ -729,7 +810,14 @@ if (process.env.SUBSCRIPTION_CALCULATION_SAMPLES) {
           const amount = calculation.result.replace(/(\.\d*?)0+$/, '$1').replace(/\.$/, '');
           assert.ok(main.textContent.includes(amount), 'the successful amount is visible without opening details');
           assert.ok(record.querySelector('.calculation-formula').textContent.includes(calculation.result));
-          assert.ok(record.querySelector('.calculation-formula').textContent.includes(calculation.formula || calculation.expression));
+          const displayedFormula = record.querySelector('.calculation-formula').textContent;
+          if (calculation.formula) assert.ok(displayedFormula.includes(calculation.formula));
+          if (calculation.inputs?.length) {
+            for (const input of calculation.inputs) {
+              assert.ok(displayedFormula.includes(input.value), 'checked values appear in the numeric formula');
+              assert.ok(record.querySelector('.calculation-inputs').textContent.includes(input.value));
+            }
+          }
           for (const assumption of calculation.assumptions || []) {
             assert.ok(record.querySelector('.calculation-assumptions').textContent.includes(assumption));
           }
@@ -769,3 +857,20 @@ if (process.env.SUBSCRIPTION_REPLY_SAMPLE) {
     assert.equal(h.state.starts, 0);
   });
 }
+
+
+test('risk and comparison remain visible while the supplementary search trail can be expanded', async t => {
+  const fixture = writtenFixture();
+  fixture.data.reply.paragraphs[0].kind = 'comparison';
+  fixture.data.reply.paragraphs[1].kind = 'risk';
+  fixture.data.search = { status: 'complete', analysis: { scope_mismatches: 2, follow_up: { status: 'no_new_evidence' } },
+    research: { queries: [{ query: 'public refund policy', by: 'model', topic: '退款条件' }], source_count: 1 } };
+  const h = await boot(t, { restore: true, saved: [{ ...savedTurn, answer: fixture.data }] });
+  await waitFor(() => h.q('.research-details'));
+  assert.ok(h.q('.answer-written .answer-risk'));
+  assert.ok(h.q('.answer-written .answer-comparison'));
+  assert.equal(h.q('.analysis-process').open, false);
+  assert.match(h.q('.research-details').textContent, /补查退款条件/);
+  assert.match(h.q('.research-details').textContent, /已排除 2 页/);
+  assert.match(h.q('.research-details').textContent, /补查未取得可用/);
+});

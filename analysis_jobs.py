@@ -62,13 +62,26 @@ class AnalysisJobs:
             for key in completed[:-30]:
                 del self.jobs[key]
 
-    def submit(self, work):
+    def forget_conversation(self, identifier):
+        """Revoke progress tokens and drop cached replies on history deletion."""
+        with self.lock:
+            for token, job in list(self.jobs.items()):
+                if job.get("conversation_id") != identifier:
+                    continue
+                if job["status"] in ("running", "cancelling"):
+                    # Keep the capacity slot until the in-flight call returns.
+                    job.update(cancel_requested=True, forgotten=True, status="cancelling",
+                               events=[], message="")
+                else:
+                    del self.jobs[token]
+
+    def submit(self, work, *, conversation_id=None):
         with self.lock:
             self.reap()
             if sum(job["status"] in ("running", "cancelling") for job in self.jobs.values()) >= self.max_active:
                 raise HistoryError(429, "已有分析正在进行，请稍后重试。")
             token = token_urlsafe(32)
-            job = {"status": "running", "stage": "queued", "message": "正在准备分析…",
+            job = {"conversation_id": conversation_id, "status": "running", "stage": "queued", "message": "正在准备分析…",
                    "cancel_requested": False, "updated_at": self.clock(), "started_at": self.clock(), "events": []}
             self.record(job, "queued", job["message"])
             self.jobs[token] = job
@@ -100,6 +113,8 @@ class AnalysisJobs:
             finally:
                 with self.lock:
                     job["updated_at"] = self.clock()
+                    if job.get("forgotten"):
+                        self.jobs.pop(token, None)
 
         Thread(target=run, daemon=True).start()
         return {"job_id": token}
@@ -108,9 +123,9 @@ class AnalysisJobs:
         with self.lock:
             self.reap()
             job = self.jobs.get(token) if isinstance(token, str) else None
-            if not job:
+            if not job or job.get("forgotten"):
                 raise HistoryError(404, "分析记录已过期或服务已重启，请从历史会话查看结果。")
-            return deepcopy({key: value for key, value in job.items() if key not in ("cancel_requested", "updated_at", "started_at")})
+            return deepcopy({key: value for key, value in job.items() if key not in ("cancel_requested", "updated_at", "started_at", "conversation_id")})
 
     def cancel(self, token):
         with self.lock:

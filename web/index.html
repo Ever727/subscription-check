@@ -21,8 +21,10 @@
       <p id="history-status" class="hint" role="status">正在读取历史会话…</p>
     </div>
     <div class="sidebar-footer">
-      <button id="open-model-settings" type="button" class="sidebar-settings">模型配置<span aria-hidden="true">↗</span></button>
-      <p class="hint">对话保存在这台电脑</p>
+      <button id="open-model-settings" type="button" class="sidebar-settings" hidden>模型配置<span aria-hidden="true">↗</span></button>
+      <button id="trial-logout" type="button" class="sidebar-settings" hidden>退出登录<span aria-hidden="true">↗</span></button>
+      <p id="trial-logout-error" class="error" role="alert" hidden></p>
+      <p id="storage-notice" class="hint" hidden>对话保存在这台电脑</p>
     </div>
   </aside>
   <button id="history-backdrop" class="history-backdrop" type="button" aria-label="关闭会话列表" hidden></button>
@@ -32,14 +34,14 @@
         <button id="history-toggle" type="button" class="icon-button" aria-label="打开会话列表" aria-controls="history-panel" aria-expanded="false">☰</button>
         <span id="chat-title">新对话</span>
       </div>
-      <button id="delete-chat" type="button" class="quiet" hidden>删除本机历史</button>
+      <button id="delete-chat" type="button" class="quiet" hidden>删除会话</button>
     </header>
     <main id="chat-scroll" class="chat-scroll">
       <div class="chat-width">
     <section id="welcome" class="welcome">
       <div class="welcome-mark">订阅有数</div>
       <h1>这次想了解哪项订阅？</h1>
-      <p>开通前看清价格，使用中核对续费，取消时确认权益。贴链接、文字、截图或文件即可。</p>
+      <p id="welcome-description" hidden>开通前看清价格，使用中核对续费，取消时确认权益。贴链接、文字、截图或文件即可。</p>
       <div id="examples" class="examples" aria-label="可试用的问题"></div>
     </section>
     <p id="thread-status" class="thread-status hint" role="status" hidden></p>
@@ -63,6 +65,7 @@
             <div class="scope-inputs">
               <label>服务<input id="scope-service" maxlength="80" placeholder="例如：示例视频" /></label>
               <label>购买渠道<input id="scope-channel" maxlength="80" placeholder="例如：官网、App Store" /></label>
+              <label>订阅地区<select id="scope-region"><option value="">按问题判断</option></select></label>
               <label>套餐<input id="scope-plan" maxlength="80" placeholder="例如：连续包月" /></label>
             </div>
           </div>
@@ -70,11 +73,12 @@
         <ul id="draft-files" class="draft-files" aria-label="准备发送的附件" hidden></ul>
         <label for="message" class="sr-only">输入订阅材料或问题</label>
         <textarea id="message" rows="3" maxlength="24000" spellcheck="false"
-          placeholder="粘贴条款或链接，添加截图或文件，也可以说「帮我查这个会员怎么续费」。"></textarea>
+          placeholder="粘贴订阅条款或输入问题"></textarea>
         <div class="composer-actions">
           <div class="attach-actions">
             <button id="attach" type="button" class="secondary" aria-label="添加附件"><span aria-hidden="true">＋</span><span class="attach-label">附件</span></button>
-            <select id="chat-model" class="model-picker" aria-label="当前模型">
+            <span id="trial-quota" class="trial-quota" role="status" hidden></span>
+            <select id="chat-model" class="model-picker" aria-label="当前模型" hidden>
               <option value="">选择模型</option>
               <option value="manage">模型配置…</option>
             </select>

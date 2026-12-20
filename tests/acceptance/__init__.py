@@ -1,1 +1,1 @@
-"""Synthetic batch acceptance harness; never imported by the production app."""
+"""Controlled two-case acceptance for V2."""

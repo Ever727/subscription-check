@@ -52,13 +52,28 @@ def read_text_file(raw):
 
 def matches_type(raw, suffix):
     if suffix == ".png":
-        return raw.startswith(b"\x89PNG\r\n\x1a\n")
-    if suffix in (".jpg", ".jpeg"):
-        return raw.startswith(b"\xff\xd8\xff")
-    if suffix == ".webp":
-        return raw.startswith(b"RIFF") and raw[8:12] == b"WEBP"
-    if suffix == ".pdf":
-        return b"%PDF-" in raw[:1024]
+        # A flattened canvas export has no editable layers, textual metadata
+        # or appended original. Pixel redaction itself is checked by the user.
+        if not raw.startswith(b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR"):
+            return False
+        if not 0 < int.from_bytes(raw[16:20], "big") * int.from_bytes(raw[20:24], "big") <= 40_000_000:
+            return False
+        pos = 8
+        pixels = False
+        while pos + 12 <= len(raw):
+            size = int.from_bytes(raw[pos:pos + 4], "big")
+            kind = raw[pos + 4:pos + 8]
+            end = pos + 12 + size
+            if end > len(raw) or kind in (b"tEXt", b"iTXt", b"zTXt", b"eXIf", b"acTL"):
+                return False
+            if binascii.crc32(raw[pos + 4:end - 4]) != int.from_bytes(raw[end - 4:end], "big"):
+                return False
+            if kind == b"IDAT":
+                pixels = True
+            if kind == b"IEND":
+                return pixels and not size and end == len(raw)
+            pos = end
+        return False
     if suffix == ".docx":
         try:
             with zipfile.ZipFile(io.BytesIO(raw)) as document:
@@ -99,8 +114,9 @@ def read_attachment(value, index, available_bytes):
     if not label or len(label) > 160:
         raise ValueError("请使用不超过 160 个字符的文件名。")
     suffix = PurePath(label).suffix.lower()
-    if suffix not in FILE_TYPES:
-        raise ValueError("支持 PNG、JPG、WebP、PDF、DOCX、TXT 和 Markdown。")
+    # FILE_TYPES also describes attachments in read-only V1 history.
+    if suffix not in (".png", ".docx", ".txt", ".md"):
+        raise ValueError("请在浏览器中将图片或 PDF 选页处理为 PNG。文字支持 DOCX、TXT 和 Markdown。")
     encoded = value.get("data")
     limit = min(MAX_FILE_SIZE, available_bytes)
     if not isinstance(encoded, str) or not encoded or len(encoded) > 4 * ((limit + 2) // 3):
@@ -113,6 +129,8 @@ def read_attachment(value, index, available_bytes):
         raise ValueError("每个附件最多 8 MB，全部附件合计最多 20 MB。")
 
     kind, media_type = FILE_TYPES[suffix]
+    if suffix != ".png" and b"%PDF-" in raw[:1024]:
+        raise ValueError("请先在浏览器选择 PDF 页并处理为图片。")
     if kind == "text":
         content = read_text_file(raw)
         if len(content) > MAX_TEXT_FILE_CHARS:
@@ -121,7 +139,7 @@ def read_attachment(value, index, available_bytes):
         if not matches_type(raw, suffix):
             raise ValueError("附件内容与文件扩展名不符，请重新选择。")
         content = encoded
-    return Material(f"F{index}", label, kind, content, suffix, media_type), raw
+    return Material(f"F{index}", f"attachment-{index}{suffix}", kind, content, suffix, media_type), raw
 
 
 def read_attachments(attachments):
@@ -148,3 +166,22 @@ def prepare_turn(data, turn):
     if not materials:
         raise ValueError("请发送一句话、订阅链接或附件。")
     return message, materials, files
+
+
+def preview_materials(data):
+    """Construct the only representations permitted in V2 history and model calls."""
+    message, _, files = prepare_turn(data, 1)
+    result = []
+    for (item, _), upload in zip(files, data.get("attachments", [])):
+        page = upload.get("page")
+        if page is not None and (type(page) is not int or not 1 <= page <= 1_000_000 or item.suffix != ".png"):
+            raise ValueError("请核对所选 PDF 的原始页码。")
+        value = {"label": item.label, "kind": item.kind, "content": item.content}
+        if item.suffix == ".docx":
+            value.update(kind="text", content=word_text(f"data:{item.media_type};base64,{item.content}"))
+        elif item.suffix == ".png":
+            value.update(content="data:image/png;base64," + item.content)
+            if page is not None:
+                value.update(page=page)
+        result.append(value)
+    return message, result

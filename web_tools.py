@@ -1,4 +1,4 @@
-"""Small public-web tools, independent of the model provider and its credentials."""
+"""Read one public page or submit one already approved public search query."""
 
 from email.message import Message
 from html.parser import HTMLParser
@@ -11,20 +11,22 @@ import socket
 import ssl
 import threading
 import time
-from urllib.parse import quote, urljoin, urlsplit, urlunsplit
-
-from web_evidence import PRIVATE_SUFFIXES, PUBLIC_DOMAIN, public_links
-from web_research import ACCOUNT_ACTION, related_links, run_research, search_query, select_passages
+from urllib.parse import parse_qsl, quote, unquote, urlencode, urljoin, urlsplit, urlunsplit
 
 
 MAX_BODY_BYTES = 1_500_000
 MAX_PAGE_CHARS = 10_000
 MAX_HTML_DEPTH = 256
 MAX_CANDIDATES = 5
+MAX_LINKS = 60
 MAX_REDIRECTS = 3
 REQUEST_TIMEOUT = 10
 TOTAL_TIMEOUT = 60
 SEARCH_URL = "https://mcp.exa.ai/mcp"
+PUBLIC_DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{1,62}$")
+PRIVATE_SUFFIXES = (".localhost", ".local", ".internal", ".test", ".invalid", ".onion", ".localdomain", ".home.arpa")
+PUBLIC_QUERY_KEYS = {"plan", "product", "sku", "tier", "locale", "region", "lang"}
+ACCOUNT_ACTION = re.compile(r"/(?:sign-?in|sign-?out|log-?in|log-?out|checkout|account/manage)(?:/|$)", re.I)
 DNS_SLOTS = threading.BoundedSemaphore(4)
 # Explicit exclusions also cover older Python ipaddress classifications. Being
 # conservative about special-purpose anycast/translation space is intentional.
@@ -34,7 +36,9 @@ SPECIAL_NETWORKS = tuple(ipaddress.ip_network(value) for value in
 
 
 class WebToolError(ValueError):
-    pass
+    def __init__(self, message, code="transport_failed"):
+        super().__init__(message)
+        self.code = code
 
 
 def _remaining(deadline):
@@ -51,31 +55,42 @@ def _public_ip(value):
             and (not getattr(address, "ipv4_mapped", None) or _public_ip(str(address.ipv4_mapped))))
 
 
+def _public_query(query):
+    try:
+        pairs = parse_qsl(query, max_num_fields=40)
+    except ValueError:
+        return ""
+    return urlencode([
+        (key, value) for key, value in pairs
+        if key.lower() in PUBLIC_QUERY_KEYS and re.fullmatch(r"[\w.-]{1,48}", value)
+    ])
+
+
 def _target(url):
-    if (not isinstance(url, str) or len(url) > 4096 or "\\" in url
+    if (not isinstance(url, str) or len(url) > 2048 or "\\" in url
             or any(char.isspace() or ord(char) < 32 or ord(char) == 127 for char in url)):
         raise WebToolError("只能读取公开的 HTTP 或 HTTPS 网页。")
     try:
         parsed = urlsplit(url)
         host = (parsed.hostname or "").rstrip(".").encode("idna").decode("ascii").lower()
-        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        port = 443 if parsed.scheme == "https" else 80
+        explicit_port = parsed.port
     except (ValueError, UnicodeError) as error:
         raise WebToolError("网页地址格式有误。") from error
     if (parsed.scheme not in ("http", "https") or parsed.username is not None or parsed.password is not None
-            or port != (443 if parsed.scheme == "https" else 80) or not host or "%" in host
-            or host == "localhost" or host.endswith(PRIVATE_SUFFIXES + (".localdomain", ".home.arpa"))):
+            or explicit_port not in (None, port) or not PUBLIC_DOMAIN.fullmatch(host) or host.endswith(PRIVATE_SUFFIXES)):
         raise WebToolError("不能读取本机、内网或需要认证的地址。")
-    try:
-        public = _public_ip(host)
-    except ValueError:
-        public = bool(PUBLIC_DOMAIN.fullmatch(host))
-    if not public:
-        raise WebToolError("不能读取本机、内网或特殊网络地址。")
-    netloc = "[" + host + "]" if ":" in host else host
+    if ACCOUNT_ACTION.search(unquote(parsed.path)):
+        raise WebToolError("该页面涉及登录或账户操作，不能作为公开网页读取。")
     path = quote(parsed.path or "/", safe="/%:@!$&'()*+,;=-._~")
-    query = quote(parsed.query, safe="%:@!$&'()*+,;=/?-._~")
-    clean = urlunsplit((parsed.scheme, netloc, path, query, ""))
+    query = _public_query(parsed.query)
+    clean = urlunsplit((parsed.scheme, host, path, query, ""))
     return clean, parsed.scheme, host, port, path + ("?" + query if query else "")
+
+
+def public_url(url):
+    """Validate and normalize a single URL. DNS checks happen only on fetch."""
+    return _target(url)[0]
 
 
 def _resolve(host, port, timeout):
@@ -112,12 +127,15 @@ def _stop_socket(sock):
         pass
 
 
-def _request(target, deadline, *, method="GET", body=None, headers=None, allowed_statuses=(200,)):
+def _request(target, deadline, *, method="GET", body=None, headers=None, allowed_statuses=(200,),
+             exchange=None):
     """Request without proxies, cookies or model authorization; pin a checked public IP."""
     _, scheme, host, port, path = target
     addresses = _resolve(host, port, _remaining(deadline))
     sock = None
     for family, kind, protocol, _, address in addresses:
+        if exchange:
+            exchange("check")
         candidate = socket.socket(family, kind, protocol)
         try:
             candidate.settimeout(min(REQUEST_TIMEOUT, _remaining(deadline)))
@@ -132,6 +150,8 @@ def _request(target, deadline, *, method="GET", body=None, headers=None, allowed
     watchdog = None
     try:
         if scheme == "https":
+            if exchange:
+                exchange("check")
             sock.settimeout(min(REQUEST_TIMEOUT, _remaining(deadline)))
             sock = ssl.create_default_context().wrap_socket(sock, server_hostname=host)
         watchdog = threading.Timer(_remaining(deadline), _stop_socket, args=(sock,))
@@ -140,13 +160,20 @@ def _request(target, deadline, *, method="GET", body=None, headers=None, allowed
         connection = http.client.HTTPConnection(host, port, timeout=_remaining(deadline))
         connection.sock = sock
         request_headers = {
-            "User-Agent": "SubscriptionCheck/1.0 (public subscription research)",
+            "User-Agent": "SubscriptionCheck/1.0",
             "Accept": "text/html,application/xhtml+xml,text/plain,application/rss+xml,application/xml,text/xml",
             "Accept-Encoding": "identity", "Connection": "close",
         }
         request_headers.update(headers or {})
+        # Admission reserves an HTTP slot before DNS. A rejected recipient,
+        # DNS error or cancelled handshake is not a sent HTTP request.
+        _remaining(deadline)
+        if exchange:
+            exchange("send")
         connection.request(method, path, body=body, headers=request_headers)
         response = connection.getresponse()
+        if exchange:
+            exchange("receive")
         headers = dict(response.getheaders())
         headers = {key.lower(): value for key, value in headers.items()}
         if response.status in (301, 302, 303, 307, 308):
@@ -182,21 +209,26 @@ def _request(target, deadline, *, method="GET", body=None, headers=None, allowed
             sock.close()
 
 
-def fetch_public_url(url, *, deadline=None):
-    deadline = min(deadline if deadline is not None else float("inf"), time.monotonic() + REQUEST_TIMEOUT)
+def fetch_public_url(url, *, deadline=None, before_request=None):
+    deadline = deadline if deadline is not None else float("inf")
+    network_seconds = REQUEST_TIMEOUT
     seen = set()
     for hop in range(MAX_REDIRECTS + 1):
         # Fetch the same canonical address that will be cited; strip tracking and
         # unsupported query parameters before the request, never only afterwards.
-        links, _ = public_links(url)
-        if len(links) != 1:
-            raise WebToolError("这条链接不能作为公开网页读取。")
-        url = links[0]
         target = _target(url)
         if target[0] in seen:
             raise WebToolError("网页重定向重复，无法读取。")
         seen.add(target[0])
-        status, headers, body = _request(target, deadline)
+        _remaining(deadline)
+        exchange = before_request(target[0]) if before_request else None
+        # Approval pauses count against the turn, but not against the separate
+        # socket timeout shared by the network hops of one document.
+        started = time.monotonic()
+        end = min(deadline, started + network_seconds)
+        _remaining(end)
+        status, headers, body = _request(target, end, exchange=exchange)
+        network_seconds -= time.monotonic() - started
         if status == 200:
             if len(body) > MAX_BODY_BYTES:
                 raise WebToolError("网页过大，请粘贴相关条款或发送截图。")
@@ -287,9 +319,27 @@ def _decode(content_type, body):
         return body.decode("utf-8", errors="replace")
 
 
+def _page_links(url, anchors):
+    """Return untrusted navigation hints in document order without following them."""
+    seen = {url}
+    links = []
+    for href, label, zone in anchors:
+        if not href or href.startswith("#"):
+            continue
+        try:
+            candidate = public_url(urljoin(url, href))
+        except ValueError:
+            continue
+        if candidate not in seen:
+            seen.add(candidate)
+            links.append({"url": candidate, "label": label.strip(), "zone": zone})
+            if len(links) >= MAX_LINKS:
+                break
+    return links
+
+
 def page_content(url, content_type, body):
-    if ACCOUNT_ACTION.search(urlsplit(url).path):
-        raise WebToolError("该页面需要登录或账户操作，不能作为公开条款读取。")
+    url = public_url(url)
     kind = content_type.split(";", 1)[0].strip().lower()
     if kind not in ("text/html", "application/xhtml+xml", "text/plain"):
         raise WebToolError("该链接不是可读取的网页文字；可上传文件或粘贴内容。")
@@ -300,20 +350,20 @@ def page_content(url, content_type, body):
     else:
         parser = _PageText()
         parser.feed(source)
-        links = related_links(url, parser.anchors)
+        links = _page_links(url, parser.anchors)
         title = "".join(parser.title_parts).strip() or urlsplit(url).hostname
         main = "".join(parser.main_parts)
         text = main if len(main.strip()) >= 80 else "".join(parser.parts)
     text = "\n".join(line.strip() for line in text.splitlines() if line.strip())
     if (len(text) < 40 and not links) or re.search(r"^(?:Access Denied|Just a moment|Checking your browser|Sorry\b)", title, re.I):
-        raise WebToolError("页面没有可读取的正文，可能需要登录、验证或浏览器加载。")
+        raise WebToolError("页面没有可读取的正文，可能需要登录、验证或浏览器加载。", "empty_document")
     return {"url": url, "title": re.sub(r"\s+", " ", title)[:200],
-            "text": select_passages(text, MAX_PAGE_CHARS) if len(text) >= 40 else "",
+            "text": text[:MAX_PAGE_CHARS] if len(text) >= 40 else "",
             "links": links, "truncated": len(text) > MAX_PAGE_CHARS}
 
 
-def read_public_page(url, *, deadline):
-    final, content_type, body = fetch_public_url(url, deadline=deadline)
+def read_public_page(url, *, deadline=None, before_request=None):
+    final, content_type, body = fetch_public_url(url, deadline=deadline, before_request=before_request)
     return page_content(final, content_type, body)
 
 
@@ -340,7 +390,7 @@ def _rpc_result(content_type, body, identifier):
     raise WebToolError("公开搜索服务没有返回可读取的结果。")
 
 
-def _mcp_call(method, params, identifier, deadline, session=""):
+def _mcp_call(method, params, identifier, deadline, session="", *, exchange=None):
     payload = {"jsonrpc": "2.0", "method": method, "params": params}
     if identifier is not None:
         payload["id"] = identifier
@@ -350,7 +400,7 @@ def _mcp_call(method, params, identifier, deadline, session=""):
         headers["Mcp-Session-Id"] = session
     status, response_headers, body = _request(
         _target(SEARCH_URL), deadline, method="POST", body=json.dumps(payload).encode(), headers=headers,
-        allowed_statuses=(200, 202, 204) if identifier is None else (200,))
+        allowed_statuses=(200, 202, 204) if identifier is None else (200,), exchange=exchange)
     # MCP session identifiers belong only to this fixed search endpoint. Never
     # forward them through a redirect or attach them to fetched result pages.
     if status in (301, 302, 303, 307, 308):
@@ -361,19 +411,29 @@ def _mcp_call(method, params, identifier, deadline, session=""):
     return ({} if identifier is None else _rpc_result(response_headers.get("content-type", ""), body, identifier)), session_id
 
 
-def _search_candidates(service, channel, focus, deadline, *, domain="", keywords=""):
-    # This public MCP endpoint is documented by Exa as usable without an API key.
-    # The model's API credentials and user's original message are never included.
-    _, session = _mcp_call("initialize", {
+def search_public_web(*, approved_query, deadline=None, before_request=None):
+    """Send one caller-approved search string to Exa and return only candidate URLs.
+
+    The caller must obtain approval for this exact string before invoking this
+    transport. No conversation, credentials or attachments are accepted.
+    """
+    if (not isinstance(approved_query, str) or not approved_query.strip()
+            or len(approved_query) > 180 or not approved_query.isprintable()):
+        raise WebToolError("公开查询词格式有误。")
+    deadline = min(deadline if deadline is not None else float("inf"), time.monotonic() + TOTAL_TIMEOUT)
+    def call(*args):
+        _remaining(deadline)
+        exchange = before_request(SEARCH_URL) if before_request else None
+        return _mcp_call(*args, exchange=exchange)
+
+    _, session = call("initialize", {
         "protocolVersion": "2024-11-05", "capabilities": {},
         "clientInfo": {"name": "subscription-check", "version": "0.1"},
     }, 1, deadline)
-    _mcp_call("notifications/initialized", {}, None, deadline, session)
-    query = search_query(service, channel, focus, domain=domain, keywords=keywords)
-    result, _ = _mcp_call("tools/call", {
+    call("notifications/initialized", {}, None, deadline, session)
+    result, _ = call("tools/call", {
         "name": "web_search_exa",
-        "arguments": {"query": query, "numResults": MAX_CANDIDATES,
-                      "objective": "Find official subscription pricing, renewal or cancellation pages for the named service and channel. Prefer official help and terms; exclude unrelated products and forums. Include each source URL."},
+        "arguments": {"query": approved_query, "numResults": MAX_CANDIDATES},
     }, 2, deadline, session)
     if result.get("isError"):
         raise WebToolError("公开搜索暂不可用或达到服务限额，可直接粘贴官网链接。")
@@ -386,32 +446,12 @@ def _search_candidates(service, channel, focus, deadline, *, domain="", keywords
             continue
         # Use result URL fields only, not arbitrary links embedded in highlights.
         for match in re.finditer(r"^URL:\s*(https?://[^\s]+)\s*$", part["text"], re.M):
-            candidate, _ = public_links(match[1])
-            if candidate and candidate[0] not in links:
-                links.append(candidate[0])
+            try:
+                candidate = public_url(match[1])
+            except WebToolError:
+                continue
+            if candidate not in links:
+                links.append(candidate)
             if len(links) >= MAX_CANDIDATES:
                 return links
     return links
-
-
-def _display_result(page):
-    excerpt = re.sub(r"\s+", " ", page["text"])[:180]
-    label = "[" + page["title"] + "](" + page["url"] + ")"
-    return {"text": excerpt + "\n" + label, "citations": [{
-        "url": page["url"], "title": page["title"], "start": len(excerpt) + 1,
-        "end": len(excerpt) + 1 + len(label),
-    }]}
-
-
-def search_public_web(service, channel, *, links=(), focus="", progress=None):
-    """Follow public links and adapt queries; snippets never become evidence."""
-    if any(not isinstance(value, str) or len(value) > limit for value, limit in
-           ((service, 80), (channel, 80), (focus, 180))):
-        raise WebToolError("公开查询范围有误。")
-    if not isinstance(links, (list, tuple)) or any(not isinstance(url, str) for url in links):
-        raise WebToolError("公开网页链接格式有误。")
-    deadline = time.monotonic() + TOTAL_TIMEOUT
-    result = run_research(service, channel, links=links, focus=focus, deadline=deadline,
-                          search=_search_candidates, read=read_public_page, progress=progress)
-    result["results"] = [_display_result(page) for page in result["pages"]]
-    return result

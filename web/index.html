@@ -2,183 +2,129 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="description" content="发来订阅链接、截图或协议，核对价格、续费和取消条件。">
+  <meta name="viewport" content="width=device-width,initial-scale=1">
   <title>订阅有数</title>
+  <link rel="icon" href="/mark.svg">
+  <link rel="stylesheet" href="/privacy.css">
   <link rel="stylesheet" href="/styles.css">
-  <script src="/app.js" type="module"></script>
+  <script type="module" src="/app.js"></script>
 </head>
 <body>
-  <aside id="history-panel" class="history-panel" aria-labelledby="history-heading">
-    <div class="sidebar-head">
-      <div class="brand"><span class="brand-mark">订阅有数</span></div>
-      <button id="history-close" type="button" class="icon-button" aria-label="关闭会话列表">×</button>
-    </div>
-    <button id="new-chat" type="button" class="new-chat"><span aria-hidden="true">＋</span>新对话</button>
-    <div class="history-content">
-      <h2 id="history-heading">历史会话</h2>
-      <nav id="history-list" aria-labelledby="history-heading"></nav>
-      <p id="history-status" class="hint" role="status">正在读取历史会话…</p>
-    </div>
-    <div class="sidebar-footer">
-      <button id="open-model-settings" type="button" class="sidebar-settings">模型配置<span aria-hidden="true">↗</span></button>
-      <p class="hint">对话保存在这台电脑</p>
+  <aside id="rail" aria-label="会话导航">
+    <div class="brand"><img src="/mark.svg" width="32" height="32" alt="">订阅有数<button class="mobile icon-only" id="close-menu" aria-label="关闭导航" data-icon="x"></button></div>
+    <button id="new" class="new" data-icon="plus" disabled>新会话</button>
+    <div class="caption">已保存的会话</div>
+    <div id="sessions"></div>
+    <div class="rail-end">
+      <button id="settings" data-icon="settings">模型与密钥</button>
+      <button id="privacy" data-icon="shield">隐私与存储</button>
     </div>
   </aside>
-  <button id="history-backdrop" class="history-backdrop" type="button" aria-label="关闭会话列表" hidden></button>
-  <div id="chat-workspace" class="chat-workspace">
-    <header class="masthead">
-      <div class="header-title">
-        <button id="history-toggle" type="button" class="icon-button" aria-label="打开会话列表" aria-controls="history-panel" aria-expanded="false">☰</button>
-        <span id="chat-title">新对话</span>
-      </div>
-      <button id="delete-chat" type="button" class="quiet" hidden>删除本机历史</button>
+  <button id="screen" aria-label="收起导航" hidden></button>
+  <main>
+    <header>
+      <button class="mobile icon-only" id="menu" aria-label="打开会话导航" data-icon="menu"></button>
+      <button id="engine" title="选择分析模式" data-icon="monitor" disabled>本机演练</button>
+      <div class="spacer"></div>
+      <button id="storage" data-icon="clock" disabled>临时会话</button>
+      <button id="save" data-icon="bookmark" disabled>保存</button>
+      <button id="end" data-icon="trash" disabled>结束并清除</button>
     </header>
-    <main id="chat-scroll" class="chat-scroll">
-      <div class="chat-width">
-    <section id="welcome" class="welcome">
-      <div class="welcome-mark">订阅有数</div>
-      <h1>这次想了解哪项订阅？</h1>
-      <p>开通前看清价格，使用中核对续费，取消时确认权益。贴链接、文字、截图或文件即可。</p>
-      <div id="examples" class="examples" aria-label="可试用的问题"></div>
-    </section>
-    <p id="thread-status" class="thread-status hint" role="status" hidden></p>
-    <section id="thread" aria-label="订阅核对对话" aria-live="polite"></section>
+    <section id="workspace" class="empty">
+      <div id="feed" tabindex="-1" hidden>
+        <div id="turns" class="measure"></div>
+        <div class="measure" id="running" hidden>
+          <p class="question" id="pending-text"></p>
+          <div class="progress"><span class="pulse"></span><strong id="stage" role="status"></strong>
+            <div class="spacer"></div><button id="stop" data-icon="stop">停止</button>
+          </div>
+          <ol id="events"></ol>
+          <div id="approval"></div>
+        </div>
       </div>
-    </main>
-    <footer class="composer-wrap">
-    <div class="chat-width">
-      <form id="composer" class="composer" autocomplete="off">
-        <details id="task-inputs">
-          <summary>补充说明（可选）</summary>
-          <div class="task-options">
-            <label>这次提交的是
-              <select id="update-kind">
-                <option value="supplement">条款或补充材料</option>
-                <option value="correction">更正之前的识别</option>
-                <option value="result">本次操作后的结果页面</option>
-                <option value="new_task">另一项订阅</option>
-              </select>
-            </label>
-            <div class="scope-inputs">
-              <label>服务<input id="scope-service" maxlength="80" placeholder="例如：示例视频" /></label>
-              <label>购买渠道<input id="scope-channel" maxlength="80" placeholder="例如：官网、App Store" /></label>
-              <label>套餐<input id="scope-plan" maxlength="80" placeholder="例如：连续包月" /></label>
-            </div>
+      <div id="welcome" class="measure">
+        <img src="/receipt.svg" alt="" width="132" height="104">
+        <h1>想弄清哪笔订阅？</h1>
+        <p id="subtitle">看懂续费条件，算清实际支出，确认取消后的权益。</p>
+      </div>
+      <div id="compose-area" class="measure">
+        <form id="composer">
+          <div id="attachments"></div>
+          <div id="scope-summary" hidden></div>
+          <div id="change" hidden>
+            <label>原值<input name="old" maxlength="300" autocomplete="off" placeholder="原来识别到的内容"></label>
+            <label>新值<input name="new" maxlength="300" autocomplete="off" placeholder="你确认的正确内容"></label>
+            <label>更正依据<input name="basis" maxlength="500" autocomplete="off" placeholder="例如，账单第 2 页"></label>
           </div>
-        </details>
-        <ul id="draft-files" class="draft-files" aria-label="准备发送的附件" hidden></ul>
-        <label for="message" class="sr-only">输入订阅材料或问题</label>
-        <textarea id="message" rows="3" maxlength="24000" spellcheck="false"
-          placeholder="粘贴条款或链接，添加截图或文件，也可以说「帮我查这个会员怎么续费」。"></textarea>
-        <div class="composer-actions">
-          <div class="attach-actions">
-            <button id="attach" type="button" class="secondary" aria-label="添加附件"><span aria-hidden="true">＋</span><span class="attach-label">附件</span></button>
-            <select id="chat-model" class="model-picker" aria-label="当前模型">
-              <option value="">选择模型</option>
-              <option value="manage">模型配置…</option>
-            </select>
+          <label class="tick" id="same" hidden><input name="same" type="checkbox">我确认这是同一订阅在本次操作后的页面</label>
+          <textarea rows="2" name="message" id="message" maxlength="24000" aria-label="本轮问题" placeholder="输入你的问题，或粘贴一段订阅条款…"></textarea>
+          <div class="toolbar">
+            <input hidden type="file" id="upload" multiple accept="image/png,image/jpeg,image/webp,.pdf,.txt,.md,.docx">
+            <button type="button" id="attach" data-icon="clip" title="添加截图、PDF、TXT、Markdown 或 DOCX" aria-label="添加材料"><span>添加材料</span></button>
+            <button type="button" id="scope" data-icon="globe" title="设置订阅范围与联网权限">范围</button>
+            <label class="mode"><select name="mode" id="mode" aria-label="本轮用途">
+              <option value="normal">提问</option><option value="correction">更正识别</option>
+              <option value="after">操作后页面</option><option value="switch">切换任务</option>
+            </select></label>
+            <div class="spacer"></div>
+            <button type="submit" id="send" class="solid" disabled data-icon="arrow">预览</button>
           </div>
-          <input id="files" type="file" multiple accept=".png,.jpg,.jpeg,.webp,.pdf,.docx,.txt,.md" hidden>
-          <button id="send" type="submit" class="primary" aria-label="预览并发送" disabled>预览并发送</button>
-        </div>
-        <p id="form-error" class="error" role="alert" hidden></p>
-      </form>
-    </div>
-    </footer>
-  </div>
-  <dialog id="model-settings" aria-labelledby="model-settings-title">
-    <div class="settings-head">
-      <h2 id="model-settings-title">模型配置</h2>
-      <button id="close-model-settings" class="secondary" type="button">关闭</button>
-    </div>
-    <div class="settings-layout">
-      <aside class="settings-sidebar">
-        <button id="add-model" class="secondary" type="button">添加模型</button>
-        <div id="saved-models" class="saved-models" aria-label="已保存的模型"></div>
-      </aside>
-      <form id="model-form" class="model-form" autocomplete="off">
-        <h3 id="model-form-title">添加模型</h3>
-        <fieldset id="model-fields" class="model-fields">
-          <div class="model-grid">
-            <label>显示名称<input name="label" type="text" maxlength="70" placeholder="留空时使用模型 ID"></label>
-            <label>接口协议
-              <select name="protocol">
-                <option value="responses">Responses API</option>
-                <option value="chat">Chat Completions（兼容接口）</option>
-              </select>
-            </label>
-            <label class="wide-field">API 地址
-              <input name="base_url" type="text" maxlength="1600" list="api-addresses" required spellcheck="false" placeholder="https://api.openai.com/v1">
-            </label>
-            <datalist id="api-addresses">
-              <option value="https://api.openai.com/v1"></option>
-              <option value="http://127.0.0.1:11434/v1"></option>
-              <option value="http://127.0.0.1:1234/v1"></option>
-            </datalist>
-            <label>认证方式
-              <select name="auth">
-                <option value="key">API Key</option>
-                <option value="env">环境变量</option>
-                <option value="none">无需认证</option>
-              </select>
-            </label>
-            <label id="key-field">API Key
-              <input name="api_key" type="password" maxlength="2048" autocomplete="new-password" placeholder="输入该接口的密钥">
-            </label>
-            <label id="key-env-field" hidden>环境变量名
-              <input name="key_env" type="text" maxlength="70" placeholder="SUBSCRIPTION_MODEL_MY_KEY" spellcheck="false">
-            </label>
-            <p id="key-hint" class="hint wide-field field-hint">输入的密钥保存在本次服务运行期间。长期使用可选环境变量。</p>
-            <div class="model-id-row wide-field">
-              <label>模型 ID
-                <input name="model" type="text" maxlength="180" list="remote-models" required spellcheck="false" placeholder="填写或读取接口列表">
-              </label>
-              <button id="discover-models" class="secondary" type="button">读取模型</button>
-              <datalist id="remote-models"></datalist>
-            </div>
-          </div>
-          <details class="model-advanced">
-            <summary>生成参数与能力</summary>
-            <div class="model-grid">
-              <label>最大输出 token<input name="max_tokens" type="number" min="128" max="32000" step="1" required></label>
-              <label>温度<input name="temperature" type="number" min="0" max="2" step="any" placeholder="使用接口默认值"></label>
-              <label>推理强度
-                <select name="reasoning">
-                  <option value="">使用接口默认值</option><option value="none">关闭</option><option value="low">低</option>
-                  <option value="medium">中</option><option value="high">高</option><option value="xhigh">很高</option>
-                </select>
-              </label>
-              <label>JSON 输出
-                <select name="json_mode">
-                  <option value="auto">按协议自动选择</option><option value="schema">JSON Schema</option>
-                  <option value="object">JSON 对象</option><option value="prompt">由提示词约定</option>
-                </select>
-              </label>
-              <label id="token-field" hidden>输出长度参数
-                <select name="token_parameter"><option>max_tokens</option><option>max_completion_tokens</option></select>
-              </label>
-              <div class="model-flags wide-field">
-                <label><input name="images" type="checkbox">图片输入</label>
-                <label><input name="pdf" type="checkbox">PDF 输入</label>
-                <label id="web-flag" hidden><input name="web" type="checkbox">支持网页工具</label>
-              </div>
-            </div>
-          </details>
-        </fieldset>
-        <div class="model-actions">
-          <button id="test-model" class="secondary" type="button">测试连接</button>
-          <button id="save-model" class="primary" type="submit">保存并选择</button>
-          <button id="remove-model" class="quiet remove-model" type="button" hidden>删除</button>
-        </div>
-        <p id="model-status" class="model-status" role="status" hidden></p>
-      </form>
-    </div>
-    <div class="web-model-settings">
-      <label for="web-model">网页工具</label>
-      <select id="web-model"><option value="">内置网页搜索</option></select>
-      <p id="web-model-status" class="hint" role="status" hidden></p>
-    </div>
+          <label class="tick history-opt" id="history-opt" hidden><input name="history" type="checkbox">本轮带上同一任务的历史材料，发送前可查看</label>
+        </form>
+        <div id="local-state" role="status" hidden></div>
+        <div id="error" role="alert" hidden></div>
+        <button id="example" hidden>
+          <span class="record" data-icon="music"></span>
+          <span><strong>试试演练<span>Spotify · 香港</span></strong><span id="example-text"></span></span>
+          <span data-icon="insert"></span>
+        </button>
+        <div id="helper"></div>
+      </div>
+    </section>
+    <footer id="footnote" data-icon="shield">材料发送前由你核对，订阅操作由你完成</footer>
+  </main>
+
+  <dialog id="settings-box" aria-labelledby="settings-title">
+    <form id="setup">
+      <h2 id="settings-title">选择分析模式</h2>
+      <label class="choice"><input type="radio" name="provider" value="demo">
+        <span><strong>本机演练</strong><small>使用固定的 Spotify 示例和模拟材料。无需密钥，不联网，不产生模型费用。</small></span>
+      </label>
+      <label class="choice"><input type="radio" name="provider" value="live">
+        <span><strong>DeepSeek</strong><small id="provider-note"></small></span>
+      </label>
+      <div id="credential" hidden>
+        <label>DeepSeek API Key<input type="password" name="key" autocomplete="off" spellcheck="false" placeholder="仅在本机服务内存中使用"></label>
+        <p class="note" id="key-note"></p>
+        <button type="button" id="forget" hidden>清除本机密钥</button>
+      </div>
+      <p class="notice" role="alert" hidden></p>
+      <div class="actions"><button type="button" data-close>取消</button><button class="solid">应用</button></div>
+    </form>
   </dialog>
+  <dialog id="scope-box" aria-labelledby="scope-title">
+    <form id="scope-form">
+      <h2 id="scope-title">订阅与查询范围</h2>
+      <p class="note">填写公开信息即可。更换服务、地区、渠道或套餐会隔离之前的材料。</p>
+      <div class="pair">
+        <label>服务<input name="service" maxlength="48" placeholder="例如 Spotify"></label>
+        <label>地区<input name="region" maxlength="48" placeholder="例如 香港"></label>
+        <label>购买渠道<input name="channel" maxlength="48" placeholder="例如 官网"></label>
+        <label>套餐<input name="plan" maxlength="48" placeholder="例如 Premium"></label>
+      </div>
+      <label class="tick"><input name="web" type="checkbox">本轮允许查询公开资料</label>
+      <div id="web-options" hidden>
+        <label>公开主题<input name="topics" placeholder="取消，试用，歌单"></label>
+        <label>可读取的域名（选填）<input name="domains" placeholder="support.spotify.com"></label>
+        <p class="note">每栏最多 8 项，用逗号分隔。只使用公开字段，勿填订单号、邮箱或账号。未列出的域名会另行询问。</p>
+      </div>
+      <p id="scope-demo" class="note">演练只使用示例资料，联网已关闭。</p>
+      <p class="notice" role="alert" hidden></p>
+      <div class="actions"><button type="button" data-close>取消</button><button class="solid">使用此范围</button></div>
+    </form>
+  </dialog>
+  <dialog id="preview" aria-labelledby="preview-title"></dialog>
+  <dialog id="confirm" aria-labelledby="confirm-title"></dialog>
+  <dialog id="detail" aria-labelledby="detail-title"></dialog>
 </body>
 </html>

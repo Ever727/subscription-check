@@ -1,10 +1,7 @@
-// Originals stay in this browser. Only flattened, approved PNGs enter the draft.
-function node(tag, text = "", cls = "") {
-  const result = document.createElement(tag);
-  result.textContent = text;
-  result.className = cls;
-  return result;
-}
+import { $, action, decision, el, group, setupDialog, scopeLabel } from "./ui.js";
+
+// Image processing uses local canvas pixels only. The caller owns the draft.
+const node = el;
 
 function button(label) {
   const result = node("button", label, "secondary");
@@ -12,12 +9,13 @@ function button(label) {
   return result;
 }
 
-export async function editImage(file, signal) {
+export async function editImage(file, signal, page) {
+  if (signal?.aborted) return null;
   const bitmap = await createImageBitmap(file);
   if (signal?.aborted) { bitmap.close(); return null; }
   if (!bitmap.width || !bitmap.height || bitmap.width * bitmap.height > 40_000_000) {
     bitmap.close();
-    throw new Error("图片过大，请先截取与订阅有关的页面。");
+    throw new Error("图片尺寸无效或过大，请先裁剪图片。");
   }
   const dialog = node("dialog", "", "privacy-dialog");
   const canvas = node("canvas", "", "redaction-canvas");
@@ -25,6 +23,10 @@ export async function editImage(file, signal) {
   canvas.height = bitmap.height;
   canvas.setAttribute("aria-label", "截图遮盖画布，用鼠标或触摸拖出实色矩形");
   const context = canvas.getContext("2d");
+  if (!context) {
+    bitmap.close();
+    throw new Error("无法处理图片，请检查浏览器的画布支持。");
+  }
   const rectangles = [];
   let start = null;
   let pending = null;
@@ -32,14 +34,16 @@ export async function editImage(file, signal) {
   const cancel = button("取消添加");
   const accept = button("使用这张处理后的图片");
   accept.className = "primary";
-  const hint = node("p", "在账号、手机号、订单号等位置拖出黑色块。请保留服务、购买渠道、状态文字和必要日期。处理在本浏览器中完成。", "hint");
+  const hint = node("p", "拖出黑色矩形遮盖账号、手机号或订单号。检查遮盖效果后，导出处理后的图片。", "hint");
   const status = node("p", "", "hint");
   status.setAttribute("aria-live", "polite");
   const scroll = node("div", "", "canvas-scroll");
   scroll.append(canvas);
   const actions = node("div", "", "dialog-actions");
   actions.append(undo, cancel, accept);
-  dialog.append(node("h2", "先遮盖截图中的私人信息"), hint, scroll, status, actions);
+  const title = page ? "遮盖 PDF 第 " + page + " 页的私人信息" : "先遮盖截图中的私人信息";
+  dialog.setAttribute("aria-label", title);
+  dialog.append(node("h2", title), hint, scroll, status, actions);
   document.body.append(dialog);
   function redraw() {
     context.clearRect(0, 0, canvas.width, canvas.height);
@@ -51,7 +55,7 @@ export async function editImage(file, signal) {
       context.fillRect(x, y, Math.ceil(Math.abs(rect.x2 - rect.x1)) + 1, Math.ceil(Math.abs(rect.y2 - rect.y1)) + 1);
     }
     undo.disabled = !rectangles.length;
-    status.textContent = "已遮盖 " + rectangles.length + " 处；发送前还会再次预览。";
+    status.textContent = "已遮盖 " + rectangles.length + " 处。";
   }
   function point(event) {
     const bounds = canvas.getBoundingClientRect();
@@ -59,26 +63,30 @@ export async function editImage(file, signal) {
              y: Math.max(0, Math.min(canvas.height, (event.clientY - bounds.top) * canvas.height / bounds.height)) };
   }
   canvas.addEventListener("pointerdown", (event) => {
-    if (event.button !== 0) return;
-    start = point(event);
+    if (event.button !== 0 || start || accept.disabled) return;
+    start = { ...point(event), pointerId: event.pointerId };
+    accept.disabled = true;
     canvas.setPointerCapture(event.pointerId);
   });
   canvas.addEventListener("pointermove", (event) => {
-    if (!start) return;
+    if (event.pointerId !== start?.pointerId) return;
     const end = point(event);
     pending = { x1: start.x, y1: start.y, x2: end.x, y2: end.y };
     redraw();
   });
   function finish(event) {
-    if (start && event.type === "pointerup") {
+    if (event.pointerId !== start?.pointerId) return;
+    if (event.type === "pointerup") {
       const end = point(event);
       if (Math.abs(end.x - start.x) >= 1 && Math.abs(end.y - start.y) >= 1) rectangles.push({x1: start.x, y1: start.y, x2: end.x, y2: end.y});
     }
     start = pending = null;
+    accept.disabled = false;
     redraw();
   }
   canvas.addEventListener("pointerup", finish);
   canvas.addEventListener("pointercancel", finish);
+  canvas.addEventListener("lostpointercapture", finish);
   undo.addEventListener("click", () => { rectangles.pop(); redraw(); });
   redraw();
   return new Promise((resolve, reject) => {
@@ -87,7 +95,9 @@ export async function editImage(file, signal) {
     cancel.addEventListener("click", () => dialog.close());
     accept.addEventListener("click", () => {
       accept.disabled = true;
+      undo.disabled = true;
       canvas.toBlob((blob) => {
+        if (!dialog.open || signal?.aborted) return;
         if (!blob) { reject(new Error("图片处理失败，请重新添加。")); dialog.close(); return; }
         result = new File([blob], "attachment.png", { type: "image/png" });
         dialog.close();
@@ -95,81 +105,83 @@ export async function editImage(file, signal) {
     });
     dialog.addEventListener("close", () => {
       signal?.removeEventListener("abort", abort);
-      bitmap.close(); dialog.remove(); resolve(result);
+      bitmap.close(); dialog.remove(); resolve(signal?.aborted ? null : result);
     }, { once: true });
     signal?.addEventListener("abort", abort, { once: true });
     dialog.showModal();
   });
 }
 
-function blobURL(data) {
-  const [header, payload] = data.split(",", 2);
-  const bytes = Uint8Array.from(atob(payload), char => char.charCodeAt(0));
-  return URL.createObjectURL(new Blob([bytes], { type: header.match(/^data:([^;]+)/)?.[1] || "application/octet-stream" }));
+export function showMaterial(item) {
+  const block = el("section", "", "material");
+  block.append(el("strong",item.label + (item.page ? " · PDF 第 " + item.page + " 页" : "")));
+  if (item.url) block.append(el("small",item.url));
+  if (item.retrieved_at) block.append(el("small","取得于 " + item.retrieved_at));
+  if (item.truncated) block.append(el("small","只读取了部分页面。"));
+  if (item.kind === "image" && item.content.startsWith("data:image/png;base64,")) {
+    const image = el("img");
+    image.alt = "处理后图片";
+    image.src = item.content;
+    block.append(image);
+  } else if (["text","web"].includes(item.kind) && typeof item.content === "string") {
+    block.append(el("p",item.content,"copy"));
+  } else throw Error("材料无法预览，请检查后重试。");
+  return block;
 }
 
-export function previewDialog(preview, signal) {
-  if (signal?.aborted) return Promise.resolve(false);
-  const dialog = node("dialog", "", "privacy-dialog");
-  const urls = [];
-  const heading = node("h2", "确认这次发送的内容");
-  heading.id = "send-preview-title";
-  heading.tabIndex = -1;
-  heading.setAttribute("autofocus", "");
-  dialog.setAttribute("aria-labelledby", heading.id);
-  dialog.append(heading);
-  dialog.append(node("p", "接收方：" + preview.recipient), node("p", "模型：" + preview.model));
-  if (preview.web_recipient) {
-    dialog.append(node("p", "网页查询服务：" + preview.web_recipient));
-    if (preview.web_model) dialog.append(node("p", "网页查询模型：" + preview.web_model));
-  }
-  dialog.append(node("p", "会话内容和分析结果自动保存在这台电脑，可从历史会话继续或删除。", "hint"));
-  dialog.append(node("p", "以下是本轮材料和会携带的历史摘要。公开链接和查询请求会使用网页工具，查询时发送相关公开链接、服务名称和购买渠道。", "hint"));
-  const materials = node("div", "", "preview-materials");
-  for (const part of preview.content) {
-    if (part.type === "input_text") {
-      materials.append(node("pre", part.text, "preview-text"));
-    } else if (part.type === "input_image") {
-      const image = node("img");
-      image.alt = "实际将发送的处理后截图";
-      image.src = blobURL(part.image_url);
-      urls.push(image.src);
-      materials.append(image);
-    } else if (part.type === "input_file") {
-      const link = node("a", "打开待发送文件：" + part.filename);
-      link.href = blobURL(part.file_data);
-      link.target = "_blank";
-      link.rel = "noopener";
-      urls.push(link.href);
-      materials.append(link, node("p", "此文件将整体发送，请先在外部工具完成脱敏。", "hint"));
+export const MODES = {normal:"提问",after:"操作后页面 · 已确认同一订阅",correction:"更正识别",switch:"新任务 · 与之前的证据隔离"};
+
+export function previewDialog(p, saved, signal) {
+  const dialog = $("preview");
+  setupDialog(dialog, "本轮发送预览");
+  const body = el("div","","dialog-body");
+  const web = p.scope.web && !p.demo;
+  const h = text => el("h3",text);
+  const note = text => el("p",text,"note");
+  body.append(h(p.demo ? "本机演练 · 模拟数据" : "发给 DeepSeek · " + p.model), note(p.recipient));
+  body.append(note(p.demo ? "本机只演示固定的 Spotify 案例。提交的其他材料可用于预览，不会改变演练答案。" :
+    "本轮分析和证据审查可使用下列材料、指定范围及其分析结果。"));
+  body.append(h("本轮材料 · " + MODES[p.mode]),el("p",p.message,"copy"));
+  if (scopeLabel(p.scope)) body.append(note("订阅范围 · " + scopeLabel(p.scope)));
+  for (const item of p.materials) body.append(showMaterial(item));
+  if (p.history.length) {
+    const previous = group("携带的历史 · " + p.history.length + " 轮，展开核对");
+    for (const turn of p.history) {
+      previous.append(h(MODES[turn.mode]),el("p",turn.message,"copy"));
+      for (const item of [...turn.materials,...turn.sources]) previous.append(showMaterial(item));
     }
-  }
-  dialog.append(materials);
-  const check = node("input");
-  check.type = "checkbox";
-  const label = node("label", "", "review-consent");
-  label.append(check, "我已检查材料、历史摘要和接收方，同意将上述内容发送用于分析。");
-  const back = button("返回修改");
-  const send = button("确认发送并分析");
-  send.className = "primary";
-  send.disabled = true;
-  check.addEventListener("change", () => { send.disabled = !check.checked; });
-  const actions = node("div", "", "dialog-actions");
-  actions.append(back, send);
-  dialog.append(label, actions, node("p", "本机清除不能撤回已发送给模型服务商的材料。", "hint"));
-  document.body.append(dialog);
-  return new Promise(resolve => {
-    let accepted = false;
-    const abort = () => dialog.close();
-    back.addEventListener("click", () => dialog.close());
-    send.addEventListener("click", () => { accepted = true; dialog.close(); });
-    dialog.addEventListener("close", () => {
-      signal?.removeEventListener("abort", abort);
-      urls.forEach(url => URL.revokeObjectURL(url));
-      dialog.remove();
-      resolve(accepted);
-    }, { once: true });
-    signal?.addEventListener("abort", abort, { once: true });
-    dialog.showModal();
-  });
+    body.append(previous);
+  } else body.append(note("本轮不携带历史材料。"));
+  if (web) {
+    body.append(h("发给搜索服务"), note(p.search_recipient),
+      el("p",[p.scope.service,p.scope.region,p.scope.channel,p.scope.plan,...p.scope.topics].filter(Boolean).join(" · "),"copy"),
+      note("允许用以上公开字段的组合或对应英文查询。搜索服务不会收到聊天内容和附件。新增主题需再次确认。"),
+      h("读取公开网页"),el("p",p.scope.domains.join("、") || "尚未授权域名"),
+      note("可读取这些域名的公开页面，正文交给 DeepSeek 核对。新域名需另行确认。"));
+  } else body.append(note("不调用外部搜索服务，也不访问公开网站。"));
+  body.append(h("本机存储"),note(saved ? "已保存会话，本轮将随会话保存在本机。" : "临时会话，空闲 60 分钟清除，累计材料上限 50 MiB。"));
+  const b = p.budget;
+  body.append(h(p.demo ? "模拟用量 · 不产生费用" : "用量限制 · 可能产生服务商费用"),
+    note("本轮最多 " + b.calls + " 次模型请求，每次输出最多 " + b.output_tokens +
+    " tokens、超时 " + b.request_seconds + " 秒。累计用量达到 " + b.total_tokens +
+    " tokens 或用量缺失即停止后续请求。本轮限时 " + b.seconds + " 秒，不自动重试。"));
+  if (web) body.append(note("最多搜索 " + b.searches + " 次、读取 " + b.pages + " 个页面，网络请求共 " + b.http_requests + " 次。"));
+  const label = el("label","","tick"), consent = el("input");
+  consent.type = "checkbox";
+  label.append(consent,p.demo ? "我已核对以上内容，开始本机演练" : "我已核对材料、接收方与用量限制，同意按上述范围发送");
+  const controls = el("div","","actions");
+  controls.append(action("返回修改",()=>dialog.close("back")));
+  if (web) controls.append(action("仅分析所选材料",()=>dialog.close("narrow")));
+  const send = action(p.demo ? "开始演练" : "确认发送并分析",()=>{
+    if (consent.checked && !consent.disabled) dialog.close("send");
+  },"solid");
+  controls.append(send);
+  dialog.append(body,label,controls);
+  consent.disabled = send.disabled = true;
+  consent.onchange = () => { send.disabled = consent.disabled || !consent.checked; };
+  const images = [...body.querySelectorAll("img")];
+  Promise.all(images.map(img=>img.decode())).then(() => { consent.disabled = false; })
+    .catch(() => { label.textContent = "图片无法显示，请返回修改。"; });
+  const timer = setTimeout(()=>dialog.close("expired"),p.expires_in * 1000);
+  return decision(dialog, signal).finally(()=>clearTimeout(timer));
 }

@@ -8,7 +8,6 @@ import unittest
 from unittest.mock import MagicMock, patch
 
 import web_tools as web
-from web_evidence import MAX_WEB_PAGES
 
 
 def address(ip="93.184.215.14"):
@@ -157,44 +156,46 @@ class WebToolsTest(unittest.TestCase):
         with self.assertRaisesRegex(web.WebToolError, "正文"):
             web.page_content("https://example.org/", "text/html", HTML.replace(b"Example subscription terms", b"Sorry"))
 
-    def test_direct_links_expand_search_and_cite_actual_fetched_final_url(self):
-        with patch("web_tools._search_candidates", return_value=[]) as search, patch("web_tools.fetch_public_url", return_value=("https://example.org/final", "text/html", HTML)):
-            result = web.search_public_web("", "", links=["https://example.org/start"])
-        self.assertGreater(search.call_count, 0)
-        self.assertEqual(search.call_args.kwargs["domain"], "example.org")
-        self.assertEqual(result["status"], "complete")
-        self.assertEqual(result["pages"][0]["url"], "https://example.org/final")
-        shown = result["results"][0]
-        citation = shown["citations"][0]
-        self.assertIn("https://example.org/final", shown["text"][citation["start"]:citation["end"]])
+    def test_only_single_public_urls_are_read_and_unapproved_parameters_are_removed(self):
+        url = "https://example.org/view?region=HK&access_token=secret&lang=zh#private"
+        with patch("web_tools._request", return_value=(200, {}, HTML)) as request:
+            final, _, _ = web.fetch_public_url(url)
+            self.assertEqual(final, "https://example.org/view?region=HK&lang=zh")
+            self.assertEqual(request.call_args.args[0][0], final)
+        with patch("web_tools._request") as request:
+            for value in ("see https://example.org", "https://example.org:80/", "https://example.org:0/",
+                          "https://example.org/login", "https://example.org/%63heckout"):
+                with self.subTest(value=value), self.assertRaises(web.WebToolError):
+                    web.fetch_public_url(value)
+            request.assert_not_called()
 
-    def test_search_snippets_never_become_evidence_and_unread_pages_are_reported(self):
-        with patch("web_tools._search_candidates", return_value=["https://example.org/terms"]) as search, \
-                patch("web_tools.fetch_public_url", side_effect=web.WebToolError("网页需要登录")):
-            result = web.search_public_web("Example", "官网", focus="取消条件")
-        self.assertEqual(search.call_args.args[:3], ("Example", "官网", "取消条件"))
-        self.assertEqual(result["status"], "no_sources")
-        self.assertEqual(result["pages"], [])
-        self.assertEqual(result["results"], [])
-        self.assertIn("登录", result["message"])
+    def test_only_explicitly_requested_page_is_read(self):
+        body = HTML + b'''<footer><a href="/archive?track=secret">Archive</a>
+             <a href="https://id.example.org/signin">Account</a></footer>
+             <a href="/archive">Duplicate</a><a href="/files">Data</a>
+             <div hidden><a href="/secret">Hidden</a></div>'''
+        with patch("web_tools._mcp_call") as search, patch("web_tools.fetch_public_url",
+                return_value=("https://example.org/final", "text/html", body)) as fetch:
+            result = web.read_public_page("https://example.org/start")
+        fetch.assert_called_once()
+        search.assert_not_called()
+        self.assertEqual(result["url"], "https://example.org/final")
+        self.assertEqual([link["url"] for link in result["links"]],
+                         ["https://example.org/archive", "https://example.org/files"])
+        self.assertNotIn("Archive", result["text"])
 
-    def test_page_count_limit_and_partial_failures(self):
-        urls = ["https://example.org/" + str(index) for index in range(MAX_WEB_PAGES + 2)]
-        def fetch(url, **_):
-            if url.endswith("/0"):
-                raise web.WebToolError("无法读取")
-            return url, "text/html", HTML.replace(b"First month", (url + " First month").encode())
-        with patch("web_tools._search_candidates", return_value=urls), patch("web_tools.fetch_public_url", side_effect=fetch) as request:
-            result = web.search_public_web("Example", "")
-        self.assertEqual(len(result["pages"]), MAX_WEB_PAGES)
-        self.assertEqual(request.call_count, MAX_WEB_PAGES + 1)
-        self.assertIn("部分搜索或网页", result["note"])
+    def test_truncated_text_is_one_continuous_excerpt(self):
+        text = "A" * web.MAX_PAGE_CHARS + "Terms and cancellations " * 200
+        page = web.page_content("https://example.org/", "text/plain", text.encode())
+        self.assertTrue(page["truncated"])
+        self.assertEqual(page["text"], text[:web.MAX_PAGE_CHARS])
 
-    def test_search_failures_are_errors_not_success(self):
-        with patch("web_tools._search_candidates", side_effect=web.WebToolError("搜索入口故障")):
-            result = web.search_public_web("Example", "")
-        self.assertEqual(result["status"], "error")
-        self.assertEqual(result["pages"], [])
+    def test_invalid_query_never_reaches_search(self):
+        with patch("web_tools._mcp_call") as rpc:
+            for query in ("", " ", None, "extra\nline", "x" * 181):
+                with self.subTest(query=query), self.assertRaises(web.WebToolError):
+                    web.search_public_web(approved_query=query)
+            rpc.assert_not_called()
 
     def test_search_rpc_extracts_matching_json_or_sse_result(self):
         response = {"jsonrpc": "2.0", "id": 2, "result": {"content": []}}
@@ -207,13 +208,13 @@ class WebToolsTest(unittest.TestCase):
 
     def test_search_only_uses_result_urls_not_snippet_links(self):
         text = "Title: Official\nURL: https://example.org/terms\nHighlights: see https://wrong.example.com/ and pay 1.\n\n---\nURL: http://localhost/\n"
-        with patch("web_tools._mcp_call", side_effect=[({}, "session"), ({}, "session"),
+        with patch("web_tools.fetch_public_url") as fetch, patch("web_tools._mcp_call", side_effect=[({}, "session"), ({}, "session"),
                    ({"content": [{"type": "text", "text": text}]}, "session")]) as rpc:
-            urls = web._search_candidates("Example", "官网", "取消条件", time.monotonic() + 3)
+            urls = web.search_public_web(approved_query="Example 官网")
+        fetch.assert_not_called()
         self.assertEqual(urls, ["https://example.org/terms"])
         arguments = rpc.call_args.args[1]["arguments"]
-        self.assertIn("Example 官网", arguments["query"])
-        self.assertNotIn("API", json.dumps(arguments))
+        self.assertEqual(arguments, {"query": "Example 官网", "numResults": web.MAX_CANDIDATES})
 
     def test_mcp_sessions_are_bound_to_fixed_endpoint_and_redirects_fail(self):
         body = json.dumps({"id": 1, "result": {}}).encode()

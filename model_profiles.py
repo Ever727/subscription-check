@@ -34,6 +34,7 @@ class Profile:
     token_parameter: str = "max_tokens"
     images: bool = True
     pdf: bool = True
+    # Retained with web_model_id so editing a profile preserves earlier preferences.
     web: bool = False
 
     @property
@@ -196,6 +197,8 @@ class ProfileStore:
             identifier = data.get("id", "")
             if not isinstance(identifier, str) or (identifier and identifier not in profiles):
                 raise ValueError("找不到此自定义模型，请刷新配置列表。")
+            if identifier and "web" not in data:
+                data = {**data, "web": profiles[identifier].web}
             profile = read_profile(data, identifier or token_urlsafe(10), require_model=require_model)
             if profile.auth != "key":
                 return Connection(profile, self.key_for(profile))
@@ -248,14 +251,3 @@ class ProfileStore:
                 profile = profiles[identifier]
                 return Connection(profile, self.key_for(profile))
             raise ValueError("请在模型配置里添加并选择要使用的模型。")
-
-    def set_web(self, data):
-        with self.lock:
-            profiles, _ = self.read()
-            identifier = data.get("id", "")
-            if identifier and not any(view["id"] == identifier and view["web"] for view in self.listing()["models"]):
-                raise ValueError("请选择支持网页工具的 Responses 模型。")
-            if not isinstance(identifier, str):
-                raise ValueError("请选择有效的网页工具模型。")
-            self.write(profiles, identifier)
-            return self.listing()

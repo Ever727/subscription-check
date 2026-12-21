@@ -37,6 +37,10 @@ def _repair_start(row):
             and data.get("purpose") == "document_repair")
 
 
+def _validate_recorded_edits(value, marker):
+    parse_repairs(value, marker["targets"], omittable=marker.get("omittable", ()))
+
+
 class Recorder:
     def __init__(self, case, run_id, path=None):
         self.case, self.run_id, self.path = case, run_id, path
@@ -93,7 +97,7 @@ class Recorder:
                 if msg.get("tool_calls") is not None:
                     raise ValueError
                 value = decode(msg["content"])
-                parse_repairs(value, self.rows[-1]["data"]["targets"])
+                _validate_recorded_edits(value, self.rows[-1]["data"])
             except (ValueError, TypeError, KeyError, RecursionError):
                 action.update(data=None, valid_shape=False)
             else:
@@ -215,7 +219,7 @@ class Playback:
                 if value is None and step.get("valid_shape") is False:
                     continue
                 try:
-                    parse_repairs(value, rows[i - 1]["data"]["targets"])
+                    _validate_recorded_edits(value, rows[i - 1]["data"])
                 except (ValueError, TypeError, KeyError):
                     raise TraceError("invalid_repair") from None
                 if step.get("valid_shape") is not True:

@@ -47,7 +47,11 @@ python -B -m unittest tests.acceptance.test_cost_cases tests.acceptance.test_evi
 python -B -m unittest tests.acceptance.test_document_repairs tests.acceptance.test_repair_trace tests.acceptance.test_review_playback tests.test_evidence_v2
 ```
 
-内部草稿只接受 `repairs` 数组，每个 `target` 只能出现一次。修订只含 `claim` 或 `gap` 其中一项。普通提交仍使用 `claims` 和 `gaps`。受控轨迹仅在局部修订请求之后记录符合约定的字段，非法修订只保留无效标记。按事件中的目标编号核对合并结果，用户展示编号可能重新排序。
+内部草稿只接受 `repairs` 数组，每个 `target` 只能出现一次。每项通常只能选择 `claim` 或 `gap`。普通提交仍使用 `claims` 和 `gaps`。受控轨迹仅在局部修订请求之后记录符合约定的字段，非法修订只保留无效标记。按事件中的目标编号核对合并结果，用户展示编号可能重新排序。
+
+若首审还拒绝了非必要的 `date` 追问，检查 `withdrawn_gaps` 是否记录其原编号、`retained_gaps` 是否仍保留签约版本。撤下的日期问题不能通过新目标或结论中的追问重新出现。仅对 `allow_omit` 标记的附加日期说明，可提交 `{"target":"r1.C3","omit":"date"}`，其中编号按实际修订目标填写。受控轨迹中的 `omittable` 限定可省略的编号。还应检验原问明确要求具体时刻、首审漏判、终审撤回和不同追问顺序。
+
+逐项记录首审拒绝了哪些候选、局部修订是否实际执行、最终答复和审查是否完整。若单边建议与日期追问同时被退回，应分别记录两项判定。若专项只允许定向修订，遇到整稿重写应在发送前停止，记录未执行的环节。
 
 ### 验证首次错误和恢复
 

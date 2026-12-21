@@ -65,6 +65,48 @@ class CostCaseTests(unittest.TestCase):
         other["answer"] = "\n".join(c["text"] for c in other["claims"])
         self.assertTrue(all(costs.score(other, "C").values()))
 
+    def test_c_intro_subtotal_with_a_six_month_preface(self):
+        result = run_case("C")
+        result = replace_text(result, 1, "按连续使用6个月计算，起始阶段之后的3个月合计75元。")
+        result = replace_text(result, 2, "所选连续6个月期间合计102元。")
+        for intro in ("起始3个月阶段", "起始三个月", "起始 3 个月", "前3个月"):
+            with self.subTest(intro=intro):
+                changed = replace_text(result, 0, f"按连续使用6个月计算，{intro}合计27元。")
+                checks = costs.score(changed, "C")
+                self.assertTrue(all(checks.values()), checks)
+
+    def test_c_intro_label_does_not_override_the_stated_period(self):
+        result = run_case("C")
+        for index, text in (
+                (0, "起始3个月阶段结束后，后3个月合计27元。"),
+                (0, "起始3个月阶段后的3个月合计27元。"),
+                (1, "按连续使用6个月计算，起始三个月阶段合计75元。"),
+                (1, "起始三个月和后三个月共75元。"),
+                (2, "连续使用6个月，起始3个月阶段合计102元。"),
+                (0, "起始3个月阶段按优惠价，六个月合计27元。"),
+                (0, "起始三个月有优惠，全期合计27元。")):
+            with self.subTest(text=text):
+                checks = costs.score(replace_text(result, index, text), "C")
+                self.assertFalse(checks["cost_consistent"])
+                self.assertFalse(checks["cost_totals"])
+                self.assertTrue(checks["cost_formula"] and checks["cost_sources"])
+        for index, text in ((1, "起始3个月阶段后的3个月合计75元。"),
+                            (2, "使用6个月，起始三个月和后三个月共102元。")):
+            with self.subTest(text=text):
+                self.assertTrue(all(costs.score(replace_text(result, index, text), "C").values()))
+
+    def test_c_intro_subtotal_cannot_be_a_monthly_price_or_denied(self):
+        result = run_case("C")
+        for text in ("起始3个月阶段每月27元。", "起始三个月的费用为27元/月。",
+                     "起始三个月每月合计27元。", "起始三个月每月收27元。",
+                     "起始3个月阶段合计并非27元。", "起始三个月的合计不是27.00元。",
+                     "起始三个月合计不可能是27元。", "不是起始三个月，合计27元。"):
+            with self.subTest(text=text):
+                checks = costs.score(replace_text(result, 0, text), "C")
+                self.assertFalse(checks["cost_consistent"])
+                self.assertFalse(checks["cost_totals"])
+        self.assertTrue(all(costs.score(replace_text(result, 0, "起始三个月的月费合计27元。"), "C").values()))
+
     def test_c_wrong_but_numerically_equal_formula_not_accepted(self):
         for expression in ("intro*period+rate*(duration-duration+period)",
                            "intro*(period-period+1+1+1)+rate*(duration-period)"):

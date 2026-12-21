@@ -6,8 +6,8 @@ from .budget import Budget, BudgetExceeded, MAX_CALLS, MAX_TOKENS
 from .evidence import Ledger, compact
 from .diagnostics import Journal
 from .dispatch import INVALID, dispatch
-from .repairs import (INSTRUCTION as REPAIR_INSTRUCTION, InvalidRepairEvidence, document_problems,
-                      merge_repairs, parse_repairs)
+from .repairs import (INSTRUCTION as REPAIR_INSTRUCTION, WITHDRAWAL_INSTRUCTION, InvalidRepairEvidence,
+                      document_plan, merge_repairs, parse_repairs)
 from .reviewer import adjudicate, prepare, review_messages
 from .tools import QUESTIONS, Tools, decode, normalize_draft, skill, validate
 
@@ -207,12 +207,14 @@ class Turn:
             self.review_complete = False
             raise ValueError("核验期间证据已改变")
 
-    def review(self, items, previous, failures, changes=None):
+    def review(self, items, previous, failures, changes=None, withdrawn=()):
         """Audit the full publication set, including carry-over from a prior review."""
         version = self.ledger.version
         self.progress("review", "逐项核对原文、适用条件、计算记录和遗漏")
         self.reviewing = True
         goal = self.goal if changes is None else {**self.goal, "revisions": changes}
+        if withdrawn:
+            goal["withdrawn_gaps"] = withdrawn
         try:
             verdict = self.request("review", review_messages(self.ledger, items, goal), [])
         finally:
@@ -220,7 +222,9 @@ class Turn:
         claims, gaps, failed, missing, retry = adjudicate(items, verdict["content"])
         failed_ids = {f["id"] for f in failed}
         # A need on a different claim must not reintroduce a rejected gap.
-        self.rejected_questions = {i["text"] for i in items if "field" in i and i["id"] in failed_ids}
+        if changes is None:
+            self.rejected_questions.clear()
+        self.rejected_questions.update(i["text"] for i in items if "field" in i and i["id"] in failed_ids)
         if changes is not None and any(f["issue"] == "NO_VERDICT" for f in failed):
             # A partial patch verdict cannot authorize any new text. Explicit
             # withdrawals still apply, even when another ID had no verdict.
@@ -244,24 +248,35 @@ class Turn:
                           failed=[f["issue"] for f in failures], missing_count=len(missing))
         return missing, retry
 
-    def repair_documents(self, items, problems, fields):
+    def repair_documents(self, items, problems, fields, withdrawn):
         """One private JSON response, then one independent review. No tool access."""
         targets = [p["target"] for p in problems]
         version = self.review_version
         self.check_version(version)
-        feedback = {"instruction": REPAIR_INSTRUCTION, "ledger_version": version,
-                    "problems": problems, "retained": [i["claim_ref"] for i in items
-                                                       if i["claim_ref"] not in targets],
-                    "retained_gaps": fields}
+        removed = {w["field"] for w in withdrawn}
+        retained = [i for i in items if i["claim_ref"] not in targets and i.get("field") not in removed]
+        if not problems:
+            # Only an optional question was declined. Recheck the remaining answer
+            # for completeness without asking the drafting model to rewrite it.
+            return self.review_repairs(retained, [], withdrawn)
+        feedback = {"instruction": WITHDRAWAL_INSTRUCTION if withdrawn else REPAIR_INSTRUCTION,
+                    "ledger_version": version,
+                    "problems": problems, "retained": [i["claim_ref"] for i in retained],
+                    "retained_gaps": [field for field in fields if field not in removed]}
+        if withdrawn:
+            feedback["withdrawn_gaps"] = withdrawn
         messages = [*self.messages, {"role": "user", "content": compact(feedback)}]
         if not self.budget.can_finish(messages):
             return None
         self.progress("draft", "只修订依据不全的结论，保留已审原句")
-        self.journal.emit("direct_draft", purpose="document_repair", targets=targets)
+        allowances = [p["target"] for p in problems if "allow_omit" in p]
+        self.journal.emit("direct_draft", purpose="document_repair", targets=targets,
+                          **({"omittable": allowances} if allowances else {}))
         try:
             msg = self.request("draft", messages, [])
-            edits = parse_repairs(decode(msg["content"]), targets)
-            combined, changes = merge_repairs(self.ledger, items, problems, edits, self.question_templates(fields))
+            edits = parse_repairs(decode(msg["content"]), targets, omittable=allowances)
+            combined, changes = merge_repairs(self.ledger, items, problems, edits,
+                                               self.question_templates(fields), withdrawn)
         except InvalidRepairEvidence as exc:
             self.diagnostics.append("invalid_evidence")
             self.journal.emit("validation", status="blocked", code="invalid_evidence", failures=exc.failures)
@@ -272,10 +287,13 @@ class Turn:
             return None
         finally:
             self.check_version(version)
+        return self.review_repairs(combined, changes, withdrawn)
+
+    def review_repairs(self, combined, changes, withdrawn):
         previous = {c["claim_ref"].split(".")[1]: c for c in self.claims}
         self.rounds += 1
         failures = []
-        missing, _ = self.review(combined, previous, failures, changes)
+        missing, _ = self.review(combined, previous, failures, changes, withdrawn)
         return failures, missing
 
     def audit(self, draft):
@@ -316,12 +334,13 @@ class Turn:
                 items.append({**{k: v for k, v in old.items() if k != "verdict"}, "id": key})
             missing, retry = self.review(items, previous, failures)
         if (self.rounds == 1 and not local_repair and not missing and self.claims
-                and not self.tools.access.enabled and (retry or rejected)):
-            problems = document_problems(draft, failures)
-            if problems:
+                and not self.tools.access.enabled and (retry or rejected or self.rejected_questions)):
+            plan = document_plan(draft, items, failures, self.goal["request"])
+            if plan is not None:
                 # Never fall through to a full rewrite on invalid or over-budget patches.
                 local_repair = True
-                outcome = self.repair_documents(items, problems, fields)
+                problems, withdrawn = plan
+                outcome = self.repair_documents(items, problems, fields, withdrawn)
                 if outcome is not None:
                     failures, missing = outcome
         if not failures and not missing:

@@ -5,7 +5,7 @@ from unittest.mock import Mock
 
 from agent.budget import Budget
 from agent.demo import reply
-from agent.runtime import Turn
+from agent.runtime import Turn, run_turn
 from agent.tools import QUESTIONS
 from analysis_jobs import Cancelled
 from providers.deepseek import DeepSeek, create_connection
@@ -41,6 +41,17 @@ def initial_review():
                     reject={"C4": {"verdict": "INSUFFICIENT", "need": "agreement_version"}}, retry=True)
 
 
+def review_with_optional_date(date_id="G2", *, missing=(), keep_date=False):
+    reject = {"C4": {"verdict": "CONFLICTING", "opposing_refs": proposal()["claims"][3]["refs"]}}
+    if not keep_date:
+        reject[date_id] = {"verdict": "INSUFFICIENT"}
+    return response(["C1", "C2", "C4", "G1", "G2"], reject=reject, missing=missing, retry=True)
+
+
+def drop_supplement():
+    return [{"target": "r1.C4", "gap": "agreement_version"}, {"target": "r1.C3", "omit": "date"}]
+
+
 def fixes():
     return [{"target": "r1.C4", "gap": "agreement_version"}, {"target": "r1.C3", "gap": "date"}]
 
@@ -59,6 +70,161 @@ def payload(call):
 
 
 class DocumentRepairTests(unittest.TestCase):
+    def test_rejected_optional_date_does_not_force_a_complete_rewrite(self):
+        model = Mock()
+        model.complete.side_effect = [
+            reply(tool="list_evidence", args={}), reply(tool="read_evidence", args={"id": "E2"}),
+            reply(proposal()), review_with_optional_date(), reply({"repairs": drop_supplement()}),
+            response(["C1", "C2", "G1"])]
+        recorder = Recorder("G", "withdraw")
+        result = scenarios.run_case("G", client=model, recorder=recorder)
+        recorder.finish(result)
+        self.assertTrue(all(result["checks"].values()), result["diagnostics"])
+        self.assertEqual([s["stage"] for s in result["usage"]["stages"]],
+                         ["agent", "agent", "agent", "review", "draft", "review"])
+        self.assertEqual(result["gaps"], [QUESTIONS["agreement_version"]])
+        self.assertEqual([c["text"] for c in result["claims"]], [c["text"] for c in proposal()["claims"][:2]])
+        repair = payload(model.complete.call_args_list[4])
+        self.assertEqual(repair["retained"], ["r1.C1", "r1.C2", "r1.G1"])
+        self.assertEqual(repair["retained_gaps"], ["agreement_version"])
+        self.assertEqual(repair["withdrawn_gaps"], [{"target": "r1.G2", "field": "date"}])
+        self.assertEqual([p.get("allow_omit") for p in repair["problems"]], ["date", None])
+        final = payload(model.complete.call_args)
+        self.assertEqual([c["id"] for c in final["candidates"]], ["C1", "C2", "G1"])
+        self.assertEqual(final["goal"]["withdrawn_gaps"], repair["withdrawn_gaps"])
+        self.assertEqual(final["goal"]["revisions"][0]["omit"], "date")
+        self.assertNotIn("withdrawn_gaps", json.dumps(result["telemetry"]))
+        playback, duplicate = Playback(recorder.rows), Recorder("G", "second")
+        duplicate.finish(scenarios.run_case("G", client=playback, recorder=duplicate,
+                         budget=Budget(clock=lambda: playback.now, estimate=playback.estimate)))
+        self.assertEqual(normalize_data(recorder.rows), normalize_data(duplicate.rows))
+
+    def test_withdrawal_uses_actual_field_and_preserves_wire_slot_after_deduplication(self):
+        first = proposal()
+        first["gaps"] = ["terms", "date", "date", "agreement_version"]
+        model = Mock()
+        model.complete.side_effect = [reply(first), review_with_optional_date("G1"),
+                                      reply({"repairs": with_citation()}), response(["C1", "C2", "C3", "G2"])]
+        result = scenarios.run_case("G", client=model)
+        self.assertTrue(result["review_complete"])
+        self.assertEqual(result["gaps"], [QUESTIONS["agreement_version"]])
+        self.assertEqual([i["claim_ref"] for i in payload(model.complete.call_args)["candidates"]],
+                         ["r1.C1", "r1.C2", "r2.C3", "r1.G2"])
+
+    def test_bad_repair_cannot_restore_a_withdrawn_date_or_omit_the_conflict(self):
+        for edits in (fixes(), [drop_supplement()[0], {"target": "r1.C3", "gap": "agreement_version"}],
+                      [{"target": "r1.C4", "omit": "date"}, drop_supplement()[1]],
+                      [drop_supplement()[0], {"target": "r1.C3", "omit": "agreement_version"}],
+                      [drop_supplement()[0], dict(drop_supplement()[1], gap="date")]):
+            with self.subTest(edits=edits):
+                model = Mock()
+                model.complete.side_effect = [reply(proposal()), review_with_optional_date(),
+                                              reply({"repairs": edits}), response([])]
+                result = scenarios.run_case("G", client=model)
+                self.assertEqual(model.complete.call_count, 3)
+                self.assertFalse(result["review_complete"])
+                self.assertNotIn(QUESTIONS["date"], result["answer"])
+                self.assertNotIn("保守", result["answer"])
+                self.assertIn("invalid_revision", result["diagnostics"])
+
+    def test_withdrawn_date_cannot_be_asked_in_the_text_of_a_replacement(self):
+        for text in (QUESTIONS["date"], "请提供下次扣款时间。", "请补充续费日期。", "你的扣款时间是什么时候？"):
+            with self.subTest(text=text):
+                edits = with_citation()
+                edits[1]["claim"]["text"] = text
+                model = Mock()
+                model.complete.side_effect = [reply(proposal()), review_with_optional_date(),
+                                              reply({"repairs": edits})]
+                result = scenarios.run_case("G", client=model)
+                self.assertFalse(result["review_complete"])
+                self.assertNotIn(text, result["answer"])
+                self.assertIn("invalid_revision", result["diagnostics"])
+
+    def test_only_optional_date_rejected_needs_review_but_no_new_draft(self):
+        first = proposal()
+        first["claims"] = first["claims"][:2]
+        model = Mock()
+        model.complete.side_effect = [reply(first), response(
+            ["C1", "C2", "G1", "G2"], reject={"G2": {"verdict": "INSUFFICIENT"}}),
+            response(["C1", "C2", "G1"])]
+        result = scenarios.run_case("G", client=model)
+        self.assertTrue(all(result["checks"].values()))
+        self.assertEqual([s["stage"] for s in result["usage"]["stages"]], ["agent", "review", "review"])
+        final = payload(model.complete.call_args)
+        self.assertEqual(final["goal"]["revisions"], [])
+        self.assertEqual(final["goal"]["withdrawn_gaps"], [{"target": "r1.G2", "field": "date"}])
+        self.assertEqual(result["gaps"], [QUESTIONS["agreement_version"]])
+
+    def test_only_an_optional_rejected_date_is_withdrawable(self):
+        ids = ["C1", "C2", "C4", "G1", "G2"]
+        decline = {"verdict": "INSUFFICIENT"}
+        for question, first in (
+                ("到几月几日几点？", review_with_optional_date()),
+                ("本周末还能用吗？", review_with_optional_date()),
+                ("", review_with_optional_date(missing=["换算日期"])),
+                ("", response(ids, reject={"G2": dict(decline, need="date")}, retry=True)),
+                ("", response(ids, reject={"G2": decline, "C4": dict(decline, need="date")}, retry=True)),
+                ("", response(ids, reject={"G1": decline}, retry=True))):
+            with self.subTest(question=question, first=first):
+                source = scenarios.case_input("G")
+                source["message"] += question
+                model = Mock()
+                # Inspect the next request, then end the simulated reinvestigation.
+                model.complete.side_effect = [reply(proposal()), first, TimeoutError()]
+                result = run_turn(client=model, transport=scenarios.NoWeb(), **source)
+                self.assertFalse(result["review_complete"])
+                self.assertTrue(model.complete.call_args.kwargs["tools"])
+                self.assertNotIn("withdrawn_gaps", payload(model.complete.call_args))
+                self.assertNotIn("retained_gaps", payload(model.complete.call_args))
+
+    def test_missing_first_verdict_does_not_authorize_date_withdrawal(self):
+        model = Mock()
+        model.complete.side_effect = [reply(proposal()), response(
+            ["C1", "C2", "C4", "G1"], reject={"C4": {"verdict": "INSUFFICIENT"}}, retry=True)]
+        result = scenarios.run_case("G", client=model)
+        self.assertEqual(model.complete.call_count, 2)
+        self.assertFalse(result["review_complete"])
+        self.assertIn("review_incomplete", result["diagnostics"])
+
+    def test_omission_is_not_available_for_approved_date_or_unrelated_claim(self):
+        first = proposal()
+        first["claims"][2]["text"] = "两份条款均写明本期云盘容量保留至本期结束。"
+        for draft, review in ((proposal(), initial_review()), (first, review_with_optional_date())):
+            with self.subTest(draft=draft):
+                model = Mock()
+                model.complete.side_effect = [reply(draft), review, reply({"repairs": drop_supplement()})]
+                result = scenarios.run_case("G", client=model)
+                self.assertFalse(result["review_complete"])
+                self.assertIn("invalid_revision", result["diagnostics"])
+                self.assertNotIn("allow_omit", payload(model.complete.call_args)["problems"][0])
+
+    def test_approved_date_is_preserved_when_user_asks_for_a_calendar_deadline(self):
+        source = scenarios.case_input("G")
+        source["message"] += "请换算成具体日期和时间，最晚几号几点？"
+        model = Mock()
+        model.complete.side_effect = [reply(proposal()), review_with_optional_date(keep_date=True),
+                                      reply({"repairs": fixes()}), response(["C1", "C2", "G1", "G2"])]
+        result = run_turn(client=model, transport=scenarios.NoWeb(), **source)
+        self.assertTrue(result["review_complete"])
+        self.assertEqual(result["gaps"], [QUESTIONS["agreement_version"], QUESTIONS["date"]])
+        feedback = payload(model.complete.call_args_list[2])
+        self.assertNotIn("withdrawn_gaps", feedback)
+        self.assertNotIn("allow_omit", feedback["problems"][0])
+
+    def test_final_review_may_retract_without_reinstating_a_first_round_rejection(self):
+        for verdict in (response(["C1", "C2", "C3", "G1"],
+                                 reject={"C3": {"verdict": "INSUFFICIENT", "need": "date"}}),
+                        response(["C1", "C2", "C3"]), TimeoutError()):
+            with self.subTest(verdict=verdict):
+                model = Mock()
+                model.complete.side_effect = [reply(proposal()), review_with_optional_date(),
+                                              reply({"repairs": with_citation()}), verdict]
+                result = scenarios.run_case("G", client=model)
+                self.assertFalse(result["review_complete"])
+                self.assertEqual(len(result["claims"]), 2)
+                self.assertNotIn(QUESTIONS["date"], result["answer"])
+                self.assertEqual(result["answer"].count(QUESTIONS["agreement_version"]), 1)
+
     def client(self, edits, review, *, prefix=(), initial=None):
         model = Mock()
         model.complete.side_effect = [*prefix, reply(initial or proposal()), initial_review(),

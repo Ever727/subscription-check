@@ -24,12 +24,12 @@ class RepairTraceTest(unittest.TestCase):
                      "web_tools._request"):
             stack.enter_context(patch(name, side_effect=AssertionError("offline only")))
 
-    def record(self, payload, *, marked=True, phase="draft"):
+    def record(self, payload, *, marked=True, phase="draft", **marker):
         rec = Recorder("G", "local")
         rec.bind(**scenarios.case_input("G"), approve=None, transport=scenarios.NoWeb())
         if marked:
             rec.event(dict(stage="direct_draft", purpose="document_repair", targets=["r1.C3", "r1.C4"],
-                           step=0, elapsed_ms=30))
+                           step=0, elapsed_ms=30, **marker))
         usage = {"elapsed_seconds": 0.2, "stages": [{"stage": phase, "total_tokens": 100}]}
         rec.response(phase, [], reply(payload), usage)
         return rec
@@ -64,6 +64,20 @@ class RepairTraceTest(unittest.TestCase):
             self.assertIsNone(action["data"])
         with self.assertRaises(TraceError):
             Playback(recorded.rows[2:])  # a repair detached from its requested targets
+
+    def test_omission_must_be_bound_to_the_same_recorded_target(self):
+        body = {"repairs": [{"target": "r1.C3", "omit": "date"},
+                            {"target": "r1.C4", "gap": "agreement_version"}]}
+        recorded = self.record(body, omittable=["r1.C3"])
+        self.assertTrue(recorded.rows[-1]["data"]["valid_shape"])
+        Playback(recorded.rows)
+        for bad in ([], ["r1.C4"], "r1.C3", ["r1.C3", "r1.C5"]):
+            with self.subTest(bad=bad):
+                self.assertIsNone(self.record(body, omittable=bad).rows[-1]["data"]["data"])
+                changed = deepcopy(recorded.rows)
+                changed[-2]["data"]["omittable"] = bad
+                with self.assertRaises(TraceError):
+                    Playback(changed)
 
     def test_stopped_and_unreported_repair_costs_are_distinct(self):
         rec = self.record({})

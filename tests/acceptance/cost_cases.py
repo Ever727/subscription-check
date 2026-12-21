@@ -130,12 +130,16 @@ def _amounts(text):
 
 
 _FULL_TERM = r"[6六]个月|半年"
+_INTRO_MONTHS = r"(?:前|头|首|起始)[3三]个月"
+_LATER_MONTHS = r"(?:剩余|后)的?[3三]个月"
+# Match a pair of periods as one subject before scanning for either subtotal.
 _PERIOD = re.compile(
-    r"(?P<intro>起始阶段|第[1一](?:段|阶段)|(?:前|头|首)[3三]个月|优惠期|第?[1一][至到~\-–][3三]个月)"
-    r"|(?P<rate>随后|之后|后续|第[2二](?:段|阶段)|(?:剩余|后)[3三]个月|原价期|第?[4四][至到~\-–][6六]个月)"
-    rf"|(?P<whole>{_FULL_TERM}|[两2]段(?:费用)?合计|全程)")
-_RATE = r"(?:每个?月|月均|单月|单价|月租|月费|月价|月付|开通费|开户费)"
-_NEGATED = re.compile(r"不是|并非|不为|不等于|不需|无需|不会是|不一定|不应|不能确定|无法确定|尚未确认")
+    rf"(?P<whole>{_FULL_TERM}|[两2]段(?:费用)?合计|全程|全期|"
+    rf"{_INTRO_MONTHS}(?:阶段)?(?:和|与|及|加上){_LATER_MONTHS})"
+    rf"|(?P<intro>起始阶段|第[1一](?:段|阶段)|{_INTRO_MONTHS}|优惠期|第?[1一][至到~\-–][3三]个月)"
+    rf"|(?P<rate>随后|之后|后续|第[2二](?:段|阶段)|{_LATER_MONTHS}|原价期|第?[4四][至到~\-–][6六]个月)")
+_RATE = r"(?:(?:每个?月|月均|单月)(?:合计|共计|总计|小计)?|单价|月租|月费|月价|月付|开通费|开户费)"
+_NEGATED = re.compile(r"不是|并非|不为|不等于|不需|无需|不会是|不可能|不一定|不应|不能确定|无法确定|尚未确认")
 
 
 def _around(text, figure):
@@ -149,7 +153,7 @@ def _around(text, figure):
 def _is_total(text, figure):
     left, right = _around(text, figure)
     return not (_NEGATED.search(left)
-                or re.search(_RATE + r"(?:费用|收费|价格|按|为|是|收取|支付|[:：])*$", left)
+                or re.search(_RATE + r"(?:费用|收费|价格|按|为|是|收取?|支付|[:：])*$", left)
                 or re.match(r"(?:[/／]月|(?:是|为|的)?" + _RATE + r"|并非|不是)", right))
 
 
@@ -160,10 +164,10 @@ def _stage(text, figure):
     left = re.split(r"[。；;！!？?\n]", text[:figure.start])[-1]
     _, right = _around(text, figure)
     context = re.sub(r"\s", "", left) + (right if re.match(r"是|为|对应|属于", right) else "")
-    phases = [m.lastgroup for m in _PERIOD.finditer(context)]
-    if re.search(r"前[3三]个月(?:和|与|及|加上)后[3三]个月", context):
-        return "whole"
-    return phases[-1] if phases else None
+    phases = list(_PERIOD.finditer(context))
+    if not phases or re.search(r"(?:不是|并非|不为)(?:按)?$", context[:phases[-1].start()]):
+        return None
+    return phases[-1].lastgroup
 
 
 def _fee_items(ledger, case, claims):

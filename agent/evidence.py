@@ -43,7 +43,10 @@ _PREFIX = re.compile(rf"({_MARK})\s*$", re.I)
 _SUFFIX = re.compile(rf"\s*({_MARK})", re.I)
 _MONTH = re.compile(r"\s*(?:个?月(?![份日])|months?\b)", re.I)
 _COUNT = re.compile(r"\s*(?:个(?:新?团队)?|席(?:位)?|人|份|套|台|支|团队|队|(?:new\s+)?(?:teams?|seats?|users?)\b)", re.I)
-_TOTAL = re.compile(r"(?:合计|共计|共需|总计|总(?:费用|额|价|支出)|总共|共|total)\s*(?:为|是|约|需|支付|应付|[:：=])*\s*$", re.I)
+_DOCUMENT = re.compile(r"\s*份\s*(?:规则|条款|材料|文件|原文|协议|文档)")
+AMOUNT_SLOT = "{amount}"
+_TOTAL = re.compile(r"(?:合计|小计|共计|共需|总计|总(?:费用|额|价|支出)|总共|共|total)\s*(?:为|是|约|需|支付|应付|[:：=])*\s*$", re.I)
+_STAGE_COST = re.compile(r"(?:^|[，,。；;\n]|(?:前|后|持续|使用)\s*\d+\s*个?月)\s*(?:阶段)?费用\s*(?:为|是)\s*$")
 _FIELD = (
     ("first", r"首月|第一个月|第1个月"), ("activation", r"开通费|开户费|初装费|激活费|开通费用"),
     ("monthly", r"月费|每月|月租|月价|月付"), ("annual", r"年费|年付|每年"),
@@ -52,6 +55,10 @@ _FIELD = (
 
 
 def _field(text):
+    # 首月需付月费 describes when the monthly fee is payable. A bare
+    # 首月25元 or 首月优惠价25元 still identifies a distinct introductory price.
+    text = re.sub(r"(?:首月|第一个月|第1个月)\s*(?:需|须|要|应)?(?:支付|付|缴纳|收取)\s*(?=月费|开通费|开户费|激活费|年费)",
+                  "", text)
     return next((k for k, pattern in _FIELD if re.search(pattern, text, re.I)), "")
 
 
@@ -108,6 +115,14 @@ def figures(text):
             field = _field(before)
         elif _MONTH.match(after):
             unit = "months"
+            # “前两个月每月…” bounds an initial rate. It can participate
+            # in a calculation only alongside a separate user duration.
+            if (before.strip() == "前"
+                    and re.match(r"\s*个?月\s*[,，]?\s*(?:每月|月费)\s*(?:为|是)?\s*\d", after)):
+                field = "initial_period"
+        elif (_DOCUMENT.match(after) or (re.search(r"(?:规则|条款|文件|协议)\s*$", before)
+                                         and re.match(r"\s*份\s*一致", after))):
+            unit = "documents"
         elif count := _COUNT.match(after):
             unit, field = "count", _field(count[0]) or _field(before)
         else:
@@ -115,8 +130,30 @@ def figures(text):
         restricted = unit == "months" and bool(re.search(
             r"优惠|试用|最低|最少|至少|起订|合约期|承诺期|(?:^|限)前\s*$", before)
             or re.match(r"\s*个?月(?:优惠|试用|起订|起付|起购|免费)", after))
-        yield Figure(value, start, end, unit, currency, field,
-                     unit == "money" and bool(_TOTAL.search(before)), restricted)
+        total = unit == "money" and bool(_TOTAL.search(before) or _STAGE_COST.search(text, max(0, start-64), start))
+        yield Figure(value, start, end, unit, currency, field, total, restricted)
+
+
+def render_amount(text, trace):
+    """Fill one literal slot from a verified calculation before numeric and semantic review."""
+    if AMOUNT_SLOT not in text:
+        if "{amount" in text or (trace and ("{" in text or "}" in text)):
+            raise EvidenceError("invalid_amount_slot", "请仅使用 {amount} 标注合计位置。")
+        return text
+    if not trace:
+        raise EvidenceError("missing_calculation", "请绑定本轮复算编号。", "calculation")
+    before, _, after = text.partition(AMOUNT_SLOT)
+    if ("{" in before + after or "}" in before + after
+            or re.search(r"[\d.＋+−—\-*/×÷=＝]\s*$", before)
+            or re.match(r"\s*(?:[\d＋+−\-*/×÷=＝%％]|\.\d)", after)
+            or _MONTH.match(after) or _COUNT.match(after)):
+        raise EvidenceError("invalid_amount_slot", "每条结论只能使用一个独立的 {amount}。")
+    if re.search(_MARK, before + " " + after, re.I):
+        raise EvidenceError("currency_mismatch", "{amount} 已包含单位，请将单价另列。")
+    rendered = before + trace["value"] + trace["display_unit"] + after
+    if len(rendered) > 650:
+        raise EvidenceError("invalid_length", "填入合计后答句超过650字。", "text")
+    return rendered
 
 
 def numbers(text):
@@ -352,7 +389,7 @@ class Ledger:
         f, reason = matching[0]
         if reason:
             raise EvidenceError(reason, "请核对更正针对的字段，并引用有效值。", "inputs.*.quote")
-        if f.restricted:
+        if f.restricted and f.field != "initial_period":
             raise EvidenceError("unit_mismatch", "优惠或最低期限不能代替用户的计算时长。", "inputs.*.quote")
         if unit == "money":
             # CNY is the legacy calculation code for a literal 元. Keep its
@@ -405,6 +442,11 @@ class Ledger:
                     row["source_currency"] = f.currency
                     verified &= f.currency != "元"
                 refs.append(ref)
+        if any(row.get("field") == "initial_period" for row in rows.values()):
+            if not any(row["unit"] == "months" and row.get("field") != "initial_period"
+                       and row.get("turn") == self.turn and self.records[row["id"]]["kind"] == "user"
+                       for row in rows.values()):
+                raise EvidenceError("unit_mismatch", "首段费率期限须搭配用户另行明确的使用时长。", "inputs.*.quote")
         try:
             result, used = calculate(expression, rows)
         except (ValueError, ArithmeticError):

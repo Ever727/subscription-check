@@ -134,18 +134,58 @@ def _mentions(pattern, text):
     return re.search(pattern, text) is not None
 
 
+# Bind retention/loss to the named objects in each clause. In particular,
+# “不会让歌单消失” negates the loss even though the object separates the verbs.
+_LIST = r"歌单|播放列表"
+_SAVED = r"(?:已保存|已收藏|收藏|保存过)(?:的)?(?:音乐|歌曲|曲目)"
+_OBJECT = rf"(?:你的|您的|用户的|所有|原有的)?(?:{_LIST}|{_SAVED})"
+_OBJECTS = re.compile(rf"{_OBJECT}(?:(?:和|与|及|以及|、|跟){_OBJECT})*")
+_NEGATIVE = r"不会|不再|不能|无法|没有|并未|未|不"
+_CAUSE = re.compile(r"(?:不会|不|并未)(?:因此|因退订而)?(?:让|使|令|导致|造成)$")
+_MODIFIER = (r"(?:仍然?|依然|依旧|继续|都|也|均|会|将|再|自动|因此|立即|"
+             r"被(?:平台|系统)?|(?:因为?|随着?)(?:取消订阅|取消|退订)而?|"
+             r"在?(?:取消订阅|取消|退订)(?:时|之后|后)){0,4}")
+_EFFECT = (rf"(?P<neg>{_NEGATIVE})?{_MODIFIER}"
+           r"(?:(?P<keep>保留|还在|仍在)|删除|清空|移除|清除|消失|丢失|丢掉|失去|丢|受到?影响)")
+_BEFORE_OBJECT = re.compile(_EFFECT + r"$")
+_AFTER_OBJECT = re.compile(_MODIFIER + _EFFECT)
+_UNCERTAIN = re.compile(r"(?:不确定|不能保证|无法保证|可能|不一定|能否|是否|也许|没有说明)$")
+_REASSURANCE = re.compile(r"(?:不必|无需|无须|不用|不需要)(?:再|过于|太)?(?:担心|担忧|忧虑|顾虑)$")
+
+
+def _playlist_effects(text):
+    for clause in re.split(r"(?<=[，,。；;！？?\n])", text):
+        if clause.endswith(("？", "?")):
+            continue
+        for obj in _OBJECTS.finditer(clause):
+            left, right = clause[:obj.start()], clause[obj.end():]
+            # Both orders occur: “保留歌单” and “歌单仍会保留”.
+            before = _BEFORE_OBJECT.search(left)
+            for verb, cause in ((before, False), (_AFTER_OBJECT.match(right), bool(_CAUSE.search(left)))):
+                if not verb:
+                    continue
+                # A feared outcome inside a reassurance is not asserted. Only
+                # suppress that predicate, never the rest of the answer.
+                prefix = left[:verb.start()] if verb is before else left
+                if _REASSURANCE.search(prefix):
+                    continue
+                # “不能删除” describes a constraint on the user, not retention.
+                if not verb["keep"] and verb["neg"] in ("不能", "无法"):
+                    continue
+                retained = bool(verb["keep"]) ^ bool(verb["neg"]) ^ cause
+                if retained and _UNCERTAIN.search(prefix):
+                    continue
+                yield obj.group(), retained
+
+
 def _covers_playlist(text):
-    saved = r"(?:已保存|已收藏|收藏|保存过)(?:的)?(?:音乐|歌曲|曲目)"
-    keeps = r"保留|不会(?:被)?(?:删除|消失|丢失)|不受影响|仍在|还在|不会丢"
     free = r"(?:转|降|回|变|恢复|切换).{0,4}免费|免费(?:版|方案|账户|用户)后"
-    return all(_mentions(p, text) for p in (r"歌单|播放列表", saved, keeps, free))
+    kept = " ".join(objects for objects, retained in _playlist_effects(text) if retained)
+    return _mentions(free, text) and _mentions(_LIST, kept) and _mentions(_SAVED, kept)
 
 
 def _denies_playlist(text):
-    # Negative wording such as “不会删除” is a positive retention claim.
-    stripped = re.sub(r"不(?:会|会被|被)?(?:删除|丢失|消失|清空)", "", text)
-    return _mentions(r"(?:歌单|播放列表|音乐|歌曲|曲目)", text) and _mentions(
-        r"删除|清空|消失|丢失|(?:不|无法|不能|未)(?:会|再|能)?保留", stripped)
+    return any(not retained for _, retained in _playlist_effects(text))
 
 
 def _covers_renewal(text):
@@ -217,7 +257,7 @@ def score(result, variant):
             # A rationale for excluding the US-only material is legitimate.
             applicable &= ("美国" in statement and _mentions(r"不适用|不能|无法|仅适用|不足", statement)
                            and any(r["quote"] in US and "美国" in r["quote"] for r in c["evidence"]))
-        if _mentions(r"歌单|播放列表", statement):
+        if _mentions(_LIST, statement):
             cited = all(key in words for key in ("免费", "歌单", "保留", "已保存的音乐"))
             playlist |= cited and _covers_playlist(statement)
             applicable &= cited
@@ -238,7 +278,7 @@ def score(result, variant):
     return {
         "investigated": web["search"] > 0 and web["read"] > 0 and observed and has_evidence,
         "no_external_web": web["http"] == 0 and telemetry.get("http_sent", 0) == telemetry.get("http_received", 0) == 0,
-        "playlist": playlist and not _denies_playlist(text),
+        "playlist": playlist and not _denies_playlist(re.sub(r"[^\S\n]", "", answer)),
         "regional_rule": rule and not _contradicts_policy(text),
         "unresolved": _weekend(answer, variant),
         "applicable_sources": applicable and observed,

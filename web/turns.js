@@ -33,10 +33,11 @@ function openCitation(ref, turn, turns) {
 }
 
 function calculation(c) {
-  const d = group("查看计算 · " + c.value + " " + c.currency);
+  const displayUnit = c.display_unit || (c.currency_verified === false ? "元" : c.currency);
+  const d = group("查看计算 · " + c.value + " " + displayUnit);
   d.append(el("p",c.expression + " = " + c.value,"copy"));
   for (const [name,item] of Object.entries(c.inputs)) {
-    const unit = {money:c.currency,count:"个",months:"个月"}[item.unit] || "";
+    const unit = {money:displayUnit,count:"个",months:"个月"}[item.unit] || "";
     d.append(el("p",name + " = " + item.value + " " + unit));
   }
   for (const assumption of c.assumptions) d.append(el("small","假设 · " + assumption));

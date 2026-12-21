@@ -39,6 +39,24 @@ def rendered(model):
 
 
 class InterfaceChecks(unittest.TestCase):
+    def test_C03_calculation_can_recover_from_an_invented_document_id(self):
+        terms = "月费25元，开通费25元。未引用内容"
+        fee = {"id":"E2-monthly", "quote":"月费25元", "value":"25", "unit":"money"}
+        setup = {**fee, "id":"E2", "quote":"开通费25元"}
+        args = {"expression":"p+a", "currency":"CNY", "inputs":{"p":fee, "a":setup}}
+        fixed = {**args, "inputs":{"p":{**fee,"id":"E2"}, "a":setup}}
+        model = Model(call("calculate", **args), call("calculate", **fixed),
+                      draft(claim("首月合计{amount}。", "月费25元", "E2", calculation="K1")),
+                      verdict("SUPPORTED"))
+        result = run(model, "首月多少钱？", materials=[{"kind":"text","label":"合成套餐","content":terms}])
+        feedback = json.loads(model.calls[1][0][-1]["content"])
+        self.assertEqual(feedback["allowed"], ["E1","E2"])
+        self.assertEqual(feedback["code"], "stale_reference")
+        self.assertNotIn("E2-monthly", str(feedback))
+        self.assertNotIn("未引用内容", str(feedback))
+        self.assertEqual(result["answer"], "首月合计50元。")
+        self.assertEqual(result["usage"]["calls"], 4)
+
     def test_D01_S01_S02_S03_examples_use_only_the_public_fields(self):
         for scope, base in (({}, 7), ({"web": True}, 7), ({"web": False, "service": "X"}, 7),
                             ({"web": True, "service": "Spotify"}, 9), (SCOPE, 9),
@@ -130,7 +148,7 @@ class InterfaceChecks(unittest.TestCase):
             with self.assertRaises(Denied):
                 tools.preflight(*tools.parse({"name": name, "arguments": json.dumps(args)}))
 
-    def test_R01_seven_questions_and_no_gap_escape(self):
+    def test_R01_allowed_questions_and_no_gap_escape(self):
         for field, text in QUESTIONS.items():
             self.assertEqual(run(Model(call("ask_user", field=field)))["answer"], text)
         for bad in (call("ask_user", field="保证可以退款？"), call("submit_answer", claims=[], gaps=["保证可以退款？"])):

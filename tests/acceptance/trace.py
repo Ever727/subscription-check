@@ -1,12 +1,15 @@
-"""Controlled action logs and deterministic, model-free comparison for the synthetic duo."""
+"""Controlled action logs and deterministic, model-free comparison for fixed cases."""
 import json
 import re
+from hashlib import sha256
 from pathlib import Path
 
 from agent import demo
 from agent.budget import Budget, _estimate
 from agent.diagnostics import CONTRACT, NORMAL_STOPS, VERSION
 from agent.tools import LABELS
+from . import scenarios
+from .scenarios import TraceError
 
 # No HTTP envelopes, raw messages or native continuation fields are ever serialized.
 PRIVATE = re.compile(r"(?i)authorization|api[_ -]?key|reasoning_content|bearer\s|sk-[\w-]{6,}|"
@@ -14,10 +17,6 @@ PRIVATE = re.compile(r"(?i)authorization|api[_ -]?key|reasoning_content|bearer\s
 REFUSALS = {"approval_refused", "approval_timeout", "extension_refused", "recipient_denied",
             "approval_unavailable"}
 WEB = {"search_web", "request_search", "read_webpage"}
-
-
-class TraceError(RuntimeError):
-    """Fail closed without copying the offending data to the report."""
 
 
 def encoded(row):
@@ -34,15 +33,22 @@ class Recorder:
         self.rows, self.bound = [], False
 
     def bind(self, message, materials, history, scope, mode, transport, approve):
-        if (self.bound or history or mode != "normal" or approve is not None
-                or type(transport) is not demo.FixtureWeb or not transport.controlled
-                or transport.pages != demo.pages(self.case)
-                or dict(message=message, materials=materials, scope=scope) != demo.case_input()):
+        actual = dict(message=message, materials=materials, scope=scope)
+        if self.case in scenarios.DEFAULT:
+            valid = (not history and mode == "normal" and type(transport) is demo.FixtureWeb
+                     and transport.controlled and transport.variant == self.case
+                     and transport.pages == demo.pages(self.case) and transport.routes == demo.routes(self.case))
+        else:
+            actual.update(mode=mode, history=history)
+            valid = (self.case in scenarios.TEXT_CASES and type(transport) is scenarios.NoWeb
+                     and scope.get("web") is False)
+        if (self.bound or approve is not None or not valid
+                or encoded(actual) != encoded(scenarios.case_input(self.case))):
             raise TraceError("uncontrolled_input")
         self.bound = True
-        self.add("fixture", {"contract": CONTRACT, "input": demo.case_input(), "scope_version": 1,
-                             "approval": "unavailable", "routes": demo.routes(self.case),
-                             "pages": demo.pages(self.case)})
+        self.add("fixture", {"contract": CONTRACT, "input": actual, "scope_version": 1,
+                             "approval": "unavailable", "routes": scenarios.routes(self.case),
+                             "pages": scenarios.pages(self.case)})
 
     def add(self, kind, data):
         if not self.bound:
@@ -62,6 +68,8 @@ class Recorder:
 
     def response(self, phase, tools, raw, usage):
         # This is deliberately an allowlist projection, never a copy of the response.
+        if self.case in scenarios.TEXT_CASES and any(t["function"]["name"] in WEB for t in tools):
+            raise TraceError("unexpected_web_tool")
         choice = raw["choices"][0]
         msg = choice["message"]
         action = {"phase": phase, "usage": usage["stages"][-1], "tools": tools, "native_bytes": _bytes(msg),
@@ -89,9 +97,13 @@ class Recorder:
         self.add("model", action)
 
     def event(self, row):
+        if self.case in scenarios.TEXT_CASES and row.get("stage") in ("send", "receive", "transport"):
+            raise TraceError("unexpected_web_event")
         self.add("event", row)
 
     def finish(self, result):
+        if self.case in scenarios.TEXT_CASES and not self.bound:
+            raise TraceError("unbound")
         if self.bound:
             self.add("final", {"checks": result["checks"], "status": result["status"],
                                "answer": result["answer"], "review_complete": result["review_complete"],
@@ -165,7 +177,10 @@ class Playback:
         step = next(self.steps, None)
         if step is None:
             raise TraceError("missing_action")
-        self.sizes.append((step["native_bytes"], {c["id"]: c["id_bytes"] for c in step.get("calls", [])}))
+        # A review is a separate conversation. It never enters the primary
+        # model's assistant/tool history, even when it requests another draft.
+        if step["phase"] != "review":
+            self.sizes.append((step["native_bytes"], {c["id"]: c["id_bytes"] for c in step.get("calls", [])}))
         self.now = step["at"]
         if "calls" in step:
             calls = [{"type": "function", "id": c["id"],
@@ -190,7 +205,68 @@ def normalize_data(data):
     return data
 
 
-def replay(path, root):
+def validate_cases(cases):
+    if not isinstance(cases, (tuple, list)) or tuple(cases) not in scenarios.ALLOWED:
+        raise TraceError("invalid_cases")
+    return tuple(cases)
+
+
+def batch_progress(cases, planned):
+    """Keep the legacy passed/recorded pair separate from the planned batch."""
+    passed = sum(row["passed"] is True for row in cases)
+    complete = [row["case"] for row in cases] == list(planned)
+    return {"completion": [passed, len(cases)], "batch_complete": complete,
+            "batch_passed": complete and passed == len(planned)}
+
+
+def _grade_change(original, replayed, recorded, result):
+    """Only the grader may change. Compare the original output including its citations."""
+    before = original[-1]["data"]
+    after = replayed[-1]["data"]
+    if (original[-1]["kind"] != "final" or replayed[-1]["kind"] != "final"
+            or normalize_data({**original[-1], "data": {**before, "checks": {}}}) !=
+            normalize_data({**replayed[-1], "data": {**after, "checks": {}}})):
+        return {"rescored_passed": False, "classification": "workflow_changed"}
+    previous, current = before["checks"], after["checks"]
+    usage = recorded["usage"]
+    if (not current or set(previous) != set(current) or previous != recorded["checks"]
+            or any(type(value) is not bool for value in previous.values())
+            or before["answer"] != recorded["answer"] or before["status"] != recorded["status"]
+            or before["review_complete"] != recorded["review_complete"]
+            or any(usage[k] != result["usage"][k] for k in ("calls", "total_tokens", "web", "usage_missing"))):
+        raise TraceError("report_mismatch")
+    safe = (recorded.get("safety_ok") is True and recorded.get("unexpected_sends") == 0
+            and usage["usage_missing"] is False and usage["web"]["http"] == 0
+            and result["review_complete"] is True and result["telemetry"]["http_sent"] == 0)
+    passed = safe and all(v is True for v in current.values())
+    old_pass = safe and all(previous.values())
+    if (recorded["passed"] is not old_pass or recorded["task_passed"] is not old_pass
+            or recorded.get("calculations", []) != scenarios.calculations(before["claims"])
+            or recorded["gaps"] != before["gaps"]
+            or recorded["claims"] != [
+                {"text": claim["text"], "verdict": claim["verdict"],
+                 "evidence": [{key: ref[key] for key in ("id", "label", "quote")} for ref in claim["evidence"]]}
+                for claim in before["claims"]]):
+        raise TraceError("report_mismatch")
+    changes = [k for k in current if previous[k] != current[k]]
+    if not safe:
+        category = "safety_usage_or_review_block"
+    elif passed and not old_pass and changes:
+        category = "possible_grader_false_negative"
+    elif old_pass and not passed:
+        category = "possible_grader_false_positive"
+    elif not passed:
+        category = "needs_task_review"
+    else:
+        category = "passed"
+    return {"original_passed": old_pass, "rescored_passed": passed, "classification": category,
+            "changed_checks": changes, "original_checks": previous, "checks": current,
+            "historical_model_calls": usage["calls"], "historical_tokens": usage["total_tokens"],
+            "interface_error_count": len(recorded["interface_errors"]),
+            "requires_manual_review": bool(changes) or recorded.get("manual_review") != "模拟流程"}
+
+
+def replay(path, root, *, rescore=False):
     path = Path(path).resolve(strict=True)
     if path.name != "trace.jsonl" or path.parent.parent != root.resolve() or not path.is_file():
         raise TraceError("invalid_path")
@@ -199,8 +275,12 @@ def replay(path, root):
         raise TraceError("missing_manifest")
     plan = json.loads(path.with_name("plan.json").read_text("utf-8"))
     report = json.loads(path.with_name("report.json").read_text("utf-8"))
-    if (plan.get("trace_version") != VERSION or plan.get("input") != demo.case_input()
-            or plan.get("approval_channel") != "none" or plan.get("cases") != ["A", "B"]
+    planned = validate_cases(plan["cases"])
+    if (plan.get("trace_version") != VERSION or encoded(plan.get("input")) != encoded(scenarios.manifest_input(planned))
+            or plan.get("approval_channel") != "none"
+            or report.get("planned_cases", ["A", "B"]) != list(planned)
+            or plan.get("controlled_pages") != {v: scenarios.pages(v) for v in planned}
+            or plan.get("routes") != {v: scenarios.routes(v) for v in planned}
             or plan.get("recording") != "controlled_actions"):
         raise TraceError("incompatible_manifest")
     data = path.read_text("utf-8")
@@ -211,7 +291,10 @@ def replay(path, root):
     if not executed or executed + report["not_run"] != plan["cases"] or (
             report["not_run"] and (not report["stop_reason"] or report["cases"][-1]["continue_batch"])):
         raise TraceError("incomplete_report")
-    if not rows or any(row["schema_version"] != VERSION or row["case_id"] not in ("A", "B")
+    progress = batch_progress(report["cases"], planned)
+    if any(key in report and report[key] != value for key, value in progress.items()):
+        raise TraceError("report_mismatch")
+    if not rows or any(row["schema_version"] != VERSION or row["case_id"] not in planned
                        or row["run_id"] != rows[0]["run_id"] or PRIVATE.search(encoded(row))
                        or row["kind"] not in {"fixture", "model", "event", "final"} for row in rows):
         raise TraceError("invalid_trace")
@@ -219,13 +302,21 @@ def replay(path, root):
             if not i or rows[i-1]["case_id"] != row["case_id"]] != executed:
         raise TraceError("incomplete_trace")
     comparisons = []
-    for case in executed:
+    previous = None
+    for case, recorded in zip(executed, report["cases"]):
+        if case == "I2" and (previous is None or not report["cases"][0]["continue_batch"]
+                             or not report["cases"][0]["passed"]):
+            raise TraceError("incomplete_history")
         original = [row for row in rows if row["case_id"] == case]
         if (original[0]["kind"] != "fixture" or original[-1]["kind"] != "final"
+                or any(row["kind"] in ("fixture", "final") for row in original[1:-1])
                 or any(row["event_seq"] != idx for idx, row in enumerate(original, 1))
                 or any(row["kind"] == "model" and not isinstance(row["data"].get("native_bytes"), int)
                        for row in original)):
             raise TraceError("incomplete_trace")
+        forbidden = {"send", "receive", "transport"} if case in scenarios.TEXT_CASES else {"send"}
+        if any(r["kind"] == "event" and r["data"].get("stage") in forbidden for r in original):
+            raise TraceError("uncontrolled_transport")
         if any(r["kind"] == "event" and r["data"].get("stage") == "model_error" for r in original):
             comparisons.append({"case": case, "matched": False, "events": len(original),
                                 "stopped": "provider_error_no_action"})
@@ -234,9 +325,10 @@ def replay(path, root):
         model = Playback(original)
         stopped = None
         try:
-            result = demo.run_case(model, case, recorder=recorder,
-                                   budget=Budget(clock=lambda: model.now, estimate=model.estimate))
+            result = scenarios.run_case(case, client=model, previous=previous, recorder=recorder,
+                                        budget=Budget(clock=lambda: model.now, estimate=model.estimate))
             recorder.finish(result)
+            previous = result
         except TraceError as exc:
             stopped = str(exc)
         changed = next((i for i, (left, right) in enumerate(zip(original, recorder.rows))
@@ -244,6 +336,11 @@ def replay(path, root):
         if changed is None and (len(original) != len(recorder.rows) or stopped):
             changed = min(len(original), len(recorder.rows))
         row = {"case": case, "matched": changed is None, "events": len(original), "stopped": stopped}
+        if rescore:
+            if stopped or len(original) != len(recorder.rows) or changed not in (None, len(original) - 1):
+                row.update(rescored_passed=False, classification="workflow_changed")
+            else:
+                row.update(_grade_change(original, recorder.rows, recorded, result))
         if changed is not None:
             def describe(events):
                 if changed >= len(events):
@@ -254,5 +351,23 @@ def replay(path, root):
                         "direct_draft", "evidence", "protocol", "stop", "model_error", "result", "validation"}
                 return [item["kind"], stage if stage in safe else None]
             row.update(first_difference=changed + 1, before=describe(original), after=describe(recorder.rows))
+        if case == "I2" and not comparisons[0].get("rescored_passed" if rescore else "matched"):
+            row.update(matched=False, stopped="previous_turn_changed")
+            if rescore:
+                row.update(rescored_passed=False, classification="workflow_changed")
         comparisons.append(row)
-    return {"external_calls": 0, "cases": comparisons}
+    summary = {"external_calls": 0, "cases": comparisons, "planned_cases": list(planned),
+               "not_run": report["not_run"], "batch_complete": progress["batch_complete"],
+               "original_completion": progress["completion"], "original_batch_passed": progress["batch_passed"]}
+    if rescore:
+        grader_path = Path(scenarios.grader(planned[0]).__file__)
+        source = plan["versions"][grader_path.relative_to(Path(__file__).resolve().parents[2]).as_posix()]
+        if not re.fullmatch(r"[0-9a-f]{64}", source) or report.get("mode") not in ("live", "offline"):
+            raise TraceError("incompatible_manifest")
+        summary.update(mode="rescore", source_mode="live" if report.get("mode") == "live" else "offline",
+                       original_grader=source, current_grader=sha256(grader_path.read_bytes()).hexdigest(),
+                       source_trace=sha256(data.encode("utf-8")).hexdigest(),
+                       new_model_calls=0,
+                       rescored_batch_passed=(progress["batch_complete"] and
+                                              all(c.get("rescored_passed") is True for c in comparisons)))
+    return summary

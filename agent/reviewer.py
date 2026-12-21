@@ -2,7 +2,7 @@
 from decimal import Decimal
 import re
 
-from .evidence import EvidenceError, figures, string
+from .evidence import EvidenceError, figures, render_amount, string
 from .tools import SCHEMAS, decode, skill, validate
 
 REVIEW = """
@@ -17,10 +17,11 @@ gap 只允许有依据的缺口或中性问题，不得借机添加事实。所�
 missing 列出仍完全遗漏的目标，不列已点明的缺口。只有补查或修订可改善时 retry=true。
 verdict 只能是 SUPPORTED、CONDITIONAL、INSUFFICIENT 或 CONFLICTING。原句缺少条件就不能给 CONDITIONAL。
 CONFLICTING 时另附 opposing_refs 数组，二至四项 {"id":"E2","quote":"逐字原文"}，注明相反的实际依据。
-证据不足时可用 need 指明最影响结论的缺项，取值 region、channel、membership、date、price、quantity、page、terms 之一。
+证据不足时可用 need 指明最影响结论的缺项，取值 region、channel、membership、date、price、quantity、page、terms、correction、agreement_version 之一。
 不得生成发布文本、链接或新证据。"""
 VERDICTS = {"SUPPORTED", "CONDITIONAL", "INSUFFICIENT", "CONFLICTING"}
-NEEDS = {"region", "channel", "membership", "date", "price", "quantity", "page", "terms"}
+NEEDS = {"region", "channel", "membership", "date", "price", "quantity", "page", "terms",
+         "correction", "agreement_version"}
 
 
 class Rejections(list):
@@ -62,6 +63,16 @@ def _check_numbers(ledger, item):
     for value in printed:
         if not value.unit and not amounts:
             continue
+        if value.unit == "documents":
+            # A comparison can cite multiple spans per document. User requests
+            # and repeated quotations are not additional source documents.
+            documents = {r["id"] for r in item["evidence"] if r["kind"] in ("text", "web")}
+            if documents and value.value == len(documents):
+                continue
+            if not any(f.unit == "documents" and f.value == value.value and reason is None
+                       for ref in item["evidence"] if ref["kind"] != "user"
+                       for f, reason in ledger.bindings(ref)):
+                raise EvidenceError("document_count_mismatch", "请核对引用的不同文档数量。")
         if any(i.get("assumption") and i["unit"] == value.unit
                and Decimal(i["value"]) == value.value for i in inputs):
             continue
@@ -96,6 +107,7 @@ def prepare(ledger, draft):
                 trace, refs = ledger.calculation(claim["calculation"])
                 item["calculation"] = trace
                 evidence.extend(r for r in refs if r not in evidence)
+            item["text"] = render_amount(text, item.get("calculation"))
             _check_numbers(ledger, item)
             items.append(item)
         except EvidenceError as exc:

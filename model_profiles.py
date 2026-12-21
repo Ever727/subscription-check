@@ -5,7 +5,7 @@ import math
 import os
 import re
 import tempfile
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from secrets import token_urlsafe
 from threading import RLock
 from urllib.parse import urlsplit, urlunsplit
@@ -45,7 +45,7 @@ class Profile:
 @dataclass(frozen=True)
 class Connection:
     profile: Profile
-    key: str
+    key: str = field(repr=False)
 
 
 def api_base(value, protocol):

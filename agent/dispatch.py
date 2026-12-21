@@ -52,6 +52,11 @@ def _preflight(turn, calls):
             journal.emit("preflight")
         except INVALID as exc:
             blocked[i] = _failure(exc)
+            if blocked[i]["code"] == "stale_reference" and blocked[i].get("path") == "id":
+                blocked[i].update(allowed=list(turn.ledger.records),
+                                  rejected="请选用本轮已有的 E 编号。同一材料可重复引用，用不同的原文片段区分收费项。")
+            if blocked[i]["code"] == "ambiguous_correction":
+                blocked[i].update(next="ask_user", field="correction")
             journal.emit("preflight", status="blocked", code=blocked[i]["code"],
                          path=blocked[i].get("path"), next=blocked[i]["next"])
     return prepared, blocked

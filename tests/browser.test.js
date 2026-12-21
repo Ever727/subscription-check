@@ -84,6 +84,34 @@ async function approve(page) {
   await page.locator("#preview button.solid").click();
 }
 
+test("恢复已审计算时，正文和明细都保留原始计价单位", async t=>{
+  const answer="连续使用6个月，合计102元。";
+  const {page}=await newPage(t, path=>{
+    if (path==="/api/conversations") return {conversations:[{id:"saved",title:"已审计算"}]};
+    if (path==="/api/conversations/saved") return {
+      id:"saved",revision:1,saved:true,legacy:false,turns:[{
+        message:"6个月多少钱？",materials:[],number:1,mode:"normal",demo:false,model:"模拟模型",
+        result:{status:"complete",answer,gaps:[],claims:[{
+          text:answer,verdict:"SUPPORTED",evidence:[],calculation:{
+            value:"102",currency:"CNY",display_unit:"元",currency_verified:false,
+            expression:"p*m+q*(n-m)", assumptions:[], inputs:{
+              p:{value:"9",unit:"money"},q:{value:"25",unit:"money"},
+              m:{value:"3",unit:"months"},n:{value:"6",unit:"months"}
+            }
+          }
+        }]}
+      }]
+    };
+  });
+  await page.locator("#sessions button").click();
+  await page.locator("#turns .answer summary").click();
+  const body=await page.innerText("#turns .answer");
+  assert.ok(body.startsWith(answer));
+  assert.match(body,/查看计算 · 102 元/);
+  assert.match(body,/p = 9 元/);
+  assert.doesNotMatch(body,/CNY|\{amount\}/);
+});
+
 test("本机演练、出处回看、历史授权、保存与删除",async t=>{
   const {page,requests}=await newPage(t);
   await page.click("#example"); await page.click("#send");

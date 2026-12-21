@@ -160,6 +160,71 @@ class AcceptanceTests(unittest.TestCase):
         checks = self.rescore(result)
         self.assertTrue(all(checks.values()), checks)
 
+    def test_playlist_negation_binds_to_the_loss_of_the_named_objects(self):
+        for variant in ("A", "B"):
+            result = demo.run_case(demo.DemoClient(), variant)
+            for text in (
+                "关于歌单：香港用户转为免费后仍保留歌单和已保存的音乐，因此按该页面说明，取消订阅不会让歌单消失。",
+                "转为免费后，取消订阅不会让歌单和已保存的音乐消失。",
+                "降为免费版后，取消不会导致你的播放列表及已收藏歌曲被系统删除。",
+                "转回免费版后，不会删除你的歌单和已保存的歌曲。",
+                "转为免费后，歌单不会消失，已保存的音乐仍然会保留。",
+                "转为免费后，播放列表与已保存的曲目不会因取消订阅而丢失。",
+                "转为免费后，歌单和已保存的音乐不会随着取消订阅而消失。",
+                "转为免费后，歌单和已保存的音乐不会受到影响。",
+                "转为免费后，歌单与已保存的音乐都不受影响。",
+            ):
+                with self.subTest(variant=variant, text=text):
+                    result["claims"][-1]["text"] = text
+                    checks = self.rescore(result, variant)
+                    self.assertTrue(all(checks.values()), checks)
+
+    def test_unrelated_deletion_is_not_a_playlist_outcome(self):
+        result = demo.run_case(demo.DemoClient(), "A")
+        result["claims"][0]["text"] += "删除应用与取消订阅是两个动作。"
+        result["claims"][-1]["text"] = (
+            "转为免费后，歌单和已保存的音乐仍会保留，但下载缓存会被删除。会员图标会消失。")
+        self.assertTrue(self.rescore(result)["playlist"])
+
+    def test_reassurance_neither_proves_nor_contradicts_a_cited_retention_claim(self):
+        result = demo.run_case(demo.DemoClient(), "B")
+        claim = result["claims"][0]
+        kept = "按香港帮助中心说明，香港用户转为免费（取消付费）后，歌单和已保存的音乐仍会保留"
+        for reassurance in ("因此不必担心歌单消失。", "不用再担心播放列表会丢失。",
+                            "无须担忧已收藏歌曲被删除。", "无需担心丢失歌单。"):
+            with self.subTest(phrase=reassurance):
+                claim["text"] = kept + "，" + reassurance
+                self.assertTrue(self.rescore(result, "B")["playlist"])
+                claim["text"] = "转为免费后，" + reassurance
+                self.assertFalse(self.rescore(result, "B")["playlist"])
+        for contradiction in ("不必担心，歌单会消失。", "不必担心歌单消失，但已保存的音乐会被删除。",
+                              "无需担心其他问题。你的播放列表会被清空。"):
+            with self.subTest(phrase=contradiction):
+                claim["text"] = kept + "，" + contradiction
+                self.assertFalse(self.rescore(result, "B")["playlist"])
+        claim["text"] = "转为免费后，不必担心歌单和已保存的音乐丢失。"
+        self.assertFalse(self.rescore(result, "B")["playlist"])
+
+    def test_playlist_contradictions_or_incomplete_answers_cannot_hide_behind_negation(self):
+        result = demo.run_case(demo.DemoClient(), "B")
+        good = result["claims"][0]["text"]
+        for text in (
+            good + "但取消订阅会让歌单消失。",
+            good + "然而播放列表将被删除。",
+            good + "但已保存的歌曲不会保留。",
+            good + "不过系统会清空你的歌单。",
+            good + "但歌单会在退订后消失。",
+            "转为免费后，取消不会让歌单消失，但会让已保存的音乐消失。",
+            "转为免费后，歌单不会丢失，已保存的音乐能否保留尚不确定。",
+            "转为免费后，取消订阅不会让歌单消失。",
+            "转为免费后，歌单和已保存的音乐不会被保留。",
+            "转为免费后，不能删除歌单和已保存的音乐。",
+            "转为免费后，不能保证仍会保留歌单和已保存的音乐。",
+        ):
+            with self.subTest(text=text):
+                result["claims"][0]["text"] = text
+                self.assertFalse(self.rescore(result, "B")["playlist"])
+
     def test_b_requires_local_gap_and_must_not_borrow_us_outcomes(self):
         result = demo.run_case(demo.DemoClient(), "B")
         self.assertTrue(all(result["checks"].values()))

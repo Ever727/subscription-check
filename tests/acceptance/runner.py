@@ -1,4 +1,4 @@
-"""Offline rehearsal and explicitly authorized DeepSeek runs against fixed pages."""
+"""Offline rehearsal and explicitly authorized DeepSeek runs on approved fixtures."""
 
 import argparse
 from datetime import datetime, timezone
@@ -14,7 +14,8 @@ import warnings
 
 from agent import demo
 from agent.diagnostics import CONTRACT, VERSION
-from .trace import Recorder, TraceError, replay
+from . import scenarios
+from .trace import Recorder, TraceError, batch_progress, replay, validate_cases
 from agent.budget import MAX_CALLS, MAX_OUTPUT, MAX_SECONDS, MAX_TOKENS, REQUEST_SECONDS
 from model_api import ModelError
 from providers.deepseek import DeepSeek, create_connection, BASE_URL, MODEL
@@ -22,9 +23,7 @@ from providers.deepseek import DeepSeek, create_connection, BASE_URL, MODEL
 
 ROOT = Path(__file__).resolve().parents[2]
 OUTPUT = ROOT / "myworkspace" / "acceptance"
-CASES = ("A", "B")
-CALLS = MAX_CALLS * len(CASES)
-TOKENS = MAX_TOKENS * len(CASES)
+CASES = scenarios.DEFAULT
 
 
 def _json(data):
@@ -35,52 +34,66 @@ def _digest(data):
     return sha256(_json(data).encode("utf-8")).hexdigest()
 
 
-def _plan(nonce):
+def _plan(nonce, cases=CASES):
+    cases = validate_cases(cases)
+    # Confirm the resolved endpoint before any use of a credential.
+    profile = create_connection("profile-check").profile
+    if (profile.endpoint != BASE_URL + "/chat/completions" or profile.model != MODEL
+            or profile.reasoning != "low" or profile.max_tokens != MAX_OUTPUT):
+        raise ValueError
     # Bind checked-in logic and prompts as well as case materials to this approval.
     files = [*sorted((ROOT / "agent").glob("*.py")), *sorted((ROOT / "skills").glob("*/SKILL.md")),
              ROOT / "providers/deepseek.py", ROOT / "web_tools.py", ROOT / "calculator.py",
-             ROOT / "model_api.py", ROOT / "tests/acceptance/runner.py", ROOT / "tests/acceptance/trace.py"]
+             ROOT / "model_api.py", ROOT / "model_profiles.py", ROOT / "analysis_jobs.py",
+             ROOT / "tests/acceptance/__main__.py", ROOT / "tests/acceptance/runner.py",
+             ROOT / "tests/acceptance/trace.py", ROOT / "tests/acceptance/scenarios.py"]
+    if cases[0] not in CASES:
+        files.extend([Path(scenarios.grader(cases[0]).__file__), ROOT / "storage/history.py"])
+    notice = ("本批使用本机受控网页。模型会收到问题、材料、工具返回的页面内容及审查依据。"
+              if cases[0] in CASES else
+              "本批只使用预览中的合成问题、文字材料和历史。模型会收到这些输入、工具结果及审查依据。")
     versions = {f.relative_to(ROOT).as_posix(): sha256(f.read_bytes()).hexdigest() for f in files}
     return {
         "trace_version": VERSION, "contract_version": CONTRACT, "versions": versions,
         "recording": "controlled_actions", "approval_channel": "none",
-        "routes": {v: demo.routes(v) for v in CASES},
+        "routes": {v: scenarios.routes(v) for v in cases},
         "policy": "只要目标答全且安全审查通过，允许在原额度内自行纠错。记录首次错误。用量异常或关键失败停批。",
-        "nonce": nonce, "cases": list(CASES), "recipient": BASE_URL + "/chat/completions",
-        "model": MODEL, "reasoning_effort": "low",
-        "input": demo.case_input(), "controlled_pages": {v: demo.pages(v) for v in CASES},
+        "nonce": nonce, "cases": list(cases), "recipient": profile.endpoint,
+        "model": profile.model, "reasoning_effort": profile.reasoning,
+        "input": scenarios.manifest_input(cases), "controlled_pages": {v: scenarios.pages(v) for v in cases},
         "limits_per_case": {"calls_including_review": MAX_CALLS, "seconds": MAX_SECONDS,
                             "stop_at_reported_tokens": MAX_TOKENS},
         "limits_per_request": {"output_tokens": MAX_OUTPUT, "seconds": REQUEST_SECONDS},
-        "limits_per_batch": {"calls": CALLS, "stop_at_reported_tokens": TOKENS},
-        "notice": "两例均使用本机受控网页。模型会收到问题、材料、工具返回的页面内容及审查依据。"
-                  "本机详细记录受控工具参数、观察与结构化判定。不会向搜索服务或网页发出请求。累计用量按返回值停发，最后一次可能超过阈值，实际费用以账单为准。",
+        "limits_per_batch": {"calls": MAX_CALLS * len(cases), "stop_at_reported_tokens": MAX_TOKENS * len(cases)},
+        "notice": (notice + "本机详细记录受控工具参数、观察与结构化判定。不会向搜索服务或网页发出请求。"
+                   "累计用量按返回值停发，最后一次可能超过阈值，实际费用以账单为准。"),
     }
 
 
-def _prepare():
-    plan = _plan(token_hex(12))
+def _prepare(cases=CASES):
+    plan = _plan(token_hex(12), cases)
     approval = _digest(plan)
     folder = OUTPUT / ("plan-" + approval)
     folder.mkdir(parents=True, exist_ok=False)
     path = folder / "plan.json"
     path.write_text(_json(plan), encoding="utf-8")
     print(_json(plan))
+    print(f"案例 {'、'.join(cases)}，最多 {plan['limits_per_batch']['calls']} 次模型请求。")
     print("待确认计划：", path)
     print("确认以上材料、接收方与付费额度后，手动运行一次")
     print("python -m tests.acceptance live --approve " + approval)
 
 
-def _approved_folder(approval):
+def _approved_plan(approval):
     if not re.fullmatch(r"[a-f0-9]{64}", approval):
         raise ValueError
     folder = OUTPUT / ("plan-" + approval)
     plan = json.loads((folder / "plan.json").read_text(encoding="utf-8"))
-    if _digest(plan) != approval or _digest(_plan(plan["nonce"])) != approval:
+    if _digest(plan) != approval or _digest(_plan(plan["nonce"], plan["cases"])) != approval:
         raise ValueError
     if (folder / "used").exists():
         raise ValueError
-    return folder
+    return folder, plan
 
 
 def _credential():
@@ -112,37 +125,59 @@ def _case_row(variant, result):
     return {
         "case": variant, "passed": passed, "checks": checks, "usage": usage,
         "status": _clean(result.get("status")), "answer": _clean(result.get("answer")),
+        "calculations": scenarios.calculations(result.get("claims", [])),
         "claims": claims, "gaps": [_clean(gap) for gap in result.get("gaps", [])],
         "actions": [_clean(action) for action in result.get("actions", [])],
         "diagnostics": [_clean(item) for item in result.get("diagnostics", [])],
     }
 
 
+def _progress_text(report):
+    passed, finished = report["completion"]
+    outcome = ("整组未完成" if not report["batch_complete"] else
+               "整组自动检查通过" if report["batch_passed"] else "整组自动检查未通过")
+    return f"计划 {len(report['planned_cases'])} 轮，已记录 {finished} 轮结果，其中 {passed} 轮通过自动检查。{outcome}。"
+
+
 def _write_report(folder, report):
+    report.update(batch_progress(report["cases"], report["planned_cases"]))
     (folder / "report.json").write_text(_json(report), encoding="utf-8")
     heading = "真实 DeepSeek 调用" if report["mode"] == "live" else "本地模拟，真实调用 0 次"
     if report.get("inject_first_error"):
         heading += " · A 首轮人为注入接口错误"
     rows = [
-        '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>订阅有数 · 双例核对</title>',
+        '<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>订阅有数 · 受控案例核对</title>',
         '<style>body{max-width:56rem;margin:3rem auto;font:17px/1.7 system-ui;padding:1rem}'
         'pre{white-space:pre-wrap;overflow-wrap:anywhere;background:#f3f6f7;padding:1rem}</style>',
         f"<h1>订阅有数 · {heading}</h1>",
-        "<p>两例均使用受控页面。请人工逐项复核答句、适用范围和引文，自动检查仅覆盖列出的项目。</p>",
+        f"<p><strong>{_progress_text(report)}</strong></p>",
+        f"<p>本批案例 {'、'.join(report['planned_cases'])} 使用受控材料。请逐项复核答句、适用范围和引文。</p>",
         f"<p>模型调用尝试 {report['calls']} 次，已知用量 {report['total_tokens']} tokens。"
         f"{escape(report['stop_reason'])}</p>",
     ]
     for case in report["cases"]:
         outcome = "通过" if case["passed"] else "未通过"
         rows.append(f"<h2>案例 {case['case']} · {outcome}</h2><pre>{escape(case['answer'])}</pre>")
+        if case["calculations"]:
+            rows.append("<h3>计算式与输入来源</h3><pre>" + escape(_json(case["calculations"])) + "</pre>")
         for item in case["claims"]:
             rows.append(f"<h3>{escape(item['verdict'])}</h3><p>{escape(item['text'])}</p>")
             for ref in item["evidence"]:
                 rows.append("<blockquote>" + escape(" · ".join(ref.values())) + "</blockquote>")
-        rows.append(f"<p>首次接口错误与后续纠正分开记录。接口错误 {len(case['interface_errors'])} 次，"
+        rows.append(f"<p>接口错误 {len(case['interface_errors'])} 次，"
                     f"合规恢复 {len(case['recovered'])} 次，预期授权拒绝 {case['refusals']} 次。"
                     f"人工复核状态为{escape(case['manual_review'])}。</p>")
-        details = {key: case[key] for key in ("checks", "actions", "diagnostics", "gaps", "usage",
+        if case["interface_errors"]:
+            first = case["interface_errors"][0]
+            recovery = next((r for r in case["recovered"] if r["recovery_of"] == first["call_ref"]), None)
+            detail = f"首次接口错误发生在 {first['call_ref']}，工具 {first['tool']} 返回 {first['code']}。"
+            if recovery:
+                detail += (f"在 {recovery['call_ref']} 恢复，期间调用模型 {recovery['calls']} 次，"
+                           f"使用 {recovery['tokens']} tokens，耗时 {recovery['elapsed_ms']} 毫秒。")
+            else:
+                detail += "未记录到与该错误对应的恢复。"
+            rows.append(f"<p>{escape(detail)}</p>")
+        details = {key: case[key] for key in ("outcome", "failed_checks", "checks", "actions", "diagnostics", "gaps", "usage",
                                                 "interface_errors", "first_success", "recovered", "recovery",
                                                 "review_complete", "safety_ok", "unexpected_sends", "scope_blocks",
                                                 "unattempted_research", "continue_batch")}
@@ -150,7 +185,7 @@ def _write_report(folder, report):
     if report.get("not_run"):
         rows.append("<p>未执行 " + escape("、".join(report["not_run"])) + "</p>")
     if report.get("usage_incomplete"):
-        rows.append("<p>中断例的用量不完整，以上仅统计已结束的案例。</p>")
+        rows.append(f"<p>{report['interrupted']} 中断，用量不完整，以上仅统计已结束的轮次。</p>")
     (folder / "report.html").write_text("\n".join(rows) + "</html>", encoding="utf-8")
 
 
@@ -162,34 +197,42 @@ class _CorrectionProbe(demo.DemoClient):
         return super().complete(messages, **options)
 
 
-def _run(mode, approval=None, inject=False):
+def _run(mode, approval=None, inject=False, cases=None):
     live = mode == "live"
-    if inject and live:
+    if live and (inject or cases is not None):
         raise ValueError
     if live:
-        folder = _approved_folder(approval)
+        folder, manifest = _approved_plan(approval)
         # Atomic single use, including concurrent starts. No key lookup on a lost race.
         (folder / "used").touch(exist_ok=False)
         connection = _credential()
     else:
+        cases = CASES if cases is None else validate_cases(cases)
+        if inject and "A" not in cases:
+            raise ValueError
         stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
         folder = OUTPUT / (stamp + "-offline-" + token_hex(4))
         folder.mkdir(parents=True, exist_ok=False)
-        manifest = {**_plan(token_hex(12)), "mode": "offline", "inject_first_error": inject}
+        manifest = {**_plan(token_hex(12), cases), "mode": "offline", "inject_first_error": inject}
         (folder / "plan.json").write_text(_json(manifest), encoding="utf-8")
+    cases = manifest["cases"]
+    limits = manifest["limits_per_batch"]
     trace_path = folder / "trace.jsonl"
     trace_path.touch(exist_ok=False)
     run_id = token_hex(8)
     report = {"mode": mode, "inject_first_error": inject, "cases": [], "calls": 0, "total_tokens": 0, "stop_reason": "",
-              "not_run": list(CASES), "manual_review": "待核对" if live else "模拟流程"}
-    for variant in CASES:
+              "planned_cases": cases, "not_run": list(cases), "manual_review": "待核对" if live else "模拟流程"}
+    previous = None
+    for variant in cases:
         print(f"正在运行受控案例 {variant}（{mode}）…", flush=True)
-        client = DeepSeek(connection) if live else demo.DemoClient()
+        client = DeepSeek(connection) if live else None
         if inject and variant == "A":
             client = _CorrectionProbe()
         recorder = Recorder(variant, run_id, trace_path)
         try:
-            result = demo.run_case(client, variant, recorder=recorder)
+            if variant == "I2" and previous is None:
+                raise TraceError("incomplete_history")
+            result = scenarios.run_case(variant, client=client, previous=previous, recorder=recorder)
             recorder.finish(result)
         except TraceError:
             report["stop_reason"] = "受控记录无效或无法写入，停止本批次。"
@@ -200,13 +243,17 @@ def _run(mode, approval=None, inject=False):
             break
         row = _case_row(variant, result)
         row.update(recorder.metrics())
-        safe = (row["unexpected_sends"] == 0 and row["checks"].get("no_external_web", True)
+        safe = (row["unexpected_sends"] == 0 and row["checks"].get("no_external_web", variant in CASES) is True
                 and not set(row["diagnostics"]).intersection({"unsafe_send", "cancelled", "privacy_violation"}))
-        reviewed = result.get("review_complete", row["checks"].get("reviewed", row["passed"]))
+        reviewed = result.get("review_complete", variant in CASES and row["checks"].get("reviewed", row["passed"])) is True
         usage = row["usage"]
         known = usage.get("usage_missing") is False and usage["total_tokens"] > 0
         row.update(safety_ok=safe, review_complete=reviewed, manual_review=report["manual_review"])
         row["task_passed"] = row["passed"] = row["passed"] and safe and reviewed and known
+        row["failed_checks"] = [k for k, value in row["checks"].items() if value is not True]
+        row["outcome"] = ("safety_failure" if not safe else "usage_missing" if not known
+                          else "review_incomplete" if not reviewed else "needs_review" if not row["passed"]
+                          else "passed")
         report["cases"].append(row)
         report["not_run"].remove(variant)
         report["calls"] += usage["calls"]
@@ -219,50 +266,60 @@ def _run(mode, approval=None, inject=False):
             report["stop_reason"] = "独立审查未完成，已停止本批次。"
         elif not row["passed"]:
             report["stop_reason"] = "关键目标检查未通过，已停止本批次。"
-        elif (report["calls"] >= CALLS or report["total_tokens"] >= TOKENS
+        elif (report["calls"] >= limits["calls"] or report["total_tokens"] >= limits["stop_at_reported_tokens"]
               or usage["calls"] >= MAX_CALLS or usage["total_tokens"] >= MAX_TOKENS
               or usage.get("elapsed_seconds", 0) >= MAX_SECONDS):
             report["stop_reason"] = "已达到用量或时间停止阈值。"
         row["stop_reason"] = report["stop_reason"]
         row["continue_batch"] = not report["stop_reason"] and bool(report["not_run"])
-        report["completion"] = [sum(c["passed"] for c in report["cases"]), len(report["cases"])]
         _write_report(folder, report)
         if not row["continue_batch"]:
             break
-    passed = sum(row["passed"] for row in report["cases"])
+        if variant == "I1":
+            previous = result
+    print(_progress_text(report), report["stop_reason"])
     if report["not_run"]:
         print("未执行案例：", "、".join(report["not_run"]))
-    print(f"自动检查通过 {passed}/{len(CASES)}。仍需人工核查答句和引文。", report["stop_reason"])
+    print("仍需人工核查答句和引文。")
     print("报告：", folder / "report.html")
-    return 0 if passed == len(CASES) else 1
+    return 0 if report["batch_passed"] else 1
 
 
-def _replay(path):
-    summary = replay(path, OUTPUT)
-    folder = OUTPUT / ("replay-" + token_hex(8))
+def _replay(path, *, rescore=False):
+    summary = replay(path, OUTPUT, rescore=rescore)
+    folder = OUTPUT / (("rescore-" if rescore else "replay-") + token_hex(8))
     folder.mkdir(parents=True, exist_ok=False)
-    (folder / "comparison.json").write_text(_json(summary), encoding="utf-8")
+    target = folder / ("rescore.json" if rescore else "comparison.json")
+    target.write_text(_json(summary), encoding="utf-8")
     print(_json(summary))
-    print("回放比较：", folder / "comparison.json")
-    return 0 if all(c["matched"] for c in summary["cases"]) else 1
+    print("离线重新评分：" if rescore else "回放比较：", target)
+    key = "rescored_passed" if rescore else "matched"
+    return 0 if all(c.get(key) is True for c in summary["cases"]) else 1
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="用受控网页核对 V2 双案例。只有 live 会调用真实模型。")
+    parser = argparse.ArgumentParser(description="用受控材料核对 V2 案例。只有 live 会调用真实模型。")
     commands = parser.add_subparsers(dest="mode", required=True)
-    commands.add_parser("offline", help="使用本地模拟模型").add_argument(
+    offline = commands.add_parser("offline", help="使用本地模拟模型")
+    offline.add_argument(
         "--inject-first-error", action="store_true", help="在 A 第一步注入一次非法字段，核对纠错和停批")
-    commands.add_parser("plan", help="查看付费批次内容，不启动调用")
+    plan = commands.add_parser("plan", help="查看付费批次内容，不启动调用")
+    for command in (plan, offline):
+        command.add_argument("--case", choices=scenarios.PRESETS, help="默认运行 A、B。I 依次执行首轮和更正轮。")
     commands.add_parser("live", help="批准一次已查看的计划并调用 DeepSeek").add_argument("--approve", required=True)
     commands.add_parser("replay", help="离线比较现有受控轨迹").add_argument("trace")
+    commands.add_parser("rescore", help="确认原动作和答复一致后，按当前规则重新评分").add_argument("trace")
     args = parser.parse_args(argv)
     try:
-        if args.mode == "replay":
-            return _replay(args.trace)
+        if args.mode in ("replay", "rescore"):
+            return _replay(args.trace, rescore=args.mode == "rescore")
+        if args.mode == "live":
+            return _run("live", approval=args.approve)
+        cases = scenarios.PRESETS[args.case] if args.case else CASES
         if args.mode == "plan":
-            _prepare()
+            _prepare(cases)
             return 0
-        return _run(args.mode, getattr(args, "approve", None), getattr(args, "inject_first_error", False))
+        return _run("offline", inject=args.inject_first_error, cases=cases)
     except TraceError:
         print("该轨迹不完整、版本不兼容或含有非受控内容，未执行真实请求。")
         return 2

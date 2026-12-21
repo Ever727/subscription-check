@@ -41,6 +41,16 @@ CLAIM = obj({"text": STR, "refs": array(REF), "calculation": STR}, ("text", "ref
 INPUT = obj({"value": STR, "unit": enum(["money", "months", "count"]), "currency": STR,
              "id": STR, "quote": STR, "region": STR, "assumption": STR}, ("value", "unit"))
 READ = obj({"id": STR, "offset": {"type": "integer"}}, ("id",))
+QUESTIONS = {
+    "duration": "这次想按几个月计算？", "membership": "您目前属于普通付费会员，还是试用会员？",
+    "provider": "这笔订阅是通过哪个渠道付款的？", "scope": "请确认要核对的服务、套餐和地区。",
+    "quantity": "请补充本次需要计算的数量。", "date": "请提供页面显示的到期日期或下次扣费时间。",
+    "page": "能否补充订阅详情页中与问题相关的文字或已遮盖截图？",
+    "correction": "请指出需要更正的是哪一项收费或数量，并提供该项的原值与新值。",
+    "agreement_version": "请核对签约时适用的协议版本、生效日期或条款优先顺序。请提供相应原文或已遮盖截图。",
+}
+
+
 SCHEMAS = {
     "consult_skill": ("按需加载专业判断规范，可和读取并列调用。", obj({"name": enum(SKILLS[1:5])}, ["name"])),
     "list_evidence": ("列出编号与位置。", obj({})),
@@ -48,22 +58,18 @@ SCHEMAS = {
     "read_document": ("按 E 编号读取已批准的文本附件，其他文字用 read_evidence，图片用 inspect_image。", READ),
     "inspect_image": ("定位本轮已给图片的核对区域，按图逐字引用。", obj({"id": STR, "region": STR}, ["id", "region"])),
     "read_webpage": ("仅可按搜索或正文返回的 L 编号读取公开原文。", obj({"link": STR}, ["link"])),
-    "calculate": ("用具名输入复算费用。1至16项十进制字符串，逐项附id与quote并核对币种、单位，非金额可改用明确假设assumption。"
+    "calculate": ("用具名输入复算费用。1至16项十进制字符串，逐项附id与quote并核对币种、单位。"
+                  "同一原件复用同一E编号，靠不同引文定位。仅非金额可用assumption替代引文，不得同时填写。"
                   "currency 为三位币种代码，表达式仅用变量、0、1、四则运算和 min/max/ceil。",
                   obj({"expression": STR, "currency": STR,
                        "inputs": {"type": "object", "additionalProperties": INPUT}},
                       ["expression", "currency", "inputs"])),
-    "submit_answer": ("提交待审答句。每句不超过650字，refs含1至10条E编号和600字内逐字原文，图片附100字内region。计算附K编号。"
+    "submit_answer": ("提交待审答句。每句不超过650字，refs含1至10条E编号和600字内逐字原文，图片附100字内region。"
+                      "计算句如“首月合计{amount}。”，calculation填本轮对应K编号。禁止“合计{amount}元”或合并多笔金额。"
+                      "协议冲突时分别引用原文、说明缺口，gaps用agreement_version。"
                       "gaps仅填写缺项编号，禁止自由文本。单独调用。", obj({"claims": array(CLAIM), "gaps": array(STR)}, ["claims", "gaps"])),
-    "ask_user": ("仅提出一项不含事实断言的澄清请求。", obj({"field": enum([
-        "duration", "membership", "provider", "scope", "quantity", "date", "page"])}, ["field"])),
-}
-
-QUESTIONS = {
-    "duration": "这次想按几个月计算？", "membership": "您目前属于普通付费会员，还是试用会员？",
-    "provider": "这笔订阅是通过哪个渠道付款的？", "scope": "请确认要核对的服务、套餐和地区。",
-    "quantity": "请补充本次需要计算的数量。", "date": "请提供页面显示的到期日期或下次扣费时间。",
-    "page": "能否补充订阅详情页中与问题相关的文字或已遮盖截图？",
+    "ask_user": ("只需澄清一项时使用。更正对象不明选 correction；已能部分回答时用 submit_answer。",
+                 obj({"field": enum(QUESTIONS)}, ["field"])),
 }
 
 
@@ -75,7 +81,10 @@ WEB = {"search_web", "request_search", "read_webpage"}
 
 
 def normalize_draft(draft):
-    """Accept only exact legacy question templates. Unknown prose remains invalid."""
+    """A nonempty candidate list with no gap field still requires independent review."""
+    if (isinstance(draft, dict) and set(draft) == {"claims"}
+            and isinstance(draft["claims"], list) and draft["claims"]):
+        return {**draft, "gaps": []}
     if isinstance(draft, dict) and isinstance(draft.get("gaps"), list):
         return {**draft, "gaps": [LEGACY_QUESTIONS.get(v, v) if isinstance(v, str) else v
                                   for v in draft["gaps"]]}

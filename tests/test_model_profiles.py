@@ -40,6 +40,7 @@ class ProfileTest(unittest.TestCase):
         self.assertNotIn(key, json.dumps(saved))
         self.assertNotIn(key, self.path.read_text())
         self.assertEqual(self.store.resolve(identifier).key, key)
+        self.assertNotIn(key, repr(self.store.resolve(identifier)))
         restarted = ProfileStore(self.path)
         self.assertEqual(restarted.resolve(identifier).profile.model, "example-text")
         self.assertFalse(restarted.listing()["models"][0]["ready"])

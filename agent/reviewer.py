@@ -29,10 +29,45 @@ class Rejections(list):
     def __init__(self):
         super().__init__()
         self.codes = {}
+        self.details = {}
 
     def add(self, identifier, code):
         self.append(identifier)
         self.codes[identifier] = code
+
+
+class _DocumentCountMismatch(EvidenceError):
+    """Only local counts and IDs from validated citations go into repair feedback."""
+    def __init__(self, required, ids):
+        super().__init__("document_count_mismatch", "请核对引用的不同文档数量。")
+        self.details = {
+            "required_documents": int(required),
+            "actual_documents": len(ids),
+            "document_ids": ids,
+            "hint": "用户原话不计入文档数，同一文档的多段引文只计一次。请为双方补充与本句相关的原文。"
+                    "如果只需询问具体日期，可用 date。",
+        }
+
+
+_COMPARISON = re.compile(
+    r"\s*份[^，。；;！？\n]{0,12}(?:(?:均|都|皆|共同|分别|各自|同样)(?:未|没有|明确|已){0,2}"
+    r"(?:写|规定|说明|列|载明|提及|提到|显示|要求|约定|注明|指出)|表述一致|冲突|矛盾|分歧|不一致)")
+
+
+def _check_documents(ledger, item, figure):
+    refs = item["evidence"]
+    ids = list(dict.fromkeys(r["id"] for r in refs if r["kind"] in ("text", "web")))
+    if ids and figure.value == len(ids):
+        return
+    # “申请需提交两份协议” can be quoted from one document. Such a count
+    # cannot stand in for the source documents in “两份协议均写明…”.
+    if not _COMPARISON.match(item["text"], figure.end) and any(
+            f.unit == "documents" and f.value == figure.value and reason is None
+            for ref in refs if ref["kind"] != "user" for f, reason in ledger.bindings(ref)):
+        return
+    if figure.value != figure.value.to_integral_value():
+        raise EvidenceError("unit_mismatch", "文档份数应为整数。")
+    raise _DocumentCountMismatch(figure.value, ids)
 
 
 def _check_numbers(ledger, item):
@@ -64,15 +99,8 @@ def _check_numbers(ledger, item):
         if not value.unit and not amounts:
             continue
         if value.unit == "documents":
-            # A comparison can cite multiple spans per document. User requests
-            # and repeated quotations are not additional source documents.
-            documents = {r["id"] for r in item["evidence"] if r["kind"] in ("text", "web")}
-            if documents and value.value == len(documents):
-                continue
-            if not any(f.unit == "documents" and f.value == value.value and reason is None
-                       for ref in item["evidence"] if ref["kind"] != "user"
-                       for f, reason in ledger.bindings(ref)):
-                raise EvidenceError("document_count_mismatch", "请核对引用的不同文档数量。")
+            _check_documents(ledger, item, value)
+            continue
         if any(i.get("assumption") and i["unit"] == value.unit
                and Decimal(i["value"]) == value.value for i in inputs):
             continue
@@ -112,6 +140,8 @@ def prepare(ledger, draft):
             items.append(item)
         except EvidenceError as exc:
             rejected.add(identifier, exc.code)
+            if isinstance(exc, _DocumentCountMismatch):
+                rejected.details[identifier] = exc.details
     for n, gap in enumerate(draft["gaps"], 1):
         if len(gap) <= 360:
             items.append({"id": f"G{n}", "text": gap})

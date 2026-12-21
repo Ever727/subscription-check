@@ -43,7 +43,9 @@ _PREFIX = re.compile(rf"({_MARK})\s*$", re.I)
 _SUFFIX = re.compile(rf"\s*({_MARK})", re.I)
 _MONTH = re.compile(r"\s*(?:个?月(?![份日])|months?\b)", re.I)
 _COUNT = re.compile(r"\s*(?:个(?:新?团队)?|席(?:位)?|人|份|套|台|支|团队|队|(?:new\s+)?(?:teams?|seats?|users?)\b)", re.I)
-_DOCUMENT = re.compile(r"\s*份\s*(?:规则|条款|材料|文件|原文|协议|文档)")
+_DOCUMENT = re.compile(
+    r"\s*份\s*(?:规则|条款|材料|文件|原文|协议|文档|表述(?:一致|不同)|"
+    r"(?:都|均|皆|分别)(?:未|没有|明确|已){0,2}(?:写明|规定|说明|列明|载明|提及|约定|注明))")
 AMOUNT_SLOT = "{amount}"
 _TOTAL = re.compile(r"(?:合计|小计|共计|共需|总计|总(?:费用|额|价|支出)|总共|共|total)\s*(?:为|是|约|需|支付|应付|[:：=])*\s*$", re.I)
 _STAGE_COST = re.compile(r"(?:^|[，,。；;\n]|(?:前|后|持续|使用)\s*\d+\s*个?月)\s*(?:阶段)?费用\s*(?:为|是)\s*$")
@@ -100,6 +102,10 @@ def figures(text):
         before = re.split(r"[,，。；;！!?\n]", text[max(previous, start-32):start])[-1]
         after = text[end:end + 24]
         previous = end
+        # “哪一份” asks which item, not how many. Skip this token in place
+        # so all other figures retain their original citation offsets.
+        if match[0] == "一" and before.rstrip().endswith("哪") and after.lstrip().startswith("份"):
+            continue
         left, right = _PREFIX.search(before), _SUFFIX.match(after)
         if right:
             previous += right.end()

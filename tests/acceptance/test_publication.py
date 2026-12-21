@@ -184,9 +184,8 @@ class AmountBindingTests(unittest.TestCase):
     def test_targeted_version_gap_reaches_review_with_independent_benefit(self):
         model = scenarios.ScriptedClient("G")
         original = draft(evidence_cases.script("G")[0])
-        claim = original["claims"][0]
-        claim["text"] = claim["text"].split("请核对")[0]
-        model.steps = iter([demo.reply({**original, "gaps":["agreement_version"]})])
+        self.assertEqual(original["gaps"], ["agreement_version"])
+        model.steps = iter([demo.reply(original)])
         result = scenarios.run_case("G", client=model)
         self.assertTrue(all(result["checks"].values()), result["checks"])
         self.assertIn("签约时适用的协议版本", result["gaps"][0])

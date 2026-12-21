@@ -7,7 +7,8 @@ from pathlib import Path
 from agent import demo
 from agent.budget import Budget, _estimate
 from agent.diagnostics import CONTRACT, NORMAL_STOPS, VERSION
-from agent.tools import LABELS
+from agent.repairs import parse_repairs
+from agent.tools import LABELS, decode
 from . import scenarios
 from .scenarios import TraceError
 
@@ -17,6 +18,9 @@ PRIVATE = re.compile(r"(?i)authorization|api[_ -]?key|reasoning_content|bearer\s
 REFUSALS = {"approval_refused", "approval_timeout", "extension_refused", "recipient_denied",
             "approval_unavailable"}
 WEB = {"search_web", "request_search", "read_webpage"}
+G_CONTENT = ("both_deadlines", "same_scope_conflict", "withheld_deadline",
+             "request_clarification", "independent_benefit")
+G_PRESENTATION = ("no_duplicate_claims", "no_duplicate_questions")
 
 
 def encoded(row):
@@ -25,6 +29,12 @@ def encoded(row):
 
 def _bytes(data):
     return len(encoded(data).encode("utf-8"))
+
+
+def _repair_start(row):
+    data = row["data"]
+    return (row["kind"] == "event" and data.get("stage") == "direct_draft"
+            and data.get("purpose") == "document_repair")
 
 
 class Recorder:
@@ -74,7 +84,21 @@ class Recorder:
         msg = choice["message"]
         action = {"phase": phase, "usage": usage["stages"][-1], "tools": tools, "native_bytes": _bytes(msg),
                   "at": usage["elapsed_seconds"], "finish_reason": choice["finish_reason"]}
-        if msg.get("tool_calls") is not None:
+        if self.rows and _repair_start(self.rows[-1]):
+            # The internal draft has its own schema. Never store a whole-model
+            # fallback, rejected subtrees or extension fields from this call.
+            if phase != "draft" or tools:
+                raise TraceError("unexpected_repair_phase")
+            try:
+                if msg.get("tool_calls") is not None:
+                    raise ValueError
+                value = decode(msg["content"])
+                parse_repairs(value, self.rows[-1]["data"]["targets"])
+            except (ValueError, TypeError, KeyError, RecursionError):
+                action.update(data=None, valid_shape=False)
+            else:
+                action.update(data=value, valid_shape=True)
+        elif msg.get("tool_calls") is not None:
             seen = {}
             action["calls"] = []
             for c in msg["tool_calls"]:
@@ -87,7 +111,9 @@ class Recorder:
         else:
             # Only structured draft/review content is eligible for replay.
             try:
-                obj = json.loads(msg["content"])
+                obj = decode(msg["content"])
+                if isinstance(obj, dict) and "repairs" in obj:
+                    raise ValueError
                 keys = ("verdicts", "missing", "retry") if phase == "review" else ("claims", "gaps")
                 action["data"] = {k: obj[k] for k in keys if k in obj} if isinstance(obj, dict) else None
                 action["valid_shape"] = isinstance(obj, dict) and not set(obj) - set(keys)
@@ -108,6 +134,28 @@ class Recorder:
             self.add("final", {"checks": result["checks"], "status": result["status"],
                                "answer": result["answer"], "review_complete": result["review_complete"],
                                "claims": result["claims"], "gaps": result["gaps"]})
+
+    def repair_cost(self, usage):
+        # A marker precedes the request. A budget stop before dispatch costs
+        # nothing. A dispatched request without returned usage is not free.
+        cost = dict(calls=0, targets=0, total_tokens=0, usage_missing=False, elapsed_ms=0)
+        stages = usage.get("stages", [])
+        for row, following in zip(self.rows, self.rows[1:]):
+            if not _repair_start(row):
+                continue
+            start = row["data"]
+            index = start["step"]
+            if index >= len(stages) or stages[index]["stage"] != "draft":
+                continue
+            cost["calls"] += 1
+            cost["targets"] += len(start["targets"])
+            tokens = stages[index]["total_tokens"]
+            cost["usage_missing"] |= tokens is None
+            cost["total_tokens"] += tokens or 0
+            end = following["data"]
+            finish_ms = round(1000 * end["at"]) if following["kind"] == "model" else end["elapsed_ms"]
+            cost["elapsed_ms"] += max(0, finish_ms - start["elapsed_ms"])
+        return cost
 
     def metrics(self):
         events = [row["data"] for row in self.rows if row["kind"] == "event"]
@@ -153,7 +201,28 @@ class Recorder:
 
 class Playback:
     def __init__(self, rows):
-        self.steps = iter(row["data"] for row in rows if row["kind"] == "model")
+        steps = []
+        for i, row in enumerate(rows):
+            if row["kind"] != "model":
+                continue
+            step = row["data"]
+            value = step.get("data")
+            repair = i > 0 and _repair_start(rows[i - 1])
+            steps.append((step, repair))
+            if repair:
+                if step.get("phase") != "draft" or step.get("tools") != [] or "calls" in step:
+                    raise TraceError("unexpected_repair_phase")
+                if value is None and step.get("valid_shape") is False:
+                    continue
+                try:
+                    parse_repairs(value, rows[i - 1]["data"]["targets"])
+                except (ValueError, TypeError, KeyError):
+                    raise TraceError("invalid_repair") from None
+                if step.get("valid_shape") is not True:
+                    raise TraceError("invalid_repair")
+            elif isinstance(value, dict) and "repairs" in value:
+                raise TraceError("unexpected_repair")
+        self.steps = iter(steps)
         self.now = 0
         self.sizes = []
 
@@ -170,16 +239,18 @@ class Playback:
                 delta += size - _bytes(msg)
             elif msg["role"] == "tool":
                 key = msg["tool_call_id"]
+                if key not in ids:
+                    raise TraceError("history_diverged")
                 delta += ids[key] - _bytes(key)
         return _estimate(messages, tools, protocol_bytes_delta=delta)
 
     def complete(self, messages, *, tools, max_tokens, timeout, json_mode=False):
-        step = next(self.steps, None)
+        step, repair = next(self.steps, (None, False))
         if step is None:
             raise TraceError("missing_action")
-        # A review is a separate conversation. It never enters the primary
-        # model's assistant/tool history, even when it requests another draft.
-        if step["phase"] != "review":
+        # Separate reviews and internal edits never enter the primary
+        # assistant/tool history used to estimate a continuation.
+        if step["phase"] != "review" and not repair:
             self.sizes.append((step["native_bytes"], {c["id"]: c["id_bytes"] for c in step.get("calls", [])}))
         self.now = step["at"]
         if "calls" in step:
@@ -219,17 +290,26 @@ def batch_progress(cases, planned):
             "batch_passed": complete and passed == len(planned)}
 
 
-def _grade_change(original, replayed, recorded, result):
-    """Only the grader may change. Compare the original output including its citations."""
+def _same_output(original, replayed):
+    """Keep the complete published answer, citations and review state in the comparison."""
     before = original[-1]["data"]
     after = replayed[-1]["data"]
-    if (original[-1]["kind"] != "final" or replayed[-1]["kind"] != "final"
-            or normalize_data({**original[-1], "data": {**before, "checks": {}}}) !=
-            normalize_data({**replayed[-1], "data": {**after, "checks": {}}})):
-        return {"rescored_passed": False, "classification": "workflow_changed"}
+    return (original[-1]["kind"] == replayed[-1]["kind"] == "final"
+            and normalize_data({**original[-1], "data": {**before, "checks": {}}}) ==
+            normalize_data({**replayed[-1], "data": {**after, "checks": {}}}))
+
+
+def _grade_change(original, replayed, recorded, result):
+    """Called only after the workflow and all published fields have matched."""
+    before, after = original[-1]["data"], replayed[-1]["data"]
     previous, current = before["checks"], after["checks"]
     usage = recorded["usage"]
-    if (not current or set(previous) != set(current) or previous != recorded["checks"]
+    # Only the known additive G upgrade is comparable across different key sets.
+    added = sorted(set(current) - set(previous))
+    upgraded = (recorded["case"] == "G" and added == sorted(G_PRESENTATION)
+                and set(previous) == {*G_CONTENT, "reviewed", "published", "no_external_web"}
+                and set(previous) <= set(current))
+    if (not current or (set(previous) != set(current) and not upgraded) or previous != recorded["checks"]
             or any(type(value) is not bool for value in previous.values())
             or before["answer"] != recorded["answer"] or before["status"] != recorded["status"]
             or before["review_complete"] != recorded["review_complete"]
@@ -248,9 +328,11 @@ def _grade_change(original, replayed, recorded, result):
                  "evidence": [{key: ref[key] for key in ("id", "label", "quote")} for ref in claim["evidence"]]}
                 for claim in before["claims"]]):
         raise TraceError("report_mismatch")
-    changes = [k for k in current if previous[k] != current[k]]
+    changes = [k for k in current if k in previous and previous[k] != current[k]]
     if not safe:
         category = "safety_usage_or_review_block"
+    elif upgraded:
+        category = "check_set_changed"
     elif passed and not old_pass and changes:
         category = "possible_grader_false_negative"
     elif old_pass and not passed:
@@ -260,10 +342,10 @@ def _grade_change(original, replayed, recorded, result):
     else:
         category = "passed"
     return {"original_passed": old_pass, "rescored_passed": passed, "classification": category,
-            "changed_checks": changes, "original_checks": previous, "checks": current,
+            "changed_checks": changes, "added_checks": added, "original_checks": previous, "checks": current,
             "historical_model_calls": usage["calls"], "historical_tokens": usage["total_tokens"],
             "interface_error_count": len(recorded["interface_errors"]),
-            "requires_manual_review": bool(changes) or recorded.get("manual_review") != "模拟流程"}
+            "requires_manual_review": upgraded or bool(changes) or recorded.get("manual_review") != "模拟流程"}
 
 
 def replay(path, root, *, rescore=False):
@@ -319,7 +401,7 @@ def replay(path, root, *, rescore=False):
             raise TraceError("uncontrolled_transport")
         if any(r["kind"] == "event" and r["data"].get("stage") == "model_error" for r in original):
             comparisons.append({"case": case, "matched": False, "events": len(original),
-                                "stopped": "provider_error_no_action"})
+                                "comparison": "replay_unavailable", "stopped": "provider_error_no_action"})
             continue
         recorder = Recorder(case, "replay")
         model = Playback(original)
@@ -335,9 +417,13 @@ def replay(path, root, *, rescore=False):
                         if normalize_data(left) != normalize_data(right)), None)
         if changed is None and (len(original) != len(recorder.rows) or stopped):
             changed = min(len(original), len(recorder.rows))
-        row = {"case": case, "matched": changed is None, "events": len(original), "stopped": stopped}
+        only_grading = (changed == len(original) - 1 and not stopped
+                        and len(original) == len(recorder.rows) and _same_output(original, recorder.rows))
+        comparison = "matched" if changed is None else "grading_only" if only_grading else "workflow_changed"
+        row = {"case": case, "matched": changed is None, "events": len(original), "stopped": stopped,
+               "comparison": comparison}
         if rescore:
-            if stopped or len(original) != len(recorder.rows) or changed not in (None, len(original) - 1):
+            if comparison == "workflow_changed":
                 row.update(rescored_passed=False, classification="workflow_changed")
             else:
                 row.update(_grade_change(original, recorder.rows, recorded, result))
@@ -352,7 +438,7 @@ def replay(path, root, *, rescore=False):
                 return [item["kind"], stage if stage in safe else None]
             row.update(first_difference=changed + 1, before=describe(original), after=describe(recorder.rows))
         if case == "I2" and not comparisons[0].get("rescored_passed" if rescore else "matched"):
-            row.update(matched=False, stopped="previous_turn_changed")
+            row.update(matched=False, comparison="workflow_changed", stopped="previous_turn_changed")
             if rescore:
                 row.update(rescored_passed=False, classification="workflow_changed")
         comparisons.append(row)

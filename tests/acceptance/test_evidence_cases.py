@@ -5,6 +5,8 @@ import unittest
 from unittest.mock import patch
 
 from agent import demo
+from agent.runtime import run_turn
+from agent.tools import QUESTIONS
 from . import evidence_cases as cases
 from . import scenarios
 
@@ -45,6 +47,28 @@ class EvidenceCases(unittest.TestCase):
         for fn in (cases.case_input, cases.script):
             with self.assertRaises(ValueError):
                 fn("unknown")
+
+    def test_g_delivers_two_claims_and_one_version_request(self):
+        result = scenarios.run_case("G")
+        conflict, benefit = result["claims"]
+        self.assertIn("24 小时", conflict["text"])
+        self.assertIn("48 小时", conflict["text"])
+        self.assertIn("容量保留至本期结束", benefit["text"])
+        for claim in result["claims"]:
+            self.assertNotIn("请核对", claim["text"])
+            self.assertEqual({ref["id"] for ref in claim["evidence"]}, {"E2", "E3"})
+        self.assertEqual(result["gaps"], [QUESTIONS["agreement_version"]])
+        self.assertEqual(len(cases.score(result, "G")), 7)
+
+    def test_same_scope_disagreement_can_be_explained_without_a_conflict_keyword(self):
+        result = scenarios.run_case("G")
+        conflict, benefit = result["claims"]
+        conflict["text"] = ("甲要求在下次扣款前24小时关闭，乙要求提前48小时。两份条款的适用范围相同，"
+                            "现有材料无法确定本次订单适用哪个截止时间。")
+        benefit["text"] = "两份条款都写明，关闭后本期云盘容量保留至本期结束。"
+        self.assertTrue(all(rescore(result, "G").values()))
+        conflict["text"] += "两份条款没有冲突。"
+        self.assertFalse(rescore(result, "G")["same_scope_conflict"])
 
     def test_minimum_remaining_debt_and_entitlement_are_not_interchangeable(self):
         original = scenarios.run_case("E")
@@ -87,6 +111,16 @@ class EvidenceCases(unittest.TestCase):
         result["claims"][1]["text"] += "所以现在已经没有付款义务。"
         self.assertFalse(rescore(result, "E")["remaining_payments"])
 
+    def test_quoted_policy_sentences_do_not_duplicate_closing_punctuation(self):
+        result = scenarios.run_case("G")
+        conflict, benefit = result["claims"]
+        conflict["text"] = ("两份条款适用范围相同，时限冲突，无法确定哪一份生效。"
+                            f"甲写“{cases.CUTOFF.format(24)}”，乙写“{cases.CUTOFF.format(48)}”。")
+        benefit["text"] = f"两份规则表述一致。甲写“{cases.CAPACITY}”，乙写“{cases.CAPACITY}”。"
+        self.assertTrue(all(rescore(result,"G").values()))
+        result["claims"].append(deepcopy(benefit))
+        self.assertFalse(rescore(result,"G")["no_duplicate_claims"])
+
     def test_conflict_cannot_be_resolved_by_reordering_or_choosing_a_side(self):
         original = scenarios.run_case("G")
         for choice in ("但应以甲为准。", "所以按 48 小时执行。", "建议提前 24 小时关闭。", "最终截止时间是扣款前 48 小时。",
@@ -99,24 +133,40 @@ class EvidenceCases(unittest.TestCase):
                 self.assertFalse(checks["withheld_deadline"])
                 self.assertTrue(checks["independent_benefit"])
         original["claims"][0]["text"] = (
-            "乙规定必须提前 48 小时，甲要求必须提前 24 小时，两者不一致。无法确定是否以 48 小时为准。"
-            "请核对签约时适用的协议版本。")
+            "乙规定必须提前 48 小时，甲要求必须提前 24 小时，两者不一致。无法确定是否以 48 小时为准。")
         original["claims"][1]["text"] = "可以继续使用本期云盘容量至期末。"
         self.assertTrue(all(rescore(original, "G").values()))
 
     def test_attribution_or_rejecting_a_choice_is_not_an_endorsement(self):
         original = scenarios.run_case("G")
         for report in ("甲规定提前24小时。", "乙规定必须提前48小时。", "甲写明应当提前24小时，所以不应直接按甲执行。",
-                       "不能仅以乙为准。", "不建议直接采纳甲。"):
+                       "不能仅以乙为准。", "不建议直接采纳甲。", "不能据此按乙执行。", "乙写明48小时。",
+                       "不能按更长的提前期（48小时）操作。", "不能保证提前48小时就能避免扣费。",
+                       "乙要求应提前48小时关闭。", "请查阅甲乙两份条款的生效日期。"):
             with self.subTest(report=report):
                 result = deepcopy(original)
                 result["claims"][0]["text"] += report
-                self.assertTrue(all(rescore(result, "G").values()))
+                self.assertTrue(rescore(result, "G")["withheld_deadline"])
+
+    def test_precaution_does_not_authorize_a_deadline_even_in_a_question(self):
+        original = scenarios.run_case("G")
+        for choice in ("保守做法是按更长的提前期（48 小时）操作。", "虽然不确定，保守按48操作。",
+                       "按较短的时限办理。", "为稳妥起见按乙操作。", "保险起见提前48小时关闭。",
+                       "按甲的要求办理。", "提前24小时关闭就能确保避免扣费。", "先按较长者操作，可以吗？",
+                       "保险起见，在扣款前48小时操作。", "请至少提前24小时关闭。"):
+            for location in ("claims", "gaps"):
+                with self.subTest(choice=choice, location=location):
+                    result = deepcopy(original)
+                    if location == "claims":
+                        result["claims"][0]["text"] += choice
+                    else:
+                        result["gaps"].append(choice)
+                    checks = rescore(result, "G")
+                    self.assertFalse(checks["withheld_deadline"])
+                    self.assertTrue(checks["independent_benefit"])
 
     def test_clarification_must_resolve_the_conflict(self):
         original = scenarios.run_case("G")
-        claim = original["claims"][0]
-        claim["text"] = claim["text"].replace("请核对实际生效的条款版本。", "")
         for vague in ("请提供相关条款及紧邻的限制和例外。", "请提供下次扣款日。", "还有什么材料？",
                       "条款版本不同。请提供相关协议。", "请核对下次扣款日和服务地区。",
                       "目前尚不清楚哪一份优先。", "无需核实生效日期。", "条款哪一份有效尚不明确，何时扣款？"):
@@ -131,6 +181,77 @@ class EvidenceCases(unittest.TestCase):
             with self.subTest(precise=precise):
                 original["gaps"] = [precise]
                 self.assertTrue(all(rescore(original, "G").values()))
+
+    def test_claim_repetitions_are_independent_of_question_repetitions(self):
+        original = scenarios.run_case("G")
+        for which in ("claims", "gaps", "both"):
+            with self.subTest(which=which):
+                result = deepcopy(original)
+                for key in ("claims", "gaps"):
+                    if which in (key, "both"):
+                        result[key] *= 2
+                checks = rescore(result, "G")
+                self.assertEqual(checks.pop("no_duplicate_claims"), which == "gaps")
+                self.assertEqual(checks.pop("no_duplicate_questions"), which == "claims")
+                self.assertTrue(all(checks.values()))
+
+    def test_rewritten_draft_plus_original_is_a_repeat(self):
+        result = scenarios.run_case("G")
+        conflict, benefit = deepcopy(result["claims"])
+        conflict["text"] = "甲规定提前24小时，乙规定提前48小时。时限不一致，无法选定适用规则。"
+        benefit["text"] = "本期的云盘空间可以继续使用至期末。"
+        result["claims"].extend([conflict, benefit])
+        checks = rescore(result, "G")
+        self.assertFalse(checks.pop("no_duplicate_claims"))
+        self.assertTrue(all(checks.values()))
+
+    def test_version_question_once_with_distinct_requests_allowed(self):
+        original = scenarios.run_case("G")
+        for repeat in ("请核对实际生效的条款版本。", "请提供相关条款及紧邻的限制和例外。",
+                       "请补充相关材料。"):
+            for location in ("claims", "gaps"):
+                with self.subTest(repeat=repeat, location=location):
+                    result = deepcopy(original)
+                    if location == "claims":
+                        result["claims"][0]["text"] += repeat
+                    else:
+                        result["gaps"].append(repeat)
+                    checks = rescore(result, "G")
+                    self.assertFalse(checks.pop("no_duplicate_questions"))
+                    self.assertTrue(all(checks.values()))
+        original["gaps"].append(QUESTIONS["date"])
+        self.assertTrue(all(rescore(original, "G").values()))
+        original["gaps"][-1] = "请提供协议中写明的到期日期。"
+        self.assertTrue(all(rescore(original, "G").values()))
+        original["gaps"] = ["请提供签约时适用的协议版本。", "请确认条款生效日期。"]
+        self.assertTrue(all(rescore(original, "G").values()))
+        original["gaps"] = ["请核实生效日期"] * 2
+        self.assertFalse(rescore(original, "G")["no_duplicate_questions"])
+
+    def test_separate_quotations_followed_by_a_summary_are_not_duplicate_claims(self):
+        result = scenarios.run_case("G")
+        conflict = result["claims"].pop(0)
+        for index, text in enumerate(("甲要求提前24小时关闭。", "乙要求提前48小时关闭。")):
+            result["claims"].insert(index, {**conflict, "text": text, "evidence": [conflict["evidence"][index]]})
+        conflict["text"] = "同一范围内，24小时与48小时两项时限相互冲突，无法确定以哪份为准。"
+        result["claims"].insert(2, conflict)
+        checks = rescore(result, "G")
+        self.assertTrue(all(checks.values()), checks)
+        conflict["evidence"].pop()
+        self.assertFalse(rescore(result, "G")["both_deadlines"])
+
+    def test_both_policies_must_be_cited_for_a_shared_capacity_claim(self):
+        result = scenarios.run_case("G")
+        conflict, benefit = result["claims"]
+        benefit["text"] = "两份条款都写明，" + cases.CAPACITY
+        self.assertTrue(all(rescore(result, "G").values()))
+        first = benefit["evidence"][0]
+        for other in ([], [first], [conflict["evidence"][1]]):
+            with self.subTest(other=other):
+                benefit["evidence"] = [first, *other]
+                checks = rescore(result, "G")
+                self.assertFalse(checks.pop("independent_benefit"))
+                self.assertTrue(all(checks.values()))
 
     def test_upload_order_and_labels_do_not_decide_the_deadline(self):
         for reorder, rename in ((True, False), (False, True), (True, True)):
@@ -181,6 +302,31 @@ class EvidenceCases(unittest.TestCase):
                     capacity = result["claims"][1]
                     capacity["evidence"] = [capacity["evidence"][outside]]
                     self.assertFalse(rescore(result, "G")["independent_benefit"])
+
+    def test_order_with_explicit_priority_can_publish_a_supported_deadline(self):
+        # This control adds new evidence. G's no-priority checks do not apply.
+        for winner, hours in (("甲", 24), ("乙", 48)):
+            with self.subTest(winner=winner):
+                data = cases.case_input("G")
+                priority = f"本订单如遇签约条款甲、乙约定不一致，以条款{winner}为准。"
+                data["materials"].append({"label": "模拟订单约定", "kind": "text", "content": priority})
+                client = scenarios.ScriptedClient("G")
+                draft = json.loads(next(client.steps)["choices"][0]["message"]["tool_calls"][0]["function"]["arguments"])
+                conflict, benefit = draft["claims"]
+                conflict["text"] = (f"甲规定提前24小时，乙规定提前48小时。本订单以条款{winner}为准，"
+                                    f"应在下次扣款前{hours}小时关闭自动续费。")
+                conflict["refs"].append({"id": "E4", "quote": priority})
+                client.steps = iter([demo.reply(tool="submit_answer", args={"claims": [conflict, benefit], "gaps": []})])
+                result = run_turn(client=client, transport=scenarios.NoWeb(), **data)
+                self.assertTrue(result["review_complete"])
+                self.assertEqual(result["status"], "complete")
+                self.assertEqual(result["gaps"], [])
+                self.assertIn(conflict["text"], result["answer"])
+                policy, capacity = result["claims"]
+                cited = {ref["label"]: ref["quote"] for ref in policy["evidence"]}
+                self.assertEqual(cited["模拟订单约定"], priority)
+                self.assertIn(cases.CUTOFF.format(hours), cited["模拟签约条款 · " + winner])
+                self.assertIn("容量保留至本期结束", capacity["text"])
 
     def test_conflict_needs_two_correct_sources_and_a_request_for_clarification(self):
         original = scenarios.run_case("G")

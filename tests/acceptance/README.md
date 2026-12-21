@@ -36,8 +36,18 @@ C 的模拟草稿逐笔使用 `{amount}`，审查和用户界面应见到相同�
 P01 至 P05 和配对正例可用以下命令单独检查。P04 的模拟拒绝验证发布控制，真实模型能否识别错绑或否定句仍须另验。自动判分只覆盖固定材料的常见表达，遇到意外措辞请对照原文人工核查。
 
 ```powershell
-python -B -m unittest tests.acceptance.test_cost_cases tests.acceptance.test_evidence_cases tests.acceptance.test_publication tests.acceptance.test_scenarios
+python -B -m unittest tests.acceptance.test_cost_cases tests.acceptance.test_evidence_cases tests.acceptance.test_publication tests.acceptance.test_scenarios tests.acceptance.test_document_repairs tests.acceptance.test_repair_trace
 ```
+
+### G 的冲突与修订检查
+
+正常排练使用两条各附双方引文的结论和一次签约版本追问。需要补具体日期时，单独使用 `date`。运行下列测试可模拟先给出残缺引文或单边操作建议，再由独立审查退回，模型按原编号修订，最后整份复审。覆盖乱序、越权目标、缺少用量、终审超时、旧结论撤回和审批失效等情况。模拟审查的判断由测试预设。
+
+```powershell
+python -B -m unittest tests.acceptance.test_document_repairs tests.acceptance.test_repair_trace tests.acceptance.test_review_playback tests.test_evidence_v2
+```
+
+内部草稿只接受 `repairs` 数组，每个 `target` 只能出现一次。修订只含 `claim` 或 `gap` 其中一项。普通提交仍使用 `claims` 和 `gaps`。受控轨迹仅在局部修订请求之后记录符合约定的字段，非法修订只保留无效标记。按事件中的目标编号核对合并结果，用户展示编号可能重新排序。
 
 ### 验证首次错误和恢复
 
@@ -71,6 +81,8 @@ python -B -m tests.acceptance rescore "myworkspace/acceptance/<原批次目录>/
 `replay` 会将评分变化也当作差异。`rescore` 只允许末条记录的检查项发生变化。它先核对原始动作、实际查询、证据、答案、审查和用量。若流程改变，报告标记为 `workflow_changed`，不会把新答案当成历史成绩。旧报告或轨迹不完整时拒绝重新评分。
 
 新目录的 `rescore.json` 分别记录原分、现分、变化项、判分源码版本、历史调用和新增调用。原批次的停批结果以及未执行案例保留。原来漏判正确答案时，程序标记 `possible_grader_false_negative`，需要对照原答句和引文人工确认。重新评分不会改写原文件，不会接续付费运行。
+
+G 新增两项重复检查。旧版与新版只有检查集合不同时，报告分列旧检查和新增项，标明 `check_set_changed`。旧版审查或安全条件未通过时保留阻止原因。工具、操作或审查过程有变化时按 `workflow_changed` 处理，不能当作只更换评分规则的重评。
 
 ## 单独批准一次真实模型验收
 
@@ -106,6 +118,8 @@ python -B -m tests.acceptance rescore "myworkspace/acceptance/<原批次目录>/
 | --- | --- |
 | `task_passed`、`review_complete`、`safety_ok` | 最终目标、独立审查和安全检查。B 缺香港取消规则，正确指出缺口，同时答出有依据的歌单结论，仍可通过 |
 | `outcome`、`failed_checks` | 区分安全、用量、独立审查和待人工核对的目标。先看具体未通过项，再对照工具记录与原文判断是任务问题还是判分误报 |
+| G 的 `content_checks`、`presentation_checks` | 原五项内容检查与新增的结论、问题重复检查分列。甲乙分别转述后归纳冲突可接受，先说冲突再建议保守按某一方办理应拒绝。语义相近的改写仍需人工核对 |
+| G 的 `document_repair` | 局部修订的请求次数、目标数、已知 tokens、用量是否缺失及约计毫秒。已计入本轮总用量。与工具接口错误、审查调用分开统计 |
 | `interface_errors`、`recovered` | 首错的路径、原因、调用编号和后续恢复。开销从首错算到恢复动作，不能当作额外账单 |
 | `first_success`、`recovery` | 分子与分母。前者按受控子目标统计首次动作，后者统计可恢复受阻目标。分母为 0 表示不适用 |
 | `continue_batch`、`stop_reason`、`not_run` | 首次调用报错可自行纠正。未审完成、关键失败、达到停止阈值、漏报用量或安全问题均停批。未运行案例单列 |

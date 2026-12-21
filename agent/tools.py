@@ -66,7 +66,8 @@ SCHEMAS = {
                       ["expression", "currency", "inputs"])),
     "submit_answer": ("提交待审答句。每句不超过650字，refs含1至10条E编号和600字内逐字原文，图片附100字内region。"
                       "计算句如“首月合计{amount}。”，calculation填本轮对应K编号。禁止“合计{amount}元”或合并多笔金额。"
-                      "协议冲突时分别引用原文、说明缺口，gaps用agreement_version。"
+                      "每句比较两份规则时都须引用两个不同文档的相关原文，用户自述不计文档。"
+                      "规则冲突时说明分歧，gaps用agreement_version，禁止替用户选定一方。"
                       "gaps仅填写缺项编号，禁止自由文本。单独调用。", obj({"claims": array(CLAIM), "gaps": array(STR)}, ["claims", "gaps"])),
     "ask_user": ("只需澄清一项时使用。更正对象不明选 correction；已能部分回答时用 submit_answer。",
                  obj({"field": enum(QUESTIONS)}, ["field"])),

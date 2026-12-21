@@ -2,7 +2,7 @@
 import unittest
 
 from agent.budget import Budget
-from agent.evidence import EvidenceError, Ledger, compact
+from agent.evidence import EvidenceError, Ledger, compact, figures
 from agent.reviewer import adjudicate, prepare
 from agent.tools import Tools
 
@@ -101,6 +101,98 @@ class LedgerTests(unittest.TestCase):
         self.assertNotIn("corrections", refs[1])
         with self.assertRaises(EvidenceError):
             ledger.citation({"id": "E2", "quote": "次日生效"})
+
+
+class DocumentCheckTests(unittest.TestCase):
+    def setUp(self):
+        self.ledger = Ledger("核对两份规则。", [
+            {"kind": "text", "label": "甲", "content": "提前24小时。容量保留至期末。"},
+            {"kind": "text", "label": "乙", "content": "提前48小时。容量保留至期末。"},
+        ], [], "normal")
+        self.request = {"id": "E1", "quote": "核对两份规则"}
+        self.time_a = {"id": "E2", "quote": "提前24小时"}
+        self.time_b = {"id": "E3", "quote": "提前48小时"}
+        self.capacity = {"id": "E2", "quote": "容量保留至期末"}
+
+    def test_interrogative_one_keeps_adjacent_numbers_and_offsets(self):
+        for question in ("哪一份生效", "哪一份对本次订单生效", "哪一份协议生效", "哪 一 份规则优先"):
+            with self.subTest(question=question):
+                text = f"无法确定{question}，甲写提前24小时，乙写提前48小时。"
+                self.assertEqual([text[f.start:f.end] for f in figures(text)], ["24", "48"])
+                ok, bad = prepare_claims(self.ledger, {"text": text, "refs": [self.time_a, self.time_b]})
+                self.assertFalse(bad)
+                self.assertEqual(ok[0]["text"], text)
+
+    def test_numeric_pass_does_not_approve_a_recommendation(self):
+        proposal = {"text": "不清楚哪一份生效，建议保守按48小时办理。", "refs": [self.time_a, self.time_b]}
+        ok, bad = prepare_claims(self.ledger, proposal)
+        self.assertFalse(bad)
+        review = compact({"verdicts": [{"id": "C1", "verdict": "INSUFFICIENT", "need": "agreement_version"}],
+                          "missing": [], "retry": False})
+        accepted, _, failed, _, _ = adjudicate(ok, review)
+        self.assertFalse(accepted)
+        self.assertEqual(failed[0]["issue"], "INSUFFICIENT")
+
+    def test_which_does_not_disable_real_quantities_or_money_checks(self):
+        text = "哪一份协议生效？我购买一份套餐，每份10元，另有两份协议。"
+        self.assertEqual([(f.value, f.unit) for f in figures(text)],
+                         [(1, "count"), (10, "money"), (2, "documents")])
+        ledger = Ledger(text, [], [], "normal")
+        rows = {"n": source(1, "购买一份套餐", "count"), "price": source(10, "每份10元")}
+        self.assertEqual(ledger.compute("n*price", "CNY", rows)["value"], "10")
+        for quote in ("哪一份协议", "两份协议"):
+            with self.assertRaises(EvidenceError):
+                ledger.compute("n*price", "CNY", {**rows, "n": source(1, quote, "count")})
+        ok, bad = prepare_claims(ledger, claim("哪一份协议生效？每份11元。", text))
+        self.assertFalse(ok)
+        self.assertEqual(bad.codes, {"C1": "amount_mismatch"})
+
+    def test_only_verified_and_distinct_documents_enter_repair_details(self):
+        ok, bad = prepare_claims(self.ledger,
+            claim("甲要求提前24小时。", "提前24小时", "E2"),
+            claim("乙要求提前48小时。", "提前48小时", "E3"),
+            {"text": "两份条款均写明容量保留至期末。", "refs": [
+                self.request, self.capacity, self.time_a, self.capacity]},
+            {"text": "两份规则的时限不一致。", "refs": [self.time_a, self.time_b]},
+            {"text": "两份条款没有具体日期。", "refs": [self.request]},
+            claim("两份条款均可用。", "伪造的内容", "E999"))
+        self.assertEqual([c["id"] for c in ok], ["C1", "C2", "C4"])
+        self.assertEqual(bad.codes, {"C3": "document_count_mismatch", "C5": "document_count_mismatch",
+                                     "C6": "stale_reference"})
+        self.assertEqual(set(bad.details), {"C3", "C5"})
+        for key, ids in (("C3", ["E2"]), ("C5", [])):
+            detail = bad.details[key]
+            self.assertEqual(set(detail), {"required_documents", "actual_documents", "document_ids", "hint"})
+            self.assertIs(type(detail["required_documents"]), int)
+            self.assertEqual((detail["required_documents"], detail["actual_documents"], detail["document_ids"]),
+                             (2, len(ids), ids))
+            self.assertIn("date", detail["hint"])
+        self.assertEqual(bad.details["C3"]["hint"], bad.details["C5"]["hint"])
+        for private in ("E999", "伪造的内容", "核对两份规则", "容量保留至期末", "24小时"):
+            self.assertNotIn(private, compact(bad.details))
+
+    def test_implied_document_subject_does_not_become_a_purchase_count(self):
+        refs = [self.capacity, {**self.capacity, "id": "E3"}]
+        for text in ("两份都写明容量保留至期末。", "两份表述一致，容量保留至期末。"):
+            good, bad = prepare_claims(self.ledger, {"text": text, "refs": refs},
+                                       {"text": text, "refs": [self.capacity, self.request]})
+            self.assertEqual([c["id"] for c in good], ["C1"])
+            self.assertEqual(bad.details["C2"]["actual_documents"], 1)
+        self.assertEqual([f.unit for f in figures("买两份都需支付，每份10元。")], ["count", "money"])
+
+    def test_a_document_can_report_a_quantity_without_being_a_comparison(self):
+        quote = "申领时请提交两份协议"
+        key = self.ledger.web({"title": "申请办法", "url": "https://fixture.invalid/rules", "text": quote})
+        ok, bad = prepare_claims(self.ledger, claim("办法要求申领时提交两份协议。", quote, key),
+                                 claim("办法要求提交三份协议。", quote, key),
+                                 claim("两份协议均写明容量保留至期末。", quote, key),
+                                 claim("两份协议的截止时间互相冲突。", quote, key))
+        self.assertEqual([c["id"] for c in ok], ["C1"])
+        self.assertEqual(bad.details["C2"]["required_documents"], 3)
+        self.assertEqual(bad.details["C2"]["document_ids"], [key])
+        for cid in ("C3", "C4"):
+            self.assertEqual(bad.details[cid]["required_documents"], 2)
+            self.assertEqual(bad.details[cid]["actual_documents"], 1)
 
 
 class CostTests(unittest.TestCase):

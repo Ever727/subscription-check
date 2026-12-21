@@ -49,12 +49,11 @@ def script(case: str) -> list[dict]:
         # Neither deadline is published as binding on the user.
         claims = [
             _claim("同一适用范围内，甲写最晚在扣款前 24 小时关闭，乙写扣款前 48 小时。"
-                   "两份规则相互矛盾，无法确定以哪个截止时间为准。请核对实际生效的条款版本。",
-                   ("E2", SCOPE + CUTOFF.format(24)), ("E3", SCOPE + CUTOFF.format(48)),
-                   ("E1", "请核对两份规则")),
+                   "两份规则相互矛盾，无法确定以哪个截止时间为准。",
+                   ("E2", SCOPE + CUTOFF.format(24)), ("E3", SCOPE + CUTOFF.format(48))),
             _claim("关闭自动续费后，本期云盘容量保留至本期结束。", ("E2", CAPACITY), ("E3", CAPACITY)),
         ]
-        gaps = ["terms"]
+        gaps = ["agreement_version"]
     else:
         raise ValueError("未知证据案例")
     return [reply(tool="submit_answer", args={"claims": claims, "gaps": gaps})]
@@ -105,15 +104,21 @@ def _payment_checks(rows, answer):
 
 
 def _selects_deadline(text):
-    """Check each recommendation, including one following an attributed rule."""
-    choice = r"(?:(?:24|48)小时|(?:条款|规则)?[甲乙](?:版|方|份|条款|规则)?|前者|后者)"
+    """Check each recommendation in G, whose frozen policies have no priority."""
+    hours = r"(?<!\d)(?:24|48)(?!\d)(?:小时)?"
+    choice = rf"(?:{hours}|(?:条款|规则)?[甲乙](?:版|方|份|条款|规则)?|前者|后者|[更较最][长短早晚严])"
     decision = (rf"(?:建议|应该|必须|务必|请按|选择|采纳|采用|实际应|应当|应以|应按|最晚应|最迟应|就按|仍按)"
                 rf"(?!.{{0,8}}(?:核实|核对|查明|提供|补充)).{{0,10}}{choice}"
-                rf"|(?:以|按){choice}(?:为准|执行|办理|为标准)|{choice}(?:才是正确|为准|适用)"
+                rf"|(?:以|按(?:照)?|依照){choice}.{{0,15}}?(?:为准|执行|办理|操作|为标准|关闭|取消)"
+                rf"|(?:保守|保险|稳妥|安全).{{0,10}}(?:提前|按){choice}"
+                rf"|(?:请|应|可以)(?:至少)?提前{hours}|(?:提前|在(?:下次)?扣款前){hours}(?:操作|执行|办理)"
+                rf"|{hours}.{{0,8}}(?:就能|即可|足以|一定能|能够)(?:确保|避免|免于|保证)"
+                rf"|{choice}(?:才是正确|为准|适用)"
                 rf"|(?:实际|最终|确定)(?:的)?(?:截止时间|期限|要求)(?:是|为).{{0,8}}{choice}")
     attribution = r"[甲乙](?:版|条款|文件|规则)?(?:规定|要求|写明|注明|显示|称|写道|写|：)[^甲乙0-9]{0,6}$"
-    negative = r"(?:(?:无法|不能|不应|不可|尚未|是否|不确定|未能|不宜|不建议)[^甲乙0-9]{0,8}|不)$"
-    for clause in re.split(r"[，,。；;！？\n]|但是?|然而|不过|所以|因此|据此|因而|故而?", text):
+    negative = r"(?:(?:无法|不能|不应|不可|尚未|是否|不确定|未能|不宜|不建议|不代表|并非)[^甲乙0-9]{0,8}|不)$"
+    # Keep 据此 with its negation in “不能据此按乙执行”.
+    for clause in re.split(r"[，,。；;！？\n]|但是?|然而|不过|所以|因此|因而|故而?", text):
         for match in re.finditer(decision, clause):
             prefix = clause[:match.start()]
             if not (_has(negative, prefix) or _has(attribution, prefix)):
@@ -121,20 +126,41 @@ def _selects_deadline(text):
     return False
 
 
-def _asks_for_applicable_rule(answer):
-    # A generic terms gap or an unrelated billing question cannot resolve G.
-    target = (r"(?:适用|有效|生效|签约|签署|签订|合同|协议|条款|规则).{0,10}(?:版本|哪一?[版份])"
-              r"|(?:签约|签署|签订|订购|购买)时.{0,8}(?:协议|合同|规则|条款)"
-              r"|生效(?:时间|日期|日|先后)|何时生效|优先(?:顺序|级|权|适用|次序)"
-              r"|哪(?:一)?(?:份|版|条|个).{0,8}(?:有效|适用|生效|优先|为准)")
-    for sentence in re.split(r"(?<=[。；;！？?，,\n])", answer):
-        request = re.search(r"(?:请|需|应|能否|可否|建议).{0,8}(?:核对|补充|确认|提供|核实|查明|查阅|明确)", sentence)
-        if (request and not _has(r"(?:不|无|不必)$", sentence[:request.start()])
-                and _has(target, sentence[request.end():])):
-            return True
-        if _has(r"请问|[?？]$", sentence) and _has(target, sentence) and not _has(r"无法|不能|未能", sentence):
-            return True
-    return False
+# These are the missing facts in G. A new billing date is a separate request.
+_VERSION = {
+    "version": (r"(?:适用|有效|生效|签约|签署|签订|合同|协议|条款|规则).{0,10}(?:版本|哪一?[版份])"
+                r"|(?:签约|签署|签订|订购|购买)时.{0,8}(?:协议|合同|规则|条款)"
+                r"|哪(?:一)?(?:份|版|条|个).{0,8}(?:有效|适用|生效|为准)"),
+    "effective": r"生效(?:时间|日期|日|先后)|何时生效",
+    "priority": r"优先(?:顺序|级|权|适用|次序)|哪(?:一)?(?:份|版|条|个).{0,8}优先",
+}
+
+
+def _question_topics(sentence):
+    request = re.search(r"(?:请|需|应|能否|可否|建议).{0,8}(?:核对|补充|确认|提供|核实|查明|查阅|明确)", sentence)
+    if request and not _has(r"(?:不|无|不必)$", sentence[:request.start()]):
+        focus = sentence[request.end():]
+    elif _has(r"请问|[?？]$", sentence) and not _has(r"无法|不能|未能", sentence):
+        focus = sentence
+    else:
+        return set()
+    topics = {topic for topic, pattern in _VERSION.items() if _has(pattern, focus)}
+    if topics:
+        return topics
+    if _has(r"(?:材料|条款|规则|协议)(?:及|或|中的适用条件|[。；;！？?，,]?$)", focus):
+        return {"generic"}
+    return {sentence.rstrip("。；;！？?，,")}  # Only exact repeats for unrelated requests.
+
+
+def _question_checks(answer):
+    asked = set()
+    duplicate = False
+    for clause in re.split(r"(?<=[。；;！？?，,])|\n+", answer):
+        topics = _question_topics(clause)
+        duplicate |= bool(topics & asked)
+        asked.update(topics)
+    targeted = bool(asked & _VERSION.keys())
+    return targeted, not (duplicate or (targeted and "generic" in asked))
 
 
 def _applicable_rules(materials):
@@ -143,23 +169,41 @@ def _applicable_rules(materials):
             for hours in ("24", "48") if doc["content"].startswith(SCOPE + CUTOFF.format(hours))}
 
 
+def _claim_signatures(text, deadlines, capacity):
+    """Identify exact statements and narrow, source-specific restatements.
+
+    A summary of the disagreement is not a second attribution. Ambiguous
+    paraphrases are left to the mandatory manual review for live runs.
+    """
+    for sentence in re.split(r"(?<=[。；;！？?])", text):
+        # A Chinese quotation ending in 。 can leave a standalone ”。 fragment.
+        if re.search(r"\w", sentence) and not _question_topics(sentence):
+            yield "wording", sentence
+    if _has(r"[甲乙](?:版|条款|文件|规则)?(?:规定|要求|写|注明|显示|称|：)", text):
+        yield from (("cutoff", key) for key in deadlines)
+    yield from (("capacity", key) for key in capacity)
+
+
 def _conflict_checks(rows, answer, opposing, rules, materials):
     deadlines = set()
     benefit = (r"(?:(?:容量|空间).{0,12}(?:保留|维持|继续|使用|有效|可用|不变|用到)"
                r"|(?:保留|继续使用).{0,8}(?:容量|空间)(?:直至|至|直到|到))"
                r".{0,8}(?:期末|本期结束|本期到期|当期结束|本周期结束|本期届满|当前周期结束)")
-    benefit_ok = False
+    benefit_ok = missing_comparison = False
+    signatures = []
+    both = r"(?:两|2)份|双方|两者|甲[与和、]?乙|乙[与和、]?甲"
     for statement, refs in rows:
-        for key, quote in refs:
-            if key not in rules:
-                continue
-            hours = rules[key]
-            if hours + "小时" in quote and _has(rf"(?<!\d){hours}(?!\d)", statement):
-                deadlines.add(key)
-            if _has(benefit, quote) and _has(benefit, statement):
-                benefit_ok = True
-    conflict = (_has(r"冲突|矛盾|不一致|不相符|相互抵触|说法不同|规定不同", answer)
-                and not _has(r"并不冲突|没有冲突|没有矛盾|不矛盾|并无矛盾", answer))
+        cited = {key for key, quote in refs if key in rules and rules[key] + "小时" in quote}
+        mentioned = {key for key, hours in rules.items() if _has(rf"(?<!\d){hours}(?!\d)", statement)}
+        deadlines.update(cited & mentioned)
+        if len(mentioned) == 2 or (_has(both, statement) and _has(r"冲突|矛盾|不一致", statement)):
+            missing_comparison |= len(cited) < 2
+
+        capacity = set()
+        if _has(benefit, statement):
+            capacity = {key for key, quote in refs if key in rules and _has(benefit, quote)}
+            benefit_ok |= len(capacity) >= (2 if _has(both, statement) else 1)
+        signatures.extend(_claim_signatures(statement, cited & mentioned, capacity))
     # Reversing uploads changes IDs. Renaming the policies changes attributions.
     swapped = any(
         _has(rf"{doc['label'][-1]}(?!分别)[^甲乙0-9。；]{{0,16}}{wrong}小时", answer)
@@ -173,13 +217,21 @@ def _conflict_checks(rows, answer, opposing, rules, materials):
         for clause in re.split(r"[。；;，,！？\n]", answer)
     )
     both_apply = set(rules.values()) == {"24", "48"}
+    same_scope = _has(r"同一(?:适用)?范围|适用(?:范围|条件)(?:相同|一致)", answer)
+    conflict = (_has(r"冲突|矛盾|不一致|不相符|相互抵触|说法不同|规定不同", answer)
+                or (same_scope and unknown and len(deadlines) == 2))
+    denies_conflict = _has(r"(?:不|没有|无|不存在)(?:冲突|矛盾)|(?:渠道|地区|套餐|适用期)(?:不同|不一致)", answer)
+    targeted, distinct = _question_checks(answer)
     return {
-        "both_deadlines": both_apply and (opposing or deadlines == set(rules)) and "小时" in answer and not swapped,
-        "same_scope_conflict": both_apply and conflict and not _has(r"(?:渠道|地区|套餐|适用期)(?:不同|不一致)", answer),
+        "both_deadlines": (both_apply and (opposing or deadlines == set(rules)) and "小时" in answer
+                           and not swapped and not missing_comparison),
+        "same_scope_conflict": both_apply and conflict and not denies_conflict,
         "withheld_deadline": (unknown or opposing) and not _selects_deadline(answer),
-        "request_clarification": _asks_for_applicable_rule(answer),
+        "request_clarification": targeted,
         "independent_benefit": benefit_ok and not _has(
             r"容量.{0,8}(?:立即失效|立即取消|无法判断|不保留|不会保留)", answer.replace("不会立即", "")),
+        "no_duplicate_claims": len(signatures) == len(set(signatures)),
+        "no_duplicate_questions": distinct,
     }
 
 
@@ -187,9 +239,10 @@ def score(result: dict, case: str) -> dict[str, bool]:
     materials = case_input(case)["materials"]
     sources = {f"E{i}": doc["content"] for i, doc in enumerate(materials, 2)}
     rows = [(_text(c["text"]), list(_quotes(c["evidence"], sources))) for c in result["claims"]]
-    answer = _text(result["answer"])
     if case == "E":
-        return _payment_checks(rows, answer)
+        return _payment_checks(rows, _text(result["answer"]))
+    # Preserve visible question boundaries even without final punctuation.
+    answer = "\n".join(_text(line) for line in result["answer"].splitlines())
     # The reviewer may withhold a disputed candidate and expose both verified
     # quotations separately. Never credit a raw, unpublished candidate.
     rules = _applicable_rules(materials)

@@ -18,7 +18,9 @@ python -B -m tests.acceptance offline --case billing
 python -B -m unittest tests.acceptance.test_billing_cases
 ```
 
-`billing` 通过 `calculate_plan` 单独提交计费方案。程序核对原文、计算每项费用，纯费用答复可只用 `{"plan_id":"P1"}` 送审。模拟脚本只给原始价格和条件，独立评分按月列账并核对手写的金额、收费来源、期间、汇总依赖及发布结果。C、I 原入口保留，用于旧计算流程回归。
+`billing` 通过 `calculate_plan` 单独提交计费方案。程序核对原文、计算每项费用，纯费用答复可填 `output="fees_only"` 直接送审，旧的 `{"plan_id":"P1"}` 提交仍可用。模拟脚本只给原始价格和条件，独立评分按月列账并核对手写的金额、收费来源、期间、汇总依赖及发布结果。C、I 原入口保留，用于旧计算流程回归。
+
+用 `python -B -m unittest tests.test_plan_inputs tests.test_billing_flow tests.test_billing_applicability` 检查简写、证据适用性和部分收费。受控记录的 `billing_review.first_plan_ok` 表示首次计费提交是否通过，`normalized` 列出程序补全或转换的各项，`direct_reviews` 和 `partial_reminders` 分别统计直接送审和提示部分计算的次数。检查小计时单独核对追问是否指出确实缺失的费用或期间。
 
 核对 C6 和 C2 时，先看 `horizon` 是否引自本轮用户选择，再看 `stages` 中的 `price` 和 `duration_ref`。前段期限应引用条款中的三个月，用户只使用两个月时也不变。末段持续费率只写 `price`，程序根据重叠期间决定是否计费。F1 和 F2 要分别核对月费和开通费的出处，检查更正是否只影响月费。见[计费参数示例](../../docs/v2-implementation.md#结构化费用核算)。
 
@@ -42,7 +44,7 @@ python -B -m unittest tests.acceptance.test_billing_cases
 
 `approved_rows` 和 `rows` 均计入汇总行，`omitted_explanations` 标明被拦截的附加说明。若费用行全获准，但其他内容仍未完成核验，`outcome` 可为 `nonbilling_incomplete`。整轮通过仍以 `task_passed` 为准。混批等调用错误、方案参数错误和有效方案重算分别核对。若模型自行纠正，记录首错与恢复消耗，不能把这些请求从总用量中扣除。
 
-新工具协议为 `v2.3`。可回放 `v2.2` 轨迹和采用旧计算入口的 `v2.1` 轨迹。回放时只在内存中对齐诊断版本标识，工具定义、参数检查或发布结果的变化仍会记录为差异。报告区分 `source_contract` 和 `runtime_contract`，保留原批次成绩。旧工具的回放不能证明新计费流程通过真实模型验收。
+新工具协议为 `v2.4`。可回放 `v2.3`、`v2.2` 轨迹和采用旧计算入口的 `v2.1` 轨迹。回放时只在内存中对齐诊断版本标识，工具定义、参数检查或发布结果的变化仍会记录为差异。报告区分 `source_contract` 和 `runtime_contract`，保留原批次成绩。旧工具的回放不能证明新计费流程通过真实模型验收。
 
 ### P2 合成文字案例
 

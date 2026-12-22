@@ -14,8 +14,21 @@ _UNITS = {"months": "个月", "years": "年", "periods": "期"}
 _FIRST = re.compile(r"(?:首|第\s*[一1]\s*个?)([月年期])")
 _FREE = re.compile(r"免费|免收(?:月费|年费)|零元试用")
 _EXCLUSIVE = re.compile(r"(?:无|没有|不收取|不另收|不再收取)(?:任何)?(?:其他|其它|额外)(?:的)?(?:费用|收费|支出|款项)")
-_OPENING = re.compile(r"首月|首年|首期|首次|第一[个]?[月年期]|开通|开设|新建|新团队|开办|新购|激活|开户")
-_BOUNDED = re.compile(r"(?:起始阶段|优惠期|试用期|免费期?|前|接着|随后|后续|此后|之后)"
+_OPENING = re.compile(r"(?:新?开通|开设|新建|开办|新购|激活|开户|首次(?:购买|办理|订阅|注册))"
+                      r"(?!费|价|时|过|需|条款|规则|优惠|自动续|的?用户|的价格)")
+_RENEWAL = re.compile(r"(?:续订|续费|续约|续期|续买)(?!价|时|规则|不收|免收|单价)")
+_ACTIVATION_FEE = re.compile(r"开通费|开户费|初装费|激活费")
+_ORDER_TYPE = re.compile(r"(?:本次订单|订单类型|办理类型|业务类型|交易类型)\s*[:：]\s*(首次开通|新开通|续订|续费)")
+_UNCERTAIN = re.compile(r"是否|能否|还没|尚未|不确定|不清楚|不知道|分不清|没决定|要不要|还是|或者|可能|算不算")
+_BY_REPORT = re.compile(r"原文|条款|协议|写着|显示|根据|规则|举例|例如|比如|朋友|同事|客服|别人|他人|"
+                        r"了解|听说|咨询|想问|想知道|看看|好奇|打听|询问|比较|讨论|[“”「」『』\"‘’]|^>|说[:：]|提到")
+_HYPOTHESIS = re.compile(r"假[设如]|如果|若|按.{1,80}(?:情景|假定|情况)")
+_RESTORATION = re.compile(r"恢复(?:订阅|会员|套餐|开通)|重新开通|重新激活|再次开通")
+_DIRECT = re.compile(r"^(?:我|本人|本次|这次|此次|这回|现在|仅|只|想|要|准备|假如|如果|若|假设|请问|请按|按|打算|计划|$)")
+_NEGATED_OR_PAST = re.compile(r"不|没|未|非|无|别|已经(?!决定|确定|准备)|之前|上次|曾经|原来|以前|过去|去年|已$")
+_UNPRICED_SETUP = re.compile(r"(?:另收|加收|需付|需支付|须缴)(?:取)?(?:一次性)?(?:开通|开户|激活)费|"
+                             r"(?:开通|开户|激活)费(?:金额)?(?:待定|另计|见|以|未列|未写|未标)")
+_BOUNDED = re.compile(r"(?:起始阶段|体验价|优惠价|优惠期|试用期|免费期?|前|接着|随后|后续|此后|之后)"
                       r"\s*(?:持续|为)?\s*[一二两三四五六七八九十\d]+\s*(?:个?月|年)")
 _NEXT = re.compile(r"^(?:之后|后续|此后|随后|接着|次月起|到期后|期满后)")
 _RESTRICT = re.compile(r"仅限|限新用户|仅(?:对|适用于)|限于")
@@ -74,6 +87,69 @@ def _unique(seq):
     return list(dict.fromkeys(seq))
 
 
+def _purchase_event(ledger, scenario):
+    """Find an actual purchase request, never a matching word in the fee schedule.
+
+    Inspect whole clauses, including negation before a selected quote. Only use
+    same-task history if the latest user statement did not change the event.
+    In particular, edits to the fee itself cannot create a new purchase.
+    """
+    users = (r for r in ledger.records.values() if r["kind"] == "user")
+    for row in sorted(users, key=lambda r: r["turn"], reverse=True):
+        request = row["content"].split("用户更正识别\n", 1)[0]
+        request = re.split(r"(?:条款|页面原文|规则|套餐说明|材料)\s*[:：]", request, maxsplit=1)[0]
+        events = {}
+        for clause in re.split(r"[，,。；;！!？?\n]|而是|(?<=过)(?=现在|这次|本次)", request):
+            clause = clause.strip()
+            if not clause or len(clause) > 600 or _BY_REPORT.search(clause):
+                continue
+            for action, pattern in (("restore", _RESTORATION), ("opening", _OPENING), ("renewal", _RENEWAL)):
+                match = pattern.search(clause)
+                if not match:
+                    continue
+                if _UNCERTAIN.search(clause) or (_HYPOTHESIS.search(clause) and not scenario):
+                    return "unknown", None
+                prefix = clause[:match.start()]
+                if _NEGATED_OR_PAST.search(prefix) or not _DIRECT.search(prefix):
+                    continue
+                if action == "renewal" and re.search(r"自动|以后|下次|到期|后续|关闭|取消", prefix):
+                    continue
+                if action in events and clause != events[action]["quote"]:
+                    return "unknown", None
+                events[action] = ledger.citation({"id": row["id"], "quote": clause})
+                if action == "restore":
+                    break  # 重新开通 must not match a new purchase.
+        if events:
+            return next(iter(events.items())) if len(events) == 1 else ("unknown", None)
+        if (_OPENING.search(request) or _RESTORATION.search(request) or _RENEWAL.search(request)
+                or re.search(r"开通过|老用户|老会员|已是会员", request)):
+            # Do not revive a past opening after a changed or negated request.
+            return "unknown", None
+    return None, None
+
+
+def _restoration_policy(ledger, cites):
+    """Only an explicit rule for restoration can equate it with opening or renewal."""
+    policies = {}
+    for cite in cites:
+        if cite["kind"] == "user" or cite["truncated"]:
+            continue
+        doc = cite["quote"] if cite["kind"] == "image" else ledger.records[cite["id"]]["content"]
+        for sentence in re.split(r"[。；;！!\n]", doc):
+            sentence = sentence.strip()
+            if not _RESTORATION.match(sentence) or len(sentence) > 600 or _UNCERTAIN.search(sentence):
+                continue
+            suffix = _RESTORATION.sub("", sentence, count=1)
+            if re.fullmatch(r"(?:时)?(?:按|视为|等同于)新开通(?:处理|收费|计费)?", suffix):
+                outcome = "opening"
+            elif re.fullmatch(r"(?:时)?(?:(?:按|视为)续订(?:处理|收费|计费)?|(?:免收|不收取?|无需支付)(?:一次性)?开通费)", suffix):
+                outcome = "renewal"
+            else:
+                continue
+            policies[outcome] = cite if cite["kind"] == "image" else ledger.citation(dict(id=cite["id"], quote=sentence))
+    return next(iter(policies.items())) if len(policies) == 1 else ("unknown", None)
+
+
 class _Plan:
     def __init__(self, ledger, args, plan_id):
         self.ledger = ledger
@@ -85,6 +161,7 @@ class _Plan:
         self.items = []
         self.sources = set()
         self.gaps = list(args.get("gaps", []))
+        self.missing_ranges = []
         self.scope = args.get("coverage_refs", [])
         self.conditions = args.get("condition_refs", [])
         _require(1 <= len(self.refs) <= 16, "invalid_input", "refs", "请给出 1 至 16 项具名引文。")
@@ -108,6 +185,31 @@ class _Plan:
         self.scenario = self.goal == "scenario"
         self.covered = {cite["id"] for cite in self._evidence(self.scope) if self._covers(cite)}
         self.eligibility = {}
+        self.event, self.event_ref = _purchase_event(ledger, self.scenario)
+        self.extra_evidence = []
+        for cite in self.cites.values():
+            if cite["kind"] not in ("text", "image") or cite["historical"] or cite.get("truncated"):
+                continue
+            # Only a specific order, not promotional copy or a tariff, is
+            # independent evidence for the account event. Preserve image labels.
+            order = _ORDER_TYPE.fullmatch(self._context(cite).strip("。 "))
+            if order and order[0] in cite["quote"]:
+                action = "opening" if _OPENING.search(order[1]) else "renewal"
+                if self.event is None:
+                    self.event, self.event_ref = action, cite
+                elif action != self.event:
+                    self.event, self.event_ref = "unknown", None
+        if self.event == "restore":
+            sources = [*self.scope, *self.conditions]
+            for charge in args["charges"]:
+                sources.extend(charge.get("condition_refs", []))
+                sources.extend(s["price"] for s in charge.get("stages", []))
+                if "price" in charge:
+                    sources.append(charge["price"])
+            self.event, policy = _restoration_policy(ledger, self._evidence(sources))
+            if policy:
+                self.cites["$restoration"] = policy
+                self.extra_evidence.append(policy)
 
     def _covers(self, cite):
         if cite.get("truncated") or cite["kind"] == "user":
@@ -117,6 +219,19 @@ class _Plan:
             return False
         sentence = self._context(cite, match.start())
         return not re.search(r"是否|有没有|有无|不保证|并非|无法确认|未确认|[?？]|吗", sentence)
+
+    def _coverage_candidates(self, rows):
+        """Offer document IDs for another look. A match here never authorizes a total."""
+        docs = {row["billing"]["price_ref"]["id"] for row in rows}
+        for key in sorted(docs - self.covered):
+            record = self.ledger.records[key]
+            if record["kind"] not in ("text", "web") or record.get("truncated"):
+                continue
+            for match in _EXCLUSIVE.finditer(record["content"]):
+                probe = dict(record, quote=match[0], offset=match.start())
+                if self._covers(probe):
+                    yield key
+                    break
 
     def _context(self, cite, local_offset=0):
         if cite["kind"] == "image":
@@ -340,13 +455,32 @@ class _Plan:
         if charge["kind"] == "once":
             _require("stages" not in charge and "price" in charge and "basis" not in charge,
                      "invalid_input", path, "一次性费用只需价格及适用事件，不要填写阶段和周期。")
-            event = charge.get("event", self.horizon)
-            cite = self._ref(event, path + ".event")
-            _require(self.goal != "remaining_due" and _OPENING.search(cite["quote"]),
-                     "event_missing", path + ".event", "请引用本次开通事件或用户指定的首期情景。")
+            event = charge.get("event")
+            cite = self._ref(event, path + ".event") if event else None
+            _require(self.goal != "remaining_due", "event_missing", path + ".event",
+                     "请按明确的未付期数核算，不能另加开户时的费用。")
+            _require(self.event != "renewal", "event_not_applicable", path + ".event",
+                     "本次不适用首次开通费，请移除这一项并保留周期收费。")
             price = self._price(charge["price"], charge, path + ".price")
-            self._check_rate(price, noun, path + ".quantity", conditions=[*self.conditions, *charge.get("condition_refs", [])])
+            if self.event != "opening":
+                # Keep independently known recurring fees without silently
+                # interpreting the missing opening event as a zero-price item.
+                self.gaps.append("activation")
+                return
+            inferred = not (cite and cite["id"] == self.event_ref["id"]
+                            and _OPENING.search(cite["quote"]) and cite["quote"] in self.event_ref["quote"]
+                            and self.event_ref.get("offset", 0) <= cite.get("offset", 0))
+            if inferred:
+                # This private key cannot collide with a supplied ref name.
+                event = "$purchase"
+                self.cites[event] = self.event_ref
+            if "$restoration" in self.cites:
+                keys.append("$restoration")
+            self._check_rate(price, noun, path + ".quantity",
+                             conditions=[event, *self.conditions, *charge.get("condition_refs", [])])
             self._line(charge, charge["price"], price, [*keys, event], units, noun, None, None)
+            if inferred:
+                self.items[-1]["calculation"]["billing"]["event_inferred"] = True
             return
         stages = charge.get("stages")
         _require(charge["kind"] == "recurring" and stages and "price" not in charge and "event" not in charge,
@@ -381,6 +515,9 @@ class _Plan:
             start = stop
         if start < self.length:
             self.gaps.append("price")
+            interval = dict(start=start+1, end=self.length, unit=self.unit)
+            if interval not in self.missing_ranges:
+                self.missing_ranges.append(interval)
 
     def _record(self, text, evidence, expression, inputs, value, display, **details):
         line_id = f"{self.id}.K{len(self.items)+1}"
@@ -456,18 +593,37 @@ class _Plan:
         original = {k for k in price_docs if records[k].get("mode") != "correction"}
         # An unrelated document saying "no other fees" cannot complete this quote.
         self.complete = bool(original) and original <= self.covered
-        if self.gaps or self.goal != "first_period":
+        if self.goal == "remaining_due":
             return
-        for key in original | self.covered:
-            if records[key]["kind"] == "image":
+        for key in sorted(original | self.covered):
+            record = records[key]
+            # Only quoted image regions are available as readable text.
+            doc = (record["content"] if record["kind"] != "image" else
+                   "\n".join(cite["quote"] for cite in self.cites.values() if cite["id"] == key))
+            if not _ACTIVATION_FEE.search(doc):
                 continue
-            doc = records[key]["content"]
-            if (re.search(r"月费|每月|月租", doc)
-                    and re.search(r"开通费\s*(?:为|是|[:：])?\s*[1-9]", doc)):
-                _require("activation" in fields and bool(fields & {"monthly", "first"}),
-                         "missing_charge", "charges", "请分别核对本次月费和原文另列的开通费。")
+            setup_rates = [f for f in figures(doc) if f.field == "activation" and f.unit == "money" and not f.total]
+            activation = next((f for f in setup_rates if f.value > 0), None)
+            if not activation and (setup_rates or not _UNPRICED_SETUP.search(doc)):
+                continue
+            if self.event == "renewal":
+                self.extra_evidence.append(self.event_ref)
+                if activation and record["kind"] != "image" and not record.get("corrections"):
+                    clause = _clause(doc, activation.start)
+                    if len(clause) <= 600:
+                        self.extra_evidence.append(self.ledger.citation(dict(id=key, quote=clause)))
+            elif self.event != "opening":
+                self.gaps.append("activation")
+            elif not activation and "activation" not in fields:
+                self.gaps.append("price")
+            elif not self.gaps:
+                has_period = re.search(r"月费|每月|月租|年费|每年", doc)
+                _require("activation" in fields and (not has_period or any(r["billing"]["start"] for r in rows)),
+                         "missing_charge", "charges", "请分别核对本次周期费用和原文另列的开通费。")
 
     def finish(self):
+        _require(self.items or "activation" not in self.gaps, "event_missing", "charges",
+                 "无法确认是否新开通。请先计算其他已知项目，若无已知项目，请核对本次开通情况。")
         _require(self.items, "rate_missing", "charges", "请提供适用期间的价格。")
         rows = [item["calculation"] for item in self.items]
         self._check_coverage(rows)
@@ -483,6 +639,7 @@ class _Plan:
             expected += Decimal(facts["price_ref"]["value"]) * factors[price_key]
             refs.extend(r for r in item["evidence"] if r not in refs)
         refs.extend(r for r in self._evidence(self.scope) if r not in refs)
+        refs.extend(r for r in self.extra_evidence if r not in refs)
         expression = " + ".join(inputs)
         value = _checked(expression, inputs, dict.fromkeys(inputs, 1))
         _require(Decimal(value) == expected, "factor_mismatch", "charges", "项目金额相加与计费次数不符。")
@@ -513,8 +670,14 @@ class _Plan:
                             "role": item["calculation"]["billing"]["role"], "text": item["text"]}
                             for item in self.items], gaps=gaps,
                        next="请用 submit_answer 的 plan_id 引用此方案，不要重复提交金额。")
+        extra = {"missing_ranges": self.missing_ranges} if self.missing_ranges else {}
+        summary.update(extra)
+        if not gaps and not self.complete and self.id == "P1":
+            candidates = list(self._coverage_candidates(rows))
+            if candidates:
+                summary["check_coverage"] = candidates
         return dict(id=self.id, version=self.ledger.version, turn=self.ledger.turn, items=self.items,
-                    gaps=gaps, summary=summary)
+                    gaps=gaps, summary=summary, **extra)
 
 
 def build_plan(ledger, args, plan_id):

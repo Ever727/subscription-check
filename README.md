@@ -39,12 +39,16 @@ python -B app.py --billing
 
 展开“费用明细”里的“计算与依据”，可核对每段单价、计费次数、原话和更正来源。费用表和附加说明分开核验。未核实的解释不展示，合计依赖的明细缺一项就不会发布该合计。费用范围不完整时，留意“已知项目小计”和待核实事项。
 
+如果只知道前两个月每月 11 元，想使用三个月，助手可以先列出 22 元小计，再询问第三个月的价格。新开通费需要核对本次是否新开通。仅续订时排除只适用于首次开通的费用，身份不明时先核对已知月费。
+
 该模式仍需用真实模型和独立样本核对漏项、优惠资格和多轮更正，因此暂时按需启用。每轮仍限 6 次模型请求、240 秒，已知用量达到 120,000 tokens 或用量缺失时停发。选择“本机演练”或使用 `--demo` 时始终回放固定 Spotify 案例。若想免费查看费用示例，请运行下方的 `offline --case billing`，打开命令输出的 HTML 报告。
 
 要恢复默认计算方式，停止任务，按需保存会话，按 Ctrl+C 关闭服务，再用 `python -B app.py` 启动并刷新页面。已保存的明细和旧版公式仍可查看。详见[费用演示与回退](docs/v2-implementation.md#费用演示与回退)。
 
 ## 架构与验收
 
+- [V2.5 详细开发计划](docs/agent-v2.5-development-plan.md)列出 15 项工单、实施顺序、首个两轮演练、免费回归、真实对照和回退条件。
+- [V2.5 架构设计细则（评审稿）](docs/agent-v2.5-architecture.md)说明拟议的任务状态、证据更新与局部纠错，另附[接口与审查协议](docs/agent-v2.5-protocol.md)和[泛化验收设计](docs/acceptance/v2.5-generalization.md)。现行运行方式保持不变。
 - [V2 智能体架构设计](docs/agent-v2-architecture.md)与[现行接口、预算和验收说明](docs/v2-implementation.md)说明运行方式及检查机制。
 - [双案例运行器和回归说明](tests/acceptance/README.md)区分离线回放和另行批准的真实模型测试。[独立对照与用户试用表](docs/acceptance/v2-evaluation.md)用于记录人工结果。
 - [测试素材索引](docs/acceptance/README.md)收录模拟订阅、多轮追问、图片、文件与公开条款对照问题。
@@ -64,6 +68,7 @@ python -B app.py --billing
 | [model_profiles.py](model_profiles.py) 与 [model_api.py](model_api.py) | 本机模型配置、Responses 和 Chat Completions 请求适配、用量诊断与连接检查 |
 | [web_tools.py](web_tools.py) | 校验公开地址、读取单页、用已审核的查询获取候选链接。搜索不会自动打开结果 |
 | [agent/billing.py](agent/billing.py) | 按原文费率和用户期间生成结构化费用明细，核对每项计费次数和汇总依赖 |
+| [agent/plan_inputs.py](agent/plan_inputs.py) | 预检计费引文，补全唯一可核对的数字与单位，反馈引用错误 |
 | [calculator.py](calculator.py) | 用受限表达式和 Decimal 复算金额，返回引用的输入及可选系数 |
 | [conversations.py](conversations.py) | 显式读写 SQLite 快照，按版本拒绝过期写入，删除会话及附件 |
 | [analysis_jobs.py](analysis_jobs.py) | 后台任务容量限制、进度记录和协作取消 |

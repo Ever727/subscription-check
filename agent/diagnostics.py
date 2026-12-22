@@ -4,7 +4,7 @@ from time import monotonic
 from .tools import LABELS
 
 VERSION = 1
-CONTRACT = "v2.3"
+CONTRACT = "v2.4"
 NORMAL_STOPS = {"extension_refused", "approval_refused", "approval_timeout", "approval_unavailable",
                 "recipient_denied", "limit", "budget_exhausted", "batch_skipped", "transport_failed",
                 "no_candidates", "empty_document", "duplicate_action", "repeated_action", "repeated_query",

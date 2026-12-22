@@ -75,6 +75,7 @@ SCHEMAS = {
 
 
 GAP_FIELDS = tuple(QUESTIONS) + ("region", "channel", "terms", "price")
+BILLING_GAPS = GAP_FIELDS + ("activation",)
 PLAN_REF = obj({**REF["properties"], "value": STR, "currency": STR,
                 "unit": enum(["money", "months", "count", "periods", "years"])}, ["id", "quote"])
 STAGE = obj({"price": {**STR, "description": "本段单价的引用名。"},
@@ -84,22 +85,24 @@ CHARGE = obj({"kind": enum(["recurring", "once"]), "basis": enum(["month", "year
               "stages": array(STAGE), "price": STR, "event": STR, "quantity": STR,
               "condition_refs": array(STR), "label": STR}, ["kind"])
 PLAN_TOOL = (
-    "单独调用一次，提交同一范围内全部收费项。refs 是具名原文映射，数值带十进制字符串 value 和 unit，"
-    "首月、免费、适用条件等语义引文只给 id、quote。horizon 指向用户时长或首期原话的引用名。"
-    'recurring 用 basis 和 stages。示例 [{"price":"offer","duration_ref":"offer_term"},{"price":"base"}]。'
-    "只在条款限定时长时填 duration_ref，指向条款期限的引用名，禁止用 horizon 或价格。持续收费仅填 price。"
-    "once 用 price 和 event（开通等原话的引用名）。明确‘无其他费用’时用 coverage_refs 引原文。"
-    "全部引用名只在 refs 定义一次，禁止填公式、计费次数、推导数字或金额合计。",
+    "单独调用。即使后段缺价，也要先核算已知部分。纯费用任务用 output=fees_only 直接送审。"
+    "refs 为具名逐字引文，每项含 id、quote。数值与单位唯一时可省 value、unit。"
+    "horizon 引用户选的整个期间。recurring 用 basis 和 stages，单一持续价可简写为 price。"
+    '分段示例 [{"price":"offer","duration_ref":"term"},{"price":"base"}]。'
+    "duration_ref 只指向条款期限。缺后段价时保留有期限的已知段，gaps 填 price。"
+    "once 用 price 和 event，本次开通须另引用户或账户依据。是否新开通未知用 activation。"
+    "coverage_refs 仅引无其他费用等完整范围声明，单项免收用 condition_refs。所有引用名须定义，禁止传公式、次数或合计。",
     obj({"goal": enum(["first_period", "period_cost", "remaining_due", "scenario"]),
          "currency": STR, "horizon": STR, "refs": {"type": "object", "additionalProperties": PLAN_REF},
          "charges": array(CHARGE), "coverage_refs": array(STR), "condition_refs": array(STR),
-         "gaps": array(enum(GAP_FIELDS))}, ["goal", "currency", "horizon", "refs", "charges"]))
+         "output": {**enum(["fees_only", "draft"]), "description": "只核算费用选 fees_only。另有目标选 draft 后再提交。"},
+         "gaps": array(enum(BILLING_GAPS))}, ["goal", "currency", "horizon", "refs", "charges"]))
 PLAN_SUBMIT = (
     '仅问计费时只提交 {"plan_id":"工具返回的编号"}，明细、依据、更正由系统填写。'
     "另有非费用目标才填 claims。gaps 只填缺项编号。未调用计费工具时须提供 claims 和 gaps。"
     "核对两份规则须分别引用双方原文，冲突用 agreement_version 追问。",
     obj({"plan_id": STR, "claims": array(obj({"text": STR, "refs": array(REF)}, ["text", "refs"])),
-         "gaps": array(enum(GAP_FIELDS))}))
+         "gaps": array(enum(BILLING_GAPS))}))
 LEGACY_QUESTIONS = {question: name for name, question in QUESTIONS.items()}
 LEGACY_QUESTIONS["请确认购买渠道。"] = "provider"
 FINAL = {"ask_user", "submit_answer"}
@@ -290,10 +293,18 @@ class Tools:
 
     def _build_plan(self, args):
         from .billing import build_plan
+        from .plan_inputs import normalize_plan
         validate(args, PLAN_TOOL[1])
         if self.plan_attempts >= 2:
             raise Invalid("plan_limit", message="费用方案已修订过，请保留有依据的结论并收尾。")
-        return build_plan(self.ledger, args, "P2" if self.plan else "P1")
+        normalized, changes = normalize_plan(self.ledger, args)
+        plan = build_plan(self.ledger, normalized, "P2" if self.plan else "P1")
+        changes.extend("event" for item in plan["items"] if item["calculation"]["billing"].get("event_inferred"))
+        if changes:
+            plan["summary"]["normalized"] = changes
+        if args.get("output") == "fees_only":
+            plan["summary"]["next"] = "费用表与待核实事项将直接送审。"
+        return plan
 
     def plan_feedback(self, observation):
         """A bad envelope never writes a plan or consumes a business revision."""

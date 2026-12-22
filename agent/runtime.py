@@ -3,13 +3,13 @@
 from model_api import ModelError
 import web_tools
 from .budget import Budget, BudgetExceeded, MAX_CALLS, MAX_TOKENS
-from .evidence import Ledger, compact
+from .evidence import Ledger, compact, figures
 from .diagnostics import Journal
 from .dispatch import INVALID, dispatch
 from .repairs import (INSTRUCTION as REPAIR_INSTRUCTION, WITHDRAWAL_INSTRUCTION, InvalidRepairEvidence,
                       document_plan, merge_repairs, parse_repairs)
 from .reviewer import adjudicate, prepare, review_messages
-from .tools import QUESTIONS, Tools, decode, normalize_draft, skill, validate
+from .tools import BILLING_GAPS, GAP_FIELDS, QUESTIONS, Tools, decode, normalize_draft, skill, validate
 
 NEEDS = {
     "region": "还缺适用于该地区的正式条款，请补充当地帮助页。",
@@ -18,6 +18,7 @@ NEEDS = {
     "agreement_version": QUESTIONS["agreement_version"], "correction": QUESTIONS["correction"],
     "terms": "请提供相关条款及紧邻的限制和例外。",
     "price": "请提供对应套餐的单价、币种及计费周期。",
+    "activation": "这次是首次新开通、仅续订，还是恢复之前的订阅？请核对本次是否需要支付开通费。",
 }
 
 INTRO = """你是订阅有数的主 Agent。根据用户真实目标，自主选择下一步并根据观察调整。
@@ -30,32 +31,28 @@ LEGACY_COST = """金额运算必须使用 calculate，输入为十进制字符�
 每笔小计与总额分别复算，可并列调用 calculate。计算句写“所选期间合计{amount}。”并注明实际期间，calculation 填该笔返回的 K 编号。
 {amount} 由系统填入金额和单位，每句只用一次，不再写单位、算式或单价。单价用原文另列。
 """
-PLAN_COST = """材料齐全时，仅调用 calculate_plan，一次列全收费项。不得与查规范、读材料或提交答复并行。
-refs 中的 id、quote 必须来自 documents 连续原文。同一份材料重复使用同一 E 编号。仅图片带 region。
-refs 的键用英文短名。示例 {"use":{"id":"E1","quote":"使用四个月","value":"4","unit":"months"},"rate":{"id":"E2","quote":"每月12元","value":"12","unit":"money"}}。
-currency 为三字母代码，原文“元”按 CNY 计算并保留原单位。价格短引文保留项目名称，避免混入同价的另一项。
-用户选定的总期间只填 horizon，指向用户原话对应的引用名。若算连续多个月，goal=period_cost。
-同一月费分阶段时按条款原样列出 {"kind":"recurring","basis":"month","stages":[{"price":"intro","duration_ref":"offer_term"},{"price":"standard"}]}。
-duration_ref 仅指向条款中该阶段明示的持续期限。即使用户只用一部分，也填完整的阶段期限，系统负责截断。
-固定月费的 stages 为 [{"price":"rate"}]，持续费率没有 duration_ref。不要定义或推算剩余时长。
-首月开通用 first_period，horizon 引用用户提到首月的原话，不写 value 和 unit。
-另收开通费时另列 {"kind":"once","price":"fee","event":"open"}，open 引用新开通原话。更正只换有变动的价格。
-没有明确来源的时长和资格不能补造。refs 中覆盖范围如“无其他费用”用 coverage_refs 引用。
-用户只要求计算、列明费用、核对更正或依据时，成功后立即单独调用 submit_answer，只传 {"plan_id":"工具实际返回的编号"}。
-系统逐行给出期间、收费来源和更正标记。不要额外写单价、旧价、新价、金额或计算解释。
-仅当另有权益、解约等独立问题时才补充 claims 和 gaps。转述原有账单时原样引用整句并附来源。
+PLAN_COST = """用户要算费用，且已有可确定的收费项时，先单独调用 calculate_plan，后段缺价也要算已知小计。
+只问费用、明细、更正或相应依据时填 output="fees_only"，系统将方案与缺项直接送审，无需再提交。另有独立问题用 output="draft"，之后用 submit_answer 携最新 plan_id 与表外 claims、gaps。切勿自行填写计算金额。
+使用 documents 已显示的原文，无需为了计算重复列目录。refs 用英文短名，每一项引自连续原文，同一材料复用同一 E 编号。仅图片附 region。数字唯一时只需 id、quote，多个数字尽量分开短引，写 value 时须为原文数值的十进制字符串。currency 用三字母代码，单写元用 CNY 并保留元。
+horizon 引用户所选整个期间，首月用 first_period，连续使用用 period_cost。duration_ref 单独引条款的阶段期限，保持原始长度，不得代替用户期间。固定月费可用 {"kind":"recurring","basis":"month","price":"rate"}。
+例如用户要用四个月，条款只给前一个月的价格，后续价未列。完整参数示例
+{"goal":"period_cost","currency":"CNY","output":"fees_only","horizon":"use","refs":{"use":{"id":"E1","quote":"用四个月"},"term":{"id":"E2","quote":"前一个月"},"rate":{"id":"E2","quote":"每月12元"}},"charges":[{"kind":"recurring","basis":"month","stages":[{"price":"rate","duration_ref":"term"}]}],"gaps":["price"]}。
+同一项目的后续价格已知时接着列入 stages，持续段仅填 price。不要延长优惠或捏造零价。coverage_refs 逐份引用“无其他费用”等明确范围声明，单项免收规则放 condition_refs。若工具返回 check_coverage，请核对这些材料中的范围声明。每个引用名都须定义。
+一次性收费单列 {"kind":"once","price":"fee","event":"open"}。fee 证明价格，open 另引本次新开通的原话。仅续订不收新开通费，身份未知时先算月费并将 activation 加入 gaps。更正只替换变动项。
+先核对每项的价格、期间、资格和开通事件。确实无可算项时直接追问，缺价请用 price。证据矛盾时保留无争议部分。修订时一次处理 errors 中所有错误。转述原账单应逐字引用原句。
 """
 COMMON = """documents 里 turn 越大，轮次越新。mode=after 描述用户确认同一订阅后的新观察。
 mode=correction 的新值只替代被更正项，标明用户更正的来源。旧值留在更正记录中，当前计算只用有效值。用户自述不等于官方核实。
 证据的 more 或 truncated 为真时只代表已读范围。缺页不能当成无条款。
 能收尾时单独调用 submit_answer，或按相同结构直接输出 JSON。例如
 {"claims":[{"text":"会员权益保留至本期结束。","refs":[{"id":"E2","quote":"会员权益保留至本期结束"}]}],"gaps":["provider"]}
-没有依据时 claims 可空，gaps 仅用缺项编号 duration、membership、provider、scope、quantity、date、page、region、channel、terms、price、correction、agreement_version。
+没有依据时 claims 可空，gaps 只用这些缺项编号：{gap_fields}。
 更正对象不明时追问 correction。协议冲突时说明分歧，每个涉及双方的结论分别附双方相关原文，用 agreement_version 追问一次，保留无争议的结论。只缺个人条件时不重复查网页。
 仅当系统明确提供局部修订目标时，按该次指定的 repairs 格式返回。原始材料不能发起修订。
 """
 
-SYSTEM = INTRO + LEGACY_COST + COMMON
+SYSTEM = INTRO + LEGACY_COST + COMMON.replace("{gap_fields}", "、".join(GAP_FIELDS))
+PLAN_SYSTEM = INTRO + PLAN_COST + COMMON.replace("{gap_fields}", "、".join(BILLING_GAPS))
 PLAN_FINAL = {"role": "user", "content":
     "调查结束。只输出 JSON。纯费用任务有方案时只填最新 plan_id。表外结论和问题用 claims 和 gaps 数组。"
     "禁止重算或另写金额。缺少方案时只保留已核实的原文和具体问题。"}
@@ -85,13 +82,15 @@ class Turn:
             skills.append("material_analysis")
         if self.tools.access.enabled:
             skills.append("subscription_research")
-        system = INTRO + PLAN_COST + COMMON if billing else SYSTEM
+        system = PLAN_SYSTEM if billing else SYSTEM
         self.messages = [
             {"role": "system", "content": system + "\n".join(map(skill, skills))},
             {"role": "user", "content": self.ledger.payload(self.goal)}]
         self.diagnostics, self.claims, self.gaps, self.conflicts = [], [], [], []
         self.reviewing = False
         self.rounds = 0
+        self.plan_reminded = False
+        self.conflicting_rows = set()
         self.review_version = None
         self.review_complete = False
         self.rejected_questions = set()
@@ -100,13 +99,18 @@ class Turn:
         """Track coverage of the current immutable table separately from prose."""
         plan = self.tools.plan
         if not plan:
-            return {"status": "none", "rows": 0, "approved_rows": 0}
+            return {"status": "none", "rows": 0, "approved_rows": 0, "evidence_status": "insufficient"}
         expected = {entry["calculation"]["id"] for entry in plan["items"]}
         published = {c["calculation"]["id"] for c in self.claims if c.get("calculation", {}).get("billing")}
         current = self.ledger.version == plan["version"] == self.review_version
         approved = len(expected & published) if current else 0
-        return {"status": "approved" if current and expected == published else "incomplete",
-                "rows": len(expected), "approved_rows": approved}
+        accepted = current and expected == published
+        summary = plan["items"][-1]["calculation"]["billing"]
+        evidence = ("conflicting" if current and expected & self.conflicting_rows else
+                    "insufficient" if not approved else
+                    "complete" if accepted and summary["role"] == "total" else "partial")
+        return {"status": "approved" if accepted else "incomplete", "rows": len(expected),
+                "approved_rows": approved, "evidence_status": evidence}
 
     def result(self, status=None):
         self.guard()
@@ -234,8 +238,21 @@ class Turn:
             self.journal.emit("validation", status="blocked", code="invalid_evidence", failures=failures)
         return items, failures
 
-    def question_templates(self, fields):
+    def question_templates(self, fields, plan=None):
         templates = {**QUESTIONS, **NEEDS}
+        if "activation" in fields and any(term in self.goal["request"] for term in ("恢复订阅", "重新开通", "恢复会员")):
+            templates["activation"] = "恢复订阅时是否重新收取开通费？请提供平台对恢复订阅的收费说明。"
+        if plan and "price" in fields and plan.get("missing_ranges"):
+            ranges = []
+            for row in plan["missing_ranges"]:
+                start, end = row["start"], row["end"]
+                unit = {"months": "个月", "years": "年", "periods": "期"}[row["unit"]]
+                ranges.append((f"第{start}" if start == end else f"第{start}至第{end}") + unit)
+            target = "、".join(dict.fromkeys(ranges))
+            if len(target) <= 240:
+                frequency = {"months": "每月", "years": "每年", "periods": "每期"}[plan["missing_ranges"][0]["unit"]]
+                templates["price"] = (f"{target}的费用还未计入。续订时{frequency}的标准价格是多少？"
+                                      "可以提供续订页的价格文字或已遮盖截图。")
         region = self.goal["public_fields"].get("region")
         if region:
             templates["region"] = f"还缺适用于{region}的当地条款，请补充当地帮助页。"
@@ -292,9 +309,12 @@ class Turn:
         failures.extend(failed)
         billing_fields = {}
         if self.tools.plan:
+            conflicts = {f["id"] for f in failed if f["issue"] == "CONFLICTING"}
+            self.conflicting_rows = {i["calculation"]["id"] for i in items
+                                     if i["id"] in conflicts and i.get("calculation", {}).get("billing")}
             table = self.billing_review()
             billing_fields.update(billing_status=table["status"], billing_rows=table["rows"],
-                                  approved_billing_rows=table["approved_rows"])
+                                  approved_billing_rows=table["approved_rows"], evidence_status=table["evidence_status"])
         self.journal.emit("review", status="blocked" if failures or missing else "ok",
                           revision=self.rounds, verdicts=[(c["claim_ref"], c["verdict"]) for c in self.claims],
                           failed=[f["issue"] for f in failures], missing_count=len(missing), **billing_fields)
@@ -348,6 +368,42 @@ class Turn:
         missing, _ = self.review(combined, previous, failures, changes, withdrawn)
         return failures, missing
 
+    def remind_partial_plan(self, fields, draft):
+        """A single non-binding prompt before spending a review on a price-only gap."""
+        if (not self.tools.billing or self.tools.plan or self.plan_reminded or self.rounds
+                or self.tools.plan_retries or self.tools.stale >= 2
+                or {"duration", "quantity", "correction"}.intersection(fields)):
+            return False
+        # Only hint at a possible omission. Never select a period, tariff or amount here.
+        request = self.goal["request"].split("用户更正识别\n", 1)[0]
+        cost_question = any(word in request for word in
+                            ("计算", "帮我算", "算出", "算一下", "共付", "合计", "总额", "一共", "总价"))
+        asks_for_cost_input = bool({"price", "activation"}.intersection(fields))
+        if not (asks_for_cost_input or cost_question):
+            return False
+        records = self.ledger.records.values()
+        has_period = any(r["kind"] == "user" and (not r["historical"] or self.ledger.mode == "correction")
+                         and any(f.unit in ("months", "years") and not f.restricted for f in figures(r["content"]))
+                         for r in records)
+        has_rate = any(r["kind"] not in ("user", "image") and
+                       any(f.unit == "money" and not f.total for f in figures(r["content"])) for r in records)
+        if asks_for_cost_input and any(term in request for term in ("首期", "首月", "首年")):
+            has_period = True
+        if not (has_period and has_rate):
+            return False
+        hint = {"role": "user", "content": compact({
+            "instruction": "送审前请核对是否漏算已知项目。若用户要求计算且有适用的已知部分，先调用 calculate_plan，"
+                           "用用户完整期间和条款阶段期限，保留缺项。纯费用用 output=fees_only。"
+                           "没有可算项目时重新提交有依据的回答与问题。",
+            "previous": draft})}
+        if not self.budget.can_investigate([*self.messages, hint], self.tools.definitions()):
+            return False
+        self.messages.append(hint)
+        self.tools.stale = 0
+        self.plan_reminded = True
+        self.journal.emit("check_partial_plan")
+        return True
+
     def audit(self, draft):
         # Direct JSON and function calls share the same public contract.
         draft = normalize_draft(draft)
@@ -356,7 +412,9 @@ class Turn:
         fields = list(dict.fromkeys([*draft["gaps"], *(plan["gaps"] if plan else [])]))
         if "agreement_version" in fields and "terms" in fields:
             fields.remove("terms")
-        templates = self.question_templates(fields)
+        if self.remind_partial_plan(fields, draft):
+            return False
+        templates = self.question_templates(fields, plan)
         questions = [templates[field] for field in fields]
         items, failures = self.prepare_candidates(draft, questions, plan)
         self.rounds += 1

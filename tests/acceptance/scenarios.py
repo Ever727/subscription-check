@@ -88,7 +88,7 @@ def calculations(claims):
                 # Report only reviewed, published rows, never the pending plan or the raw user context.
                 fields = ("plan_id", "line_id", "role", "label", "period", "quantity", "unit_price",
                           "depends_on", "condition", "derivation", "start", "end", "cycles", "units", "factors",
-                          "price_key")
+                          "price_key", "event_inferred")
                 record["billing"] = {k: trace["billing"][k] for k in fields if k in trace["billing"]}
                 if "price_ref" in trace["billing"]:
                     record["billing"]["price_ref"] = {k: v for k, v in trace["billing"]["price_ref"].items()

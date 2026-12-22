@@ -104,7 +104,7 @@ class PlanRuntime(unittest.TestCase):
 
     def test_redundant_sourced_rates_are_not_unverified_new_amounts(self):
         args = samples.proposal("C6")
-        args["refs"]["use"] = {"id": "E1", "quote": "我准备连续使用6个月"}
+        args["refs"]["use"] = {"id": "E1", "quote": "我准备连续使用6个月", "value": "5", "unit": "months"}
         duplicate = submit(claim("起始阶段持续3个月。", "起始阶段持续3个月", "E2"),
                            claim("起始阶段每月9元。", "每月9元", "E2"),
                            claim("起始阶段之后每月25元。", "之后每月25元", "E2"),

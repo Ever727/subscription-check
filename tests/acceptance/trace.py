@@ -145,24 +145,42 @@ class Recorder:
         """Diagnostic projection only. A new plan may not inherit an earlier approval."""
         plans = 0
         status, count, approved = "no_plan", 0, 0
-        omitted = []
+        omitted, adjustments = [], []
+        first_plan_ok = None
+        evidence_status = "insufficient"
+        auto_reviews = reminders = coverage_checks = 0
         for row in self.rows:
             if row["kind"] != "event":
                 continue
             event = row["data"]
             stage = event.get("stage")
+            if stage == "plan_normalized":
+                adjustments.extend(event["adjustments"])
+            if stage == "plan_to_review":
+                auto_reviews += 1
+            if stage == "check_partial_plan":
+                reminders += 1
+            if stage == "check_coverage":
+                coverage_checks += 1
+            if (stage == "finish" and event.get("tool") == "calculate_plan"
+                    and first_plan_ok is None):
+                first_plan_ok = event["status"] == "ok"
             if (stage == "finish" and event.get("tool") == "calculate_plan"
                     and event["status"] == "ok"):
                 plans += 1
                 status, approved = "not_reviewed", 0
+                evidence_status = "insufficient"
                 count = len(event.get("observation", {}).get("rows", ()))
             if stage == "review" and plans and event.get("billing_status") in ("approved", "incomplete"):
                 status = event["billing_status"]
+                evidence_status = event.get("evidence_status", "unrecorded")
                 count, approved = event["billing_rows"], event["approved_billing_rows"]
             if (stage == "omitted_explanation" and event.get("code") == "plan_required"
                     and re.fullmatch(r"C[1-9][0-9]*", event.get("claim_id", ""))):
                 omitted.append({"id": event["claim_id"], "code": event["code"]})
         return {"plans": plans, "review_calls": sum(s["stage"] == "review" for s in usage["stages"]),
+                "first_plan_ok": first_plan_ok, "normalized": adjustments, "direct_reviews": auto_reviews,
+                "partial_reminders": reminders, "coverage_checks": coverage_checks, "evidence_status": evidence_status,
                 "status": status, "rows": count, "approved_rows": approved, "omitted_explanations": omitted}
 
     def repair_cost(self, usage):
@@ -390,7 +408,7 @@ def replay(path, root, *, rescore=False):
     planned = validate_cases(plan["cases"])
     billing = planned == scenarios.BILLING
     source_contract = plan.get("contract_version")
-    if source_contract not in (CONTRACT, "v2.2") and (source_contract != "v2.1" or billing):
+    if source_contract not in (CONTRACT, "v2.3", "v2.2") and (source_contract != "v2.1" or billing):
         raise TraceError("incompatible_contract")
     if billing and plan.get("limits_per_batch") != scenarios.batch_limits(planned):
         raise TraceError("incompatible_budget")

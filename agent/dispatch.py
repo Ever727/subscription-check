@@ -20,6 +20,8 @@ def _failure(error):
         result["next"] = "use_evidence"
     if getattr(error, "path", None):
         result["path"] = error.path
+    if isinstance(error, EvidenceError) and getattr(error, "errors", None):
+        result["errors"] = error.errors
     if isinstance(error, Invalid) and error.allowed:
         result["allowed"] = error.allowed
     return result
@@ -142,6 +144,27 @@ def dispatch(turn, msg):
                     if name == "calculate_plan":
                         # Never retain an approved line after replacing the underlying plan.
                         turn.claims = [c for c in turn.claims if not c.get("calculation", {}).get("billing")]
+                        if obs.get("normalized"):
+                            journal.emit("plan_normalized", adjustments=obs["normalized"])
+                        direct = args.get("output") == "fees_only"
+                        if obs.get("check_coverage"):
+                            # Preserve the original subtotal until a separately sourced replacement is accepted.
+                            suggestion = {
+                                **obs,
+                                "next": "当前仅支持小计。请核对 check_coverage 列出的原件。单项减免只说明该项的适用性。"
+                                        "如有适用的完整范围声明，请逐字绑定 coverage_refs 后重提一次方案。"
+                                        "否则用当前 plan_id 送审，不得擅自补全。",
+                            }
+                            history = [*turn.messages, {"role": "tool", "tool_call_id": call["id"],
+                                                        "content": compact(suggestion)}]
+                            if budget.can_investigate(history, tools.definitions()):
+                                obs = suggestion
+                                direct = False
+                                journal.emit("check_coverage")
+                        if direct:
+                            # Same version check and full independent audit as an explicit submit_answer.
+                            terminal = ({"plan_id": obs["plan_id"]}, None)
+                            journal.emit("plan_to_review")
                     if previous != turn.ledger.version:
                         journal.emit("evidence", ledger_before=previous)
                         if turn.review_version is not None:

@@ -183,19 +183,27 @@ def _billing_report(case):
     checks = case["checks"]
     labels = {"cost_plan": "计费方案", "cost_sources": "原件与更正", "cost_cycles": "项目和区间",
               "cost_totals": "明细与合计", "cost_dependencies": "汇总依赖", "cost_display": "发布金额和条件",
-              "reviewed": "整轮独立审查"}
+              "reviewed": "整轮独立审查", "no_external_web": "无外部网页请求", "published": "展示与批准内容一致"}
     parts = ["<h3>费用核对</h3>"]
     if audit := case.get("billing_review"):
         counts = (f"当前方案获准 {audit['approved_rows']} / {audit['rows']} 行（含汇总）。"
                   if audit["rows"] else "")
         parts.append(f"<p>成功生成方案 {audit['plans']} 次，独立审查调用 {audit['review_calls']} 次。"
                      f"{_BILLING_STATES[audit['status']]}。{counts}</p>")
+        if "first_plan_ok" in audit:
+            first = {True: "通过", False: "未通过", None: "未提交"}[audit["first_plan_ok"]]
+            state = {"complete": "完整", "partial": "已核实部分", "conflicting": "冲突",
+                     "insufficient": "不足"}.get(audit["evidence_status"], "未记录")
+            parts.append(f"<p>计费首次提交{first}，按原文补全或转换 {len(audit['normalized'])} 项，"
+                         f"直接送审 {audit['direct_reviews']} 次，提醒先算已知部分 {audit['partial_reminders']} 次。"
+                         f"提示复核收费范围 {audit.get('coverage_checks', 0)} 次。计费依据{state}。</p>")
         omitted = audit["omitted_explanations"]
         if omitted:
             labels_omitted = "、".join(escape(item["id"]) for item in omitted)
             parts.append(f"<p>拦截附加说明 {len(omitted)} 条（{labels_omitted}）。这些金额说明未进入发布内容。</p>")
     parts.append("<ul>")
-    for key, label in labels.items():
+    for key in checks:
+        label = escape(labels.get(key, key))
         parts.append(f"<li>{label} · {'通过' if checks.get(key) is True else '未通过'}</li>")
     parts.append("</ul>")
     lines = [x for x in case["calculations"] if x.get("billing")]

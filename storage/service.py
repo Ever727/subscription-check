@@ -78,7 +78,7 @@ def _select_client(demo, key):
 
 
 class Service:
-    def __init__(self, data_dir, *, demo_only=False, key="", clock=time.monotonic, runner=None):
+    def __init__(self, data_dir, *, demo_only=False, key="", clock=time.monotonic, runner=None, billing=False):
         self.clock = clock
         self.history = ConversationStore(data_dir / "conversations.sqlite3")
         self.ready = False
@@ -87,6 +87,7 @@ class Service:
         self.previews = PreviewStore(clock=clock)
         self.sessions = {}
         self.demo_only = demo_only
+        self.billing = billing
         self.key = "" if demo_only else key
         self.runner = runner
         self.key_version = 0
@@ -99,6 +100,7 @@ class Service:
 
     def config(self):
         return {"demo_only": self.demo_only, "has_key": bool(self.key), "model": deepseek.MODEL,
+                "billing": self.billing,
                 "recipient": deepseek.BASE_URL + "/chat/completions", "budget": dict(BUDGET)}
 
     def set_key(self, key):
@@ -219,6 +221,7 @@ class Service:
                      "model": "本机演练" if demo else model["model"],
                      "recipient": "本机模拟，不外发" if demo else model["recipient"],
                      "search_recipient": SEARCH_URL if scope["web"] and not demo else "",
+                     "billing": self.billing and not demo,
                      "budget": model["budget"], "history": history, "materials": materials}
             grant = self.previews.issue(identifier, session["revision"], self.key_version, draft)
             return deepcopy({**draft, **grant})
@@ -239,6 +242,8 @@ class Service:
                 raise ValueError("请先预览更改后的材料和授权。")
             draft = self.previews.consume(identifier, revision, self.key_version, data["preview_id"],
                                           consent=data["consent"])
+            if draft["billing"] != (self.billing and not draft["demo"]):
+                raise ValueError("费用计算方式已变更，请重新预览。")
             version = self.key_version
             client = _select_client(draft["demo"], self.key)
             runner = self.runner
@@ -251,7 +256,7 @@ class Service:
                     with self.lock:
                         control.guard()
                         self.reap()
-                        if ((not draft["demo"] and version != self.key_version) or
+                        if ((not draft["demo"] and (version != self.key_version or draft["billing"] != self.billing)) or
                                 self.sessions.get(identifier, (None,))[0] is not session or
                                 session["saved"] and self.history.revision(identifier) != revision):
                             raise Cancelled()
@@ -279,6 +284,8 @@ class Service:
 
                 guard()
                 inputs = {k: deepcopy(draft[k]) for k in ("message", "mode", "scope", "materials", "history")}
+                if draft["billing"]:
+                    inputs["billing"] = True
                 result = runner(client=client, progress=control.progress, guard=guard, approve=approve, **inputs)
                 return control.commit(commit)
 

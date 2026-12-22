@@ -167,9 +167,10 @@ def main():
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--data-dir", type=Path, default=ROOT / "private-data")
     parser.add_argument("--demo", action="store_true", help="仅本地演练，禁用真实模型和联网")
+    parser.add_argument("--billing", action="store_true", help="真实分析使用结构化计费方案（试验）")
     args = parser.parse_args()
     key = "" if args.demo else os.environ.get("SUBSCRIPTION_MODEL_DEEPSEEK", "")
-    service = Service(args.data_dir, demo_only=args.demo, key=key)
+    service = Service(args.data_dir, demo_only=args.demo, key=key, billing=args.billing)
     with LocalServer(service, args.port) as server:
         print(f"订阅有数 V2 · http://127.0.0.1:{server.server_port}/", flush=True)
         try:

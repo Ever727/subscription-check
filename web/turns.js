@@ -32,16 +32,109 @@ function openCitation(ref, turn, turns) {
   return detail(ref.label,...rows);
 }
 
-function calculation(c) {
-  const displayUnit = c.display_unit || (c.currency_verified === false ? "元" : c.currency);
-  const d = group("查看计算 · " + c.value + " " + displayUnit);
-  d.append(el("p",c.expression + " = " + c.value,"copy"));
-  for (const [name,item] of Object.entries(c.inputs)) {
-    const unit = {money:displayUnit,count:"个",months:"个月"}[item.unit] || "";
-    d.append(el("p",name + " = " + item.value + " " + unit));
+function citations(claim, turn, turns) {
+  const refs = el("div");
+  for (const [i,ref] of claim.evidence.entries()) {
+    const b = action("依据 " + (i+1) + " · " + ref.label,()=>openCitation(ref,turn,turns),"cite");
+    b.prepend(icon("book"));
+    refs.append(b);
   }
-  for (const assumption of c.assumptions) d.append(el("small","假设 · " + assumption));
-  return d;
+  return refs;
+}
+
+function displayUnit(c) {
+  return c.display_unit || (c.currency_verified === false ? "元" : c.currency);
+}
+
+function appendFormula(target,c) {
+  target.append(el("p",c.expression + " = " + c.value,"copy"));
+  for (const [name,item] of Object.entries(c.inputs)) {
+    const unit = {money:displayUnit(c),count:"个",months:"个月",years:"年",periods:"期"}[item.unit] || "";
+    target.append(el("p",name + " = " + item.value + " " + unit));
+  }
+  for (const assumption of c.assumptions) target.append(el("small","假设 · " + assumption));
+}
+
+// Reconstruct tables from this turn's published rows only. Even a saved total
+// needs its complete set of approved line IDs; never add up the visible rows.
+export function billingPlans(claims) {
+  const plans = new Map();
+  for (const claim of claims) {
+    const b = claim.calculation?.billing;
+    if (!b || b.version !== 1 || !b.plan_id || !b.line_id ||
+        !["SUPPORTED","CONDITIONAL"].includes(claim.verdict)) continue;
+    if (!plans.has(b.plan_id)) plans.set(b.plan_id,[]);
+    plans.get(b.plan_id).push(claim);
+  }
+  for (const [plan,rows] of plans) {
+    const lines = rows.filter(c=>c.calculation.billing.role === "line");
+    const byId = new Map(lines.map(c=>[c.calculation.billing.line_id,c]));
+    const summaries = rows.filter(c=>["subtotal","total"].includes(c.calculation.billing.role));
+    const deps = summaries[0]?.calculation.billing.depends_on;
+    const complete = byId.size > 0 && byId.size === lines.length && summaries.length === 1 &&
+      Array.isArray(deps) && deps.length === byId.size && new Set(deps).size === byId.size &&
+      deps.every(id=>byId.has(id)) && !byId.has(summaries[0].calculation.billing.line_id) &&
+      (lines.every(c=>c.verdict === "SUPPORTED") ||
+        (summaries[0].verdict === "CONDITIONAL" && summaries[0].calculation.billing.condition));
+    if (complete) byId.set(summaries[0].calculation.billing.line_id,summaries[0]);
+    if (lines.length) plans.set(plan,Array.from(byId.values()));
+    else plans.delete(plan);
+  }
+  return plans;
+}
+
+function billingTable(rows, turn, turns, prefix) {
+  const table = el("table","","billing");
+  table.append(el("caption","费用明细"));
+  const header = table.createTHead().insertRow();
+  for (const title of ["费用项目","单价","计费数量","金额"]) {
+    const th = el("th",title);
+    th.scope = "col";
+    header.append(th);
+  }
+  for (const [i,claim] of rows.entries()) {
+    const c = claim.calculation, b = c.billing;
+    const body = table.createTBody(), row = body.insertRow();
+    const name = el("th",b.label);
+    name.scope = "row";
+    if (b.period && b.period !== b.label) name.append(el("small",b.period));
+    row.append(name);
+    if (b.role === "line") row.append(el("td",b.unit_price),el("td",b.quantity));
+    else {
+      name.colSpan = 3;
+      body.className = "billing-sum";
+    }
+    const amount = row.insertCell();
+    amount.className = "billing-amount";
+    amount.append(el("strong",c.value + " " + displayUnit(c)));
+    if (claim.verdict === "CONDITIONAL" || b.condition) {
+      const condition = body.insertRow().insertCell();
+      condition.className = "billing-condition";
+      condition.colSpan = 4;
+      if (claim.verdict === "CONDITIONAL") condition.append(el("span","有条件","badge")," ");
+      condition.append(b.condition || claim.text);
+    }
+    const info = body.insertRow();
+    info.hidden = true;
+    info.id = prefix+"-"+i;
+    const toggle = action("计算与依据",()=>{
+      info.hidden = !info.hidden;
+      toggle.setAttribute("aria-expanded",String(!info.hidden));
+    },"billing-toggle");
+    toggle.setAttribute("aria-controls",info.id);
+    toggle.setAttribute("aria-expanded","false");
+    toggle.setAttribute("aria-label",[b.label,b.period].filter(Boolean).join(" ")+"的计算与依据");
+    toggle.append(icon("down"));
+    amount.append(toggle);
+    const details = info.insertCell();
+    details.colSpan = 4;
+    details.className = "billing-details";
+    details.append(el("p",claim.text));
+    if (b.derivation) details.append(el("p",b.derivation));
+    appendFormula(details,c);
+    details.append(citations(claim,turn,turns));
+  }
+  return table;
 }
 
 export function renderTurns(turns) {
@@ -57,18 +150,25 @@ export function renderTurns(turns) {
     heading.append(logo, "订阅有数", el("span",turn.demo ? "本机演练 · 模拟数据" :
       result.status === "legacy" ? "旧版记录 · 只读" : turn.model,"badge"));
     article.append(question,heading);
+    const plans = billingPlans(result.claims);
     for (const claim of result.claims) {
+      if (claim.calculation?.billing !== undefined) {
+        const id = claim.calculation.billing?.plan_id;
+        if (plans.has(id)) {
+          article.append(billingTable(plans.get(id), turn, turns, "bill-"+turn.number+"-"+plans.size));
+          plans.delete(id);
+        }
+        continue;
+      }
       const p = el("div","","answer");
       if (claim.verdict === "CONDITIONAL") p.append(el("span","有条件","badge")," ");
-      p.append(claim.text);
-      const refs = el("div");
-      for (const [i,ref] of claim.evidence.entries()) {
-        const b = action("依据 " + (i+1) + " · " + ref.label,()=>openCitation(ref,turn,turns),"cite");
-        b.prepend(icon("book"));
-        refs.append(b);
+      p.append(claim.text,citations(claim,turn,turns));
+      if (claim.calculation) {
+        const c = claim.calculation;
+        const d = group("查看计算 · " + c.value + " " + displayUnit(c));
+        appendFormula(d,c);
+        p.append(d);
       }
-      p.append(refs);
-      if (claim.calculation) p.append(calculation(claim.calculation));
       article.append(p);
     }
     if (result.status === "legacy") article.append(el("div",result.answer,"answer"));

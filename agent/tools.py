@@ -12,7 +12,7 @@ LABELS = {
     "consult_skill": "加载判断规范", "search_web": "查找公开资料", "read_webpage": "核对网页正文",
     "list_evidence": "查看证据目录", "read_evidence": "回看原文", "read_document": "读取文档",
     "inspect_image": "核对图片区域", "calculate": "复算金额", "ask_user": "整理待核实事项",
-    "submit_answer": "整理候选结论",
+    "submit_answer": "整理候选结论", "calculate_plan": "核对费用明细和期间",
 }
 
 
@@ -75,6 +75,31 @@ SCHEMAS = {
 
 
 GAP_FIELDS = tuple(QUESTIONS) + ("region", "channel", "terms", "price")
+PLAN_REF = obj({**REF["properties"], "value": STR, "currency": STR,
+                "unit": enum(["money", "months", "count", "periods", "years"])}, ["id", "quote"])
+STAGE = obj({"price": {**STR, "description": "本段单价的引用名。"},
+             "duration_ref": {**STR, "description": "仅限条款明确规定的本段固定期限。持续费率省略此字段。"},
+             "condition_refs": array(STR)}, ["price"])
+CHARGE = obj({"kind": enum(["recurring", "once"]), "basis": enum(["month", "year"]),
+              "stages": array(STAGE), "price": STR, "event": STR, "quantity": STR,
+              "condition_refs": array(STR), "label": STR}, ["kind"])
+PLAN_TOOL = (
+    "单独调用一次，提交同一范围内全部收费项。refs 是具名原文映射，数值带十进制字符串 value 和 unit，"
+    "首月、免费、适用条件等语义引文只给 id、quote。horizon 指向用户时长或首期原话的引用名。"
+    'recurring 用 basis 和 stages。示例 [{"price":"offer","duration_ref":"offer_term"},{"price":"base"}]。'
+    "只在条款限定时长时填 duration_ref，指向条款期限的引用名，禁止用 horizon 或价格。持续收费仅填 price。"
+    "once 用 price 和 event（开通等原话的引用名）。明确‘无其他费用’时用 coverage_refs 引原文。"
+    "全部引用名只在 refs 定义一次，禁止填公式、计费次数、推导数字或金额合计。",
+    obj({"goal": enum(["first_period", "period_cost", "remaining_due", "scenario"]),
+         "currency": STR, "horizon": STR, "refs": {"type": "object", "additionalProperties": PLAN_REF},
+         "charges": array(CHARGE), "coverage_refs": array(STR), "condition_refs": array(STR),
+         "gaps": array(enum(GAP_FIELDS))}, ["goal", "currency", "horizon", "refs", "charges"]))
+PLAN_SUBMIT = (
+    '仅问计费时只提交 {"plan_id":"工具返回的编号"}，明细、依据、更正由系统填写。'
+    "另有非费用目标才填 claims。gaps 只填缺项编号。未调用计费工具时须提供 claims 和 gaps。"
+    "核对两份规则须分别引用双方原文，冲突用 agreement_version 追问。",
+    obj({"plan_id": STR, "claims": array(obj({"text": STR, "refs": array(REF)}, ["text", "refs"])),
+         "gaps": array(enum(GAP_FIELDS))}))
 LEGACY_QUESTIONS = {question: name for name, question in QUESTIONS.items()}
 LEGACY_QUESTIONS["请确认购买渠道。"] = "provider"
 FINAL = {"ask_user", "submit_answer"}
@@ -83,6 +108,8 @@ WEB = {"search_web", "request_search", "read_webpage"}
 
 def normalize_draft(draft):
     """A nonempty candidate list with no gap field still requires independent review."""
+    if isinstance(draft, dict) and "plan_id" in draft:
+        draft = {"claims": [], "gaps": [], **draft}
     if (isinstance(draft, dict) and set(draft) == {"claims"}
             and isinstance(draft["claims"], list) and draft["claims"]):
         return {**draft, "gaps": []}
@@ -98,6 +125,25 @@ class Invalid(Denied):
         super().__init__(message, code)
         self.path = path
         self.allowed = list(allowed)
+
+
+def _upgrade_stages(args):
+    """Translate unambiguous v2.2 tool calls before strict validation of the new schema."""
+    if not isinstance(args, dict) or not isinstance(args.get("charges"), list):
+        return
+    for i, charge in enumerate(args["charges"]):
+        if not isinstance(charge, dict) or not isinstance(charge.get("stages"), list):
+            continue
+        for j, stage in enumerate(charge["stages"]):
+            if not isinstance(stage, dict) or "length" not in stage:
+                continue
+            length = stage.pop("length")
+            refs = args.get("refs")
+            if "duration_ref" in stage or (length == "remaining" and isinstance(refs, dict) and length in refs):
+                raise Invalid("invalid_stage", f"charges[{i}].stages[{j}]",
+                              message='移除旧字段 length。固定期限用 duration_ref 引条款，持续段只写 {"price":"单价引用名"}。')
+            if length != "remaining":
+                stage["duration_ref"] = length
 
 
 def validate(value, schema, path=""):
@@ -142,11 +188,16 @@ def decode(text):
 
 
 class Tools:
-    def __init__(self, ledger, scope, guard, approve, budget, transport, progress):
+    def __init__(self, ledger, scope, guard, approve, budget, transport, progress, *, billing=False):
         self.ledger, self.progress, self.budget = ledger, progress, budget
         self.access = Access(scope, guard, approve, budget, transport)
         self.actions, self.seen, self.stale = [], set(), 0
         self.cache = {}
+        self.billing = billing
+        self.plan = None
+        self.rejected_plan_id = None
+        self.plan_attempts = 0
+        self.plan_retries = set()
         self.refresh()
 
     def refresh(self):
@@ -154,6 +205,10 @@ class Tools:
         desc, spec = self.specs["submit_answer"]
         self.specs["submit_answer"] = (desc, obj({"claims": spec["properties"]["claims"],
                                                 "gaps": array(enum(GAP_FIELDS))}, ["claims", "gaps"]))
+        if self.billing:
+            del self.specs["calculate"]
+            self.specs["calculate_plan"] = PLAN_TOOL
+            self.specs["submit_answer"] = PLAN_SUBMIT
         if self.access.enabled and self.access.terms:
             search = {"fields": array(enum(self.access.terms)), "language": enum(["en", "original"])}
             fields = [key for key in ("region", "topic1") if key in self.access.terms]
@@ -186,13 +241,27 @@ class Tools:
         if len(fn["arguments"]) > 32000:
             raise Invalid("too_long", message="请缩短工具参数。")
         args = decode(fn["arguments"])
+        if name == "calculate_plan":
+            _upgrade_stages(args)
         if name == "submit_answer":
             args = normalize_draft(args)
+            if self.billing and isinstance(args, dict) and "plan_id" not in args:
+                # The short form only applies to a referenced plan.
+                for field in ("claims", "gaps"):
+                    if field not in args:
+                        raise Invalid("missing_field", field, message="未引用方案时请提交 claims 和 gaps 数组。")
         validate(args, self.specs[name][1])
         return name, args
 
     def preflight(self, name, args):
         """Validate without prompting, charging, mutating the ledger or making requests."""
+        if name not in self.specs:
+            raise Invalid("unknown_tool", allowed=self.specs)
+        if name == "calculate_plan":
+            # The compiler reads this turn's ledger. Nothing becomes publishable in preflight.
+            self._build_plan(args)
+        if name == "submit_answer" and self.billing:
+            self.submitted_plan(args)
         if name in WEB:
             return ("web", self.access.preflight(name, args))
         if name in ("read_evidence", "read_document", "inspect_image"):
@@ -219,7 +288,44 @@ class Tools:
             return (name, self.ledger.version)
         return (name, json.dumps(args, sort_keys=True))
 
+    def _build_plan(self, args):
+        from .billing import build_plan
+        validate(args, PLAN_TOOL[1])
+        if self.plan_attempts >= 2:
+            raise Invalid("plan_limit", message="费用方案已修订过，请保留有依据的结论并收尾。")
+        return build_plan(self.ledger, args, "P2" if self.plan else "P1")
+
+    def plan_feedback(self, observation):
+        """A bad envelope never writes a plan or consumes a business revision."""
+        if observation["next"] != "revise_args":
+            return False
+        kind = "invocation" if observation["code"] in {
+            "mixed_plan", "invalid_json", "duplicate_field", "field_not_allowed",
+            "wrong_type", "missing_field", "invalid_length", "too_long"
+        } else "argument"
+        observation["retry_kind"] = kind
+        if kind in self.plan_retries or self.plan_attempts >= 2:
+            observation.update(next="use_evidence", note="此类错误已修正过。请用仍然有效的依据收尾，不得口算。")
+            return False
+        self.plan_retries.add(kind)
+        return True
+
+    def submitted_plan(self, draft):
+        """Check the reference on function calls and on direct JSON drafts alike."""
+        key = draft.get("plan_id")
+        if key is None and self.plan is None:
+            return None
+        if self.plan and not key:
+            raise Invalid("missing_plan", "plan_id", message="请用 plan_id 提交已生成的费用表。")
+        if (not self.plan or self.rejected_plan_id == key
+                or self.plan["id"] != key or self.plan["version"] != self.ledger.version
+                or self.plan["turn"] != self.ledger.turn):
+            raise Invalid("stale_reference", "plan_id", message="请核对此轮最新方案和证据版本。")
+        return self.plan
+
     def execute(self, name, args, signature=None):
+        if name not in self.specs:
+            raise Invalid("unknown_tool", allowed=self.specs)
         if signature is None:
             signature = self.preflight(name, args)
         if signature in self.seen:
@@ -240,6 +346,10 @@ class Tools:
                     "links": page["links"][:25]}
         if name == "calculate":
             return self.ledger.compute(**args)
+        if name == "calculate_plan":
+            self.plan = self._build_plan(args)
+            self.plan_attempts += 1
+            return self.plan["summary"]
         if name == "list_evidence":
             rows = [self.ledger.excerpt(k, length=100) for k in self.ledger.records]
             self.cache[signature] = rows

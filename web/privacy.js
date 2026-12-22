@@ -139,6 +139,7 @@ export function previewDialog(p, saved, signal) {
   const h = text => el("h3",text);
   const note = text => el("p",text,"note");
   body.append(h(p.demo ? "本机演练 · 模拟数据" : "发给 DeepSeek · " + p.model), note(p.recipient));
+  if (p.billing === true) body.append(note("结构化费用核算 · 逐项检查计费区间和来源"));
   body.append(note(p.demo ? "本机只演示固定的 Spotify 案例。提交的其他材料可用于预览，不会改变演练答案。" :
     "本轮分析和证据审查可使用下列材料、指定范围及其分析结果。"));
   body.append(h("本轮材料 · " + MODES[p.mode]),el("p",p.message,"copy"));

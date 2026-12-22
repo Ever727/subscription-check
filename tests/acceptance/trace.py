@@ -119,6 +119,8 @@ class Recorder:
                 if isinstance(obj, dict) and "repairs" in obj:
                     raise ValueError
                 keys = ("verdicts", "missing", "retry") if phase == "review" else ("claims", "gaps")
+                if phase != "review" and self.case in scenarios.BILLING:
+                    keys += ("plan_id",)
                 action["data"] = {k: obj[k] for k in keys if k in obj} if isinstance(obj, dict) else None
                 action["valid_shape"] = isinstance(obj, dict) and not set(obj) - set(keys)
             except (ValueError, TypeError, KeyError, RecursionError):
@@ -138,6 +140,30 @@ class Recorder:
             self.add("final", {"checks": result["checks"], "status": result["status"],
                                "answer": result["answer"], "review_complete": result["review_complete"],
                                "claims": result["claims"], "gaps": result["gaps"]})
+
+    def billing_review(self, usage):
+        """Diagnostic projection only. A new plan may not inherit an earlier approval."""
+        plans = 0
+        status, count, approved = "no_plan", 0, 0
+        omitted = []
+        for row in self.rows:
+            if row["kind"] != "event":
+                continue
+            event = row["data"]
+            stage = event.get("stage")
+            if (stage == "finish" and event.get("tool") == "calculate_plan"
+                    and event["status"] == "ok"):
+                plans += 1
+                status, approved = "not_reviewed", 0
+                count = len(event.get("observation", {}).get("rows", ()))
+            if stage == "review" and plans and event.get("billing_status") in ("approved", "incomplete"):
+                status = event["billing_status"]
+                count, approved = event["billing_rows"], event["approved_billing_rows"]
+            if (stage == "omitted_explanation" and event.get("code") == "plan_required"
+                    and re.fullmatch(r"C[1-9][0-9]*", event.get("claim_id", ""))):
+                omitted.append({"id": event["claim_id"], "code": event["code"]})
+        return {"plans": plans, "review_calls": sum(s["stage"] == "review" for s in usage["stages"]),
+                "status": status, "rows": count, "approved_rows": approved, "omitted_explanations": omitted}
 
     def repair_cost(self, usage):
         # A marker precedes the request. A budget stop before dispatch costs
@@ -362,6 +388,12 @@ def replay(path, root, *, rescore=False):
     plan = json.loads(path.with_name("plan.json").read_text("utf-8"))
     report = json.loads(path.with_name("report.json").read_text("utf-8"))
     planned = validate_cases(plan["cases"])
+    billing = planned == scenarios.BILLING
+    source_contract = plan.get("contract_version")
+    if source_contract not in (CONTRACT, "v2.2") and (source_contract != "v2.1" or billing):
+        raise TraceError("incompatible_contract")
+    if billing and plan.get("limits_per_batch") != scenarios.batch_limits(planned):
+        raise TraceError("incompatible_budget")
     if (plan.get("trace_version") != VERSION or encoded(plan.get("input")) != encoded(scenarios.manifest_input(planned))
             or plan.get("approval_channel") != "none"
             or report.get("planned_cases", ["A", "B"]) != list(planned)
@@ -389,10 +421,13 @@ def replay(path, root, *, rescore=False):
         raise TraceError("incomplete_trace")
     comparisons = []
     previous = None
-    for case, recorded in zip(executed, report["cases"]):
-        if case == "I2" and (previous is None or not report["cases"][0]["continue_batch"]
-                             or not report["cases"][0]["passed"]):
-            raise TraceError("incomplete_history")
+    tokens = calls = 0
+    for index, (case, recorded) in enumerate(zip(executed, report["cases"])):
+        if case in scenarios.CORRECTIONS:
+            prior = report["cases"][index - 1]
+            if (previous is None or prior["case"] != scenarios.CORRECTIONS[case]
+                    or not prior["continue_batch"] or not prior["passed"]):
+                raise TraceError("incomplete_history")
         original = [row for row in rows if row["case_id"] == case]
         if (original[0]["kind"] != "fixture" or original[-1]["kind"] != "final"
                 or any(row["kind"] in ("fixture", "final") for row in original[1:-1])
@@ -403,20 +438,48 @@ def replay(path, root, *, rescore=False):
         forbidden = {"send", "receive", "transport"} if case in scenarios.TEXT_CASES else {"send"}
         if any(r["kind"] == "event" and r["data"].get("stage") in forbidden for r in original):
             raise TraceError("uncontrolled_transport")
+        if billing:
+            if (index and not report["cases"][index-1]["continue_batch"]
+                    or calls >= plan["limits_per_batch"]["calls"]
+                    or tokens >= plan["limits_per_batch"]["stop_at_reported_tokens"]):
+                raise TraceError("continued_after_stop")
+            if recorded["continue_batch"] and (not recorded["passed"] or recorded["usage"]["usage_missing"]):
+                raise TraceError("continued_after_failure")
+        previous_result, previous = previous, None
         if any(r["kind"] == "event" and r["data"].get("stage") == "model_error" for r in original):
+            if billing and index != len(executed) - 1:
+                raise TraceError("continued_after_failure")
             comparisons.append({"case": case, "matched": False, "events": len(original),
                                 "comparison": "replay_unavailable", "stopped": "provider_error_no_action"})
             continue
         recorder = Recorder(case, "replay")
         model = Playback(original)
+        if billing:
+            budget = scenarios.BillingBudget(tokens, calls, clock=lambda: model.now, estimate=model.estimate)
+            usages = [r["data"]["usage"] for r in original if r["kind"] == "model"]
+            if (len(usages) != recorded["usage"]["calls"]
+                    or sum(u["total_tokens"] or 0 for u in usages) != recorded["usage"]["total_tokens"]):
+                raise TraceError("report_mismatch")
+            tokens += recorded["usage"]["total_tokens"]
+            calls += recorded["usage"]["calls"]
+        else:
+            budget = Budget(clock=lambda: model.now, estimate=model.estimate)
         stopped = None
         try:
-            result = scenarios.run_case(case, client=model, previous=previous, recorder=recorder,
-                                        budget=Budget(clock=lambda: model.now, estimate=model.estimate))
+            result = scenarios.run_case(case, client=model, previous=previous_result, recorder=recorder, budget=budget)
             recorder.finish(result)
-            previous = result
+            if case in scenarios.CORRECTIONS.values():
+                previous = result
         except TraceError as exc:
             stopped = str(exc)
+        if source_contract != CONTRACT:
+            # Align only the version tag in memory. The recorded arguments stay intact
+            # and differences in tool schemas, validation or decisions remain observable.
+            for event in recorder.rows:
+                if event["kind"] == "fixture":
+                    event["data"]["contract"] = source_contract
+                if event["kind"] == "event":
+                    event["data"]["contract_version"] = source_contract
         changed = next((i for i, (left, right) in enumerate(zip(original, recorder.rows))
                         if normalize_data(left) != normalize_data(right)), None)
         if changed is None and (len(original) != len(recorder.rows) or stopped):
@@ -426,6 +489,12 @@ def replay(path, root, *, rescore=False):
         comparison = "matched" if changed is None else "grading_only" if only_grading else "workflow_changed"
         row = {"case": case, "matched": changed is None, "events": len(original), "stopped": stopped,
                "comparison": comparison}
+        if billing:
+            # Extra diagnostic events can move the final row. Compare its payload
+            # separately, without making a changed workflow eligible for rescoring.
+            row["published_output_matched"] = (not stopped and
+                normalize_data({**original[-1]["data"], "checks": {}}) ==
+                normalize_data({**recorder.rows[-1]["data"], "checks": {}}))
         if rescore:
             if comparison == "workflow_changed":
                 row.update(rescored_passed=False, classification="workflow_changed")
@@ -438,15 +507,17 @@ def replay(path, root, *, rescore=False):
                 item = events[changed]
                 stage = item["data"].get("stage")
                 safe = {"proposed", "parsed", "preflight", "execute", "finish", "review", "transport",
-                        "direct_draft", "evidence", "protocol", "stop", "model_error", "result", "validation"}
+                        "direct_draft", "evidence", "protocol", "stop", "model_error", "result", "validation",
+                        "omitted_explanation", "deduplicated_rate"}
                 return [item["kind"], stage if stage in safe else None]
             row.update(first_difference=changed + 1, before=describe(original), after=describe(recorder.rows))
-        if case == "I2" and not comparisons[0].get("rescored_passed" if rescore else "matched"):
+        if case in scenarios.CORRECTIONS and not comparisons[-1].get("rescored_passed" if rescore else "matched"):
             row.update(matched=False, comparison="workflow_changed", stopped="previous_turn_changed")
             if rescore:
                 row.update(rescored_passed=False, classification="workflow_changed")
         comparisons.append(row)
     summary = {"external_calls": 0, "cases": comparisons, "planned_cases": list(planned),
+               "source_contract": source_contract, "runtime_contract": CONTRACT,
                "not_run": report["not_run"], "batch_complete": progress["batch_complete"],
                "original_completion": progress["completion"], "original_batch_passed": progress["batch_passed"]}
     if rescore:

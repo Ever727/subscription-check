@@ -97,7 +97,7 @@ def document_plan(draft, items, failures, request):
     return problems, withdrawn
 
 
-def merge_repairs(ledger, items, problems, edits, templates, withdrawn=()):
+def merge_repairs(ledger, items, problems, edits, templates, withdrawn=(), *, billing=False):
     """Keep the original wire slots. Return a fresh, still unapproved review packet."""
     order = [p["target"] for p in problems]
     excluded = {w["field"] for w in withdrawn}
@@ -132,7 +132,7 @@ def merge_repairs(ledger, items, problems, edits, templates, withdrawn=()):
     proposed = {"claims": [edits[t]["claim"] for t in new],
                 "gaps": [templates[key] for key in added]}
     if new or added:
-        candidates, invalid = prepare(ledger, proposed)
+        candidates, invalid = prepare(ledger, proposed, billing=billing)
         if invalid:
             raise InvalidRepairEvidence(invalid, new)
         existing = {"".join(item["text"].split()) for item in survivors}

@@ -105,6 +105,28 @@ footer .icon { width: 15px; height: 15px; }
 .answer-title img { width: 25px; }
 .badge { font-weight: 500; color: #3c58b5; background: #eff3ff; padding: 2px 7px; border-radius: 6px; font-size: .78rem; }
 .answer { font-size: 1.05rem; line-height: 1.85; white-space: pre-wrap; margin-bottom: 12px; }
+.billing {
+  width: 100%; border: 1px solid var(--line); border-spacing: 0; border-radius: 13px;
+  overflow: hidden; table-layout: fixed; text-align: left; font-variant-numeric: tabular-nums;
+  margin-bottom: 14px; font-size: .95rem;
+}
+.billing caption { text-align: left; font-weight: 650; margin: 4px 0 8px; }
+.billing th, .billing td { padding: 10px 13px; vertical-align: top; text-align: left; }
+.billing th { font-weight: 600; }
+.billing thead { background: var(--soft); color: #50617d; font-size: .88rem; }
+.billing thead th:first-child { width: 31%; }
+.billing thead th:last-child, .billing .billing-amount { text-align: right; }
+.billing tbody tr:first-child > * { border-top: 1px solid var(--line); }
+.billing small { display: block; font-weight: 400; }
+.billing-sum tr:first-child { background: #f0f4ff; color: #2947b8; }
+.billing-amount strong { display: block; font-size: 1.05rem; }
+.billing-toggle { gap: 3px; font-size: .82rem; color: #304ecc; padding: 4px; margin-right: -4px; }
+.billing-toggle .icon { width: 14px; height: 14px; }
+.billing-toggle[aria-expanded=true] .icon { transform: rotate(180deg); }
+.billing .billing-condition { font-size: .91rem; background: #fff8e8; }
+.billing .billing-details { padding-top: 12px; border-top: 1px dashed var(--line); white-space: pre-wrap; }
+.billing-details p { margin-bottom: 5px; }
+.billing-details .copy { font-family: ui-monospace, monospace; }
 .meta { display: block; margin: 10px 0 0; }
 details { margin-block: 9px; border: 1px solid var(--line); border-radius: 12px; padding: 10px 14px; }
 summary { cursor: pointer; font-size: .93rem; font-weight: 550; color: #3b4d6e; }
@@ -149,6 +171,14 @@ input:not([type=checkbox],[type=radio],[type=file]) { display: block; width: 100
   #close-menu { margin-left: auto; }
 }
 @media (max-width: 550px) {
+  .billing { font-size: .87rem; line-height: 1.55; }
+  .billing th, .billing td { padding: 9px 6px; }
+  .billing thead th { font-size: .81rem; }
+  .billing thead th:first-child { width: 27%; }
+  .billing thead th:last-child { width: 31%; }
+  .billing small { font-size: .82rem; }
+  .billing-amount strong { font-size: .96rem; }
+  .billing-toggle { font-size: .8rem; padding: 6px 2px; margin-right: -2px; }
   header { padding: 12px 7px; gap: 1px; }
   header button { font-size: .83rem; gap: 4px; }
   #engine { padding-inline: 9px; }

@@ -30,6 +30,8 @@ class Rejections(list):
         super().__init__()
         self.codes = {}
         self.details = {}
+        self.redundant_rates = []
+        self.omitted_explanations = []
 
     def add(self, identifier, code):
         self.append(identifier)
@@ -117,8 +119,97 @@ def _check_numbers(ledger, item):
             raise EvidenceError(matches[0][1], "旧值不可继续使用。")
 
 
-def prepare(ledger, draft):
+def _redundant_rate(ledger, item, plan):
+    """Omit a repeated tariff, never approve or substitute the model's prose.
+
+    The price must be the same occurrence in the same document. A short stage
+    label preceding the quote is allowed only when taken from that document.
+    Keep the original wire IDs so no verdict can drift to another claim.
+    """
+    if len(item["evidence"]) != 1:
+        return False
+    ref = item["evidence"][0]
+    if ref["kind"] not in ("text", "web"):
+        return False
+    text = item["text"].rstrip("。.!！")
+    quote = ref["quote"].rstrip("。.!！")
+    if not quote or not text.endswith(quote):
+        return False
+    prefix = text[:-len(quote)].strip()
+    if prefix and (not re.fullmatch(r"[\u4e00-\u9fff]{1,16}", prefix)
+                   or prefix not in ledger.records[ref["id"]]["content"][max(0, ref["offset"]-80):ref["offset"]]
+                   or re.search(r"合计|小计|总|共|应付|已扣|实付|不|未|无|免", prefix)):
+        return False
+    printed = list(figures(text))
+    if len(printed) != 1 or printed[0].unit != "money" or printed[0].total:
+        return False
+    active = [f for f, blocked in ledger.bindings(ref) if f.unit == "money" and not blocked]
+    if len(active) != 1 or active[0].value != printed[0].value or active[0].currency != printed[0].currency:
+        return False
+    for line in plan["items"]:
+        price = line["calculation"]["billing"].get("price_ref")
+        if (price and price["id"] == ref["id"] and price["version"] == ref["version"]
+                and price["offset"] == active[0].start and Decimal(price["value"]) == active[0].value):
+            return True
+    return False
+
+
+def _correction_note(ledger, item, plan):
+    """Only discard redundant before/after prose. Never admit it as evidence.
+
+    Find an active user edit that actually supplies a price for this plan.
+    Match both figures to that edit, including the superseded occurrence.
+    A repeated price in another charge is not proof of the original rate.
+    """
+    text = item["text"]
+    printed = list(figures(text))
+    if (not 1 <= len(printed) <= 2 or any(f.unit != "money" or f.total for f in printed)
+            or not re.search(r"更正|改为|改成|修正|调整为|变更", text)
+            or re.search(r"合计|小计|总[价额]|应付|扣款|已扣|实付|退款", text)):
+        return False
+    amounts = sorted((f.value, f.currency) for f in printed)
+    prices = [entry["calculation"]["billing"].get("price_ref") for entry in plan["items"]]
+    for ref in item["evidence"]:
+        if ref["kind"] != "user" or ref.get("mode") != "correction" or ref["turn"] != ledger.turn:
+            continue
+        for current, blocked in ledger.bindings(ref):
+            if blocked or current.unit != "money":
+                continue
+            prior = ledger.previous_rate(ref, current)
+            if not prior or any(f.field and f.field != current.field for f in printed):
+                continue
+            pair = [(current.value, current.currency)]
+            if len(printed) == 2:
+                pair.append((prior.value, prior.currency))
+            if sorted(pair) != amounts:
+                continue
+            if any(p and p["id"] == ref["id"] and p["version"] == ref["version"]
+                   and p["offset"] == current.start and Decimal(p["value"]) == current.value for p in prices):
+                return True
+    return False
+
+
+def _check_price_quote(item):
+    """In plan mode only the service can compose an amount. Allow verbatim tariff statements."""
+    text = item["text"].strip().rstrip("。.!！")
+    if not (any(f.unit == "money" for f in figures(text)) or
+            re.search(r"(?:合计|小计|总[额价]|应付|共需|总费用|total).{0,10}[0-9零一二两三四五六七八九十]", text, re.I)
+            or re.search(r"[零一二两三四五六七八九十百千万亿]+\s*(?:元|块|美元|港币|人民币)", text)):
+        return
+    if not any(text == ref["quote"].strip().rstrip("。.!！") and ref["kind"] != "user"
+               for ref in item["evidence"]):
+        raise EvidenceError("plan_required", "计算结果需要有效的计费方案。")
+
+
+def prepare(ledger, draft, *, billing=False, plan=None):
     """Retain valid siblings while isolating an invalid reference or amount."""
+    if billing:
+        if draft.get("plan_id") != (plan["id"] if plan else None) or (
+                plan and (plan["version"] != ledger.version or plan["turn"] != ledger.turn)):
+            raise EvidenceError("stale_reference", "本轮计费依据已变更。", "plan_id")
+        draft = {k: v for k, v in draft.items() if k != "plan_id"}
+    elif plan is not None:
+        raise ValueError("费用方案未启用")
     validate(draft, SCHEMAS["submit_answer"][1])
     items, rejected = [], Rejections()
     for n, claim in enumerate(draft["claims"], 1):
@@ -131,6 +222,16 @@ def prepare(ledger, draft):
             if all(r.get("prior_observation") for r in evidence):
                 raise EvidenceError("superseded_input", "需核对操作后页面。")
             item = {"id": identifier, "text": text, "evidence": evidence}
+            if billing:
+                if "calculation" in claim:
+                    raise EvidenceError("plan_required", "请提交方案编号。")
+                if plan and _redundant_rate(ledger, item, plan):
+                    rejected.redundant_rates.append(identifier)
+                    continue
+                if plan and _correction_note(ledger, item, plan):
+                    rejected.omitted_explanations.append(identifier)
+                    continue
+                _check_price_quote(item)
             if "calculation" in claim:
                 trace, refs = ledger.calculation(claim["calculation"])
                 item["calculation"] = trace
@@ -142,6 +243,11 @@ def prepare(ledger, draft):
             rejected.add(identifier, exc.code)
             if isinstance(exc, _DocumentCountMismatch):
                 rejected.details[identifier] = exc.details
+    if plan:
+        # These sentences come only from the server's compiler, never from a draft.
+        # Its interval derivations need not be literal numbers in the cited tariff.
+        for n, entry in enumerate(plan["items"], len(draft["claims"]) + 1):
+            items.append({**entry, "id": f"C{n}"})
     for n, gap in enumerate(draft["gaps"], 1):
         if len(gap) <= 360:
             items.append({"id": f"G{n}", "text": gap})
@@ -156,6 +262,28 @@ def review_messages(ledger, items, goal):
     packet = ledger.payload({"goal": goal, "candidates": items}, review=True)
     return [{"role": "system", "content": skill("evidence_review") + REVIEW},
             {"role": "user", "content": packet}]
+
+
+def _check_dependencies(claims, failed, missing):
+    """An accepted total cannot authorize a rejected or conditional component."""
+    lines = {}
+    for item in claims:
+        facts = item.get("calculation", {}).get("billing")
+        if facts and facts["role"] == "line":
+            lines.setdefault(facts["plan_id"], {})[facts["line_id"]] = item["verdict"]
+    for item in claims[:]:
+        facts = item.get("calculation", {}).get("billing")
+        if not facts or facts["role"] == "line":
+            continue
+        group = lines.get(facts["plan_id"], {})
+        dependencies = facts["depends_on"]
+        if (not dependencies or set(dependencies) != group.keys()
+                or len(group) != len(dependencies)
+                or (missing and facts["role"] == "total")
+                or ("CONDITIONAL" in group.values() and
+                    (item["verdict"] != "CONDITIONAL" or not facts.get("condition")))):
+            claims.remove(item)
+            failed.append({"id": item["id"], "issue": "dependent_amount"})
 
 
 def adjudicate(items, content):
@@ -204,4 +332,9 @@ def adjudicate(items, content):
             failed.append({"id": key, "issue": "ASSUMPTION"})
         else:
             claims.append({**item, "verdict": verdict})
+    # A pending cost question cannot coexist with an unqualified grand total.
+    cost_pending = any(i.get("field") in {"duration", "price", "quantity", "correction"}
+                       and decisions.get(i["id"], {}).get("verdict") not in {"INSUFFICIENT", "CONFLICTING"}
+                       for i in items)
+    _check_dependencies(claims, failed, parsed["missing"] or cost_pending)
     return claims, gaps, failed, parsed["missing"], parsed["retry"]

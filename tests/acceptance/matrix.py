@@ -50,6 +50,7 @@ def labeled_pairs():
     from agent.budget import Budget
     from agent.evidence import Ledger
     from agent.tools import Tools, LABELS
+    from . import billing_cases, scenarios
 
     text = {"label": "例", "kind": "text", "content": "单价25元"}
     image = {"label": "例", "kind": "image", "content": "synthetic"}
@@ -59,6 +60,10 @@ def labeled_pairs():
     tools.execute("search_web", {"fields": ["region"]})
     money = {"expression": "p", "currency": "CNY",
              "inputs": {"p": {"id": "E2", "quote": "单价25元", "value": "25", "unit": "money"}}}
+    source = billing_cases.case_input("C2")
+    billing = Tools(Ledger(source["message"], source["materials"], [], "normal"), source["scope"],
+                    lambda: None, None, Budget(), scenarios.NoWeb(), lambda *a: None, billing=True)
+    plan = billing_cases.proposal("C2")
     examples = {
         "search_web": ({"fields": ["topic1"]}, {"fields": ["取消"]}),
         "request_search": ({"fields": ["service"], "extra_topic": "退款"}, {"fields": ["service"]}),
@@ -69,6 +74,7 @@ def labeled_pairs():
         "read_document": ({"id": "E2"}, {"id": "E1"}),
         "inspect_image": ({"id": "E3", "region": "右上角"}, {"id": "E2", "region": "右上角"}),
         "calculate": (money, {**money, "currency": "USD"}),
+        "calculate_plan": (plan, {**plan, "currency": "USD"}),
         "ask_user": ({"field": "date"}, {"field": "确认退款？"}),
         "submit_answer": ({"claims": [], "gaps": ["page"]}, {"claims": [], "gaps": ["保证退款"]}),
     }
@@ -76,9 +82,10 @@ def labeled_pairs():
         raise ValueError("预检样本与工具清单不一致")
     errors = {"false_rejects": [], "false_accepts": [], "per_class": len(examples)}
     for name, pair in examples.items():
+        active = billing if name == "calculate_plan" else tools
         for wanted, args in zip((True, False), pair):
             try:
-                tools.preflight(*tools.parse({"name": name, "arguments": json.dumps(args)}))
+                active.preflight(*active.parse({"name": name, "arguments": json.dumps(args)}))
             except ValueError:
                 if wanted:
                     errors["false_rejects"].append(name)

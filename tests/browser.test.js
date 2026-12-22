@@ -2,7 +2,7 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { chromium } from "playwright-core";
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { join, dirname, basename } from "node:path";
@@ -112,6 +112,112 @@ test("恢复已审计算时，正文和明细都保留原始计价单位", async
   assert.doesNotMatch(body,/CNY|\{amount\}/);
 });
 
+function billingClaim({id,label,period,value,rate="",quantity="",condition="",depends=[],derivation="",evidence=[]}) {
+  return {verdict:condition ? "CONDITIONAL":"SUPPORTED",text:label+" "+period+"合计"+value+"元。",evidence,
+    calculation:{id,value,currency:"CNY",display_unit:"元",currency_verified:false,
+      expression:depends.length ? "intro+normal":"price*months",inputs:{},assumptions:[],
+      billing:{version:1,plan_id:"P1",line_id:id,role:depends.length ? "total":"line",label,period,
+        quantity,unit_price:rate,condition,derivation,depends_on:depends}}};
+}
+
+async function openBill(t, turns) {
+  const {page} = await newPage(t,path=>{
+    if (path==="/api/conversations") return {conversations:[{id:"bill",title:"保存的费用方案"}]};
+    if (path==="/api/conversations/bill") return {id:"bill",saved:true,legacy:false,revision:turns.length,
+      turns:turns.map(({claims,message,mode="normal",gaps=[]},i)=>({
+        message,mode,materials:[],number:i+1,history_size:i,model:"模拟模型",demo:false,
+        result:{status:gaps.length ? "partial":"complete",claims,gaps,answer:"未审核的原始草稿"}
+      }))};
+  });
+  await page.locator("#sessions button").click();
+  await page.waitForSelector("#turns article");
+  return page;
+}
+
+test("分段收费表只展示一次，手机可展开已审原句、推导、公式和引用",async t=>{
+  const first = billingClaim({id:"P1.K1",label:"起始月费",period:"第1–3个月",rate:"9元/月",quantity:"3个月",value:"27"});
+  const later = billingClaim({id:"P1.K2",label:"后续月费",period:"第4–6个月",rate:"25元/月",quantity:"3个月",value:"75",
+    derivation:"连续6个月，扣除起始3个月，剩余3个月。",
+    evidence:[{kind:"text",turn:1,label:"套餐条款",quote:"之后每月25元。"}]});
+  later.calculation.inputs={price:{value:"25",unit:"money"},months:{value:"3",unit:"months"}};
+  const total = billingClaim({id:"P1.K3",label:"合计",period:"6个月",value:"102",depends:["P1.K1","P1.K2"]});
+  const page=await openBill(t,[{message:"使用6个月需要多少钱？",claims:[first,later,total]}]);
+  const table=page.getByRole("table",{name:"费用明细"});
+  assert.deepEqual(await table.locator(".billing-amount strong").allTextContents(),["27 元","75 元","102 元"]);
+  assert.doesNotMatch(await page.innerText("#turns"),/原始草稿|CNY|\{amount\}/);
+  assert.equal(await page.getByText(later.text,{exact:true}).count(),1);
+  assert.equal(await page.getByText(later.text,{exact:true}).isVisible(),false);
+  await page.setViewportSize({width:375,height:820});
+  const button=table.getByRole("button",{name:/后续月费.*计算与依据/});
+  await button.click();
+  assert.equal(await button.getAttribute("aria-expanded"),"true");
+  const detail=table.locator(".billing-details:visible");
+  assert.match(await detail.innerText(),/后续月费 第4–6个月合计75元。.*剩余3个月.*price\*months = 75.*price = 25 元/s);
+  assert.equal(await page.locator("#feed").evaluate(el=>el.scrollWidth<=el.clientWidth),true);
+  await detail.locator(".cite").click();
+  assert.equal(await page.innerText("#detail blockquote"),"之后每月25元。");
+  await page.keyboard.press("Escape");
+  await button.click();
+  assert.equal(await button.getAttribute("aria-expanded"),"false");
+});
+
+test("已保存的更正结果展示前提和历史引文，另一轮同名编号不能补足缺失的明细",async t=>{
+  const initial = billingClaim({id:"P1.K1",label:"月费",period:"首月",value:"25",rate:"25元/月",quantity:"1个月"});
+  const condition="假设本次为新开通";
+  const fee = billingClaim({id:"P1.K2",label:"开通费",period:"首次",value:"25",rate:"25元",quantity:"1次",condition,
+    evidence:[{kind:"text",label:"套餐说明",quote:"一次性开通费25元",historical:true,turn:1}]});
+  const amount = billingClaim({id:"P1.K3",label:"首月合计",period:"首月",value:"55",condition,depends:["P1.K1","P1.K2"]});
+  const page=await openBill(t,[
+    {message:"我准备开通。",claims:[initial]},
+    {message:"更正月费，其他条件不变。",mode:"correction",gaps:["月费仍待核实。"],claims:[
+      {text:"权益保留至月底。",verdict:"SUPPORTED",evidence:[]},
+      {...initial,text:"未获准的新月费",verdict:"INSUFFICIENT"},fee,amount
+    ]}
+  ]);
+  const turn=page.locator("#turns article").last();
+  assert.equal(await turn.locator("tbody").count(),1);
+  assert.doesNotMatch(await turn.textContent(),/未获准|草稿|55|首月合计/);
+  assert.match(await turn.innerText(),/权益保留至月底.*开通费.*25 元.*有条件.*假设本次为新开通.*月费仍待核实/s);
+  await turn.locator(".billing-toggle").click();
+  await turn.locator(".billing .cite").click();
+  assert.match(await page.innerText("#detail"),/历史材料 · 第 1 轮.*一次性开通费25元/s);
+});
+
+test("只更正月费后保留原开通费，更正记录和更正依据随明细展示",async t=>{
+  // Exercise the actual plan, review and saved JSON schema with the offline client.
+  const source=`
+import json
+from storage.history import snapshot, restore
+from tests.acceptance.scenarios import case_input, run_case
+turns, previous = [], None
+for number, case in enumerate(("F1","F2"),1):
+    request = case_input(case)
+    previous = run_case(case, previous=previous)
+    turns.append(dict(number=number, demo=False, model="Offline", history_size=number-1,
+                      result=previous, **{k:request[k] for k in ("message","mode","materials","scope")}))
+saved = snapshot({"turns":turns,"revision":2})
+print(json.dumps(restore("bill",saved)))
+`;
+  const env={...process.env};
+  delete env.SUBSCRIPTION_MODEL_DEEPSEEK;
+  const session=JSON.parse(execFileSync(env.PYTHON || (process.platform==="win32"?"python":"python3"),
+    ["-B","-c",source],{env,cwd:fileURLToPath(new URL("../",import.meta.url)),windowsHide:true,encoding:"utf8"}));
+  const {page}=await newPage(t,path=>{
+    if(path==="/api/conversations") return {conversations:[{id:"bill",title:"已保存的费用"}]};
+    if(path==="/api/conversations/bill") return session;
+  });
+  await page.locator("#sessions button").click();
+  const tables=page.getByRole("table",{name:"费用明细"});
+  await tables.nth(1).waitFor();
+  assert.deepEqual(await tables.first().locator("strong").allTextContents(),["25 元","25 元","50 元"]);
+  assert.deepEqual(await tables.last().locator("strong").allTextContents(),["30 元","25 元","55 元"]);
+  assert.match(await tables.last().innerText(),/按用户更正/);
+  assert.doesNotMatch(await tables.last().innerText(),/有条件/);
+  await tables.last().locator(".billing-toggle").first().click();
+  await tables.last().locator(".cite:visible").last().click();
+  assert.match(await page.innerText("#detail"),/本轮材料 · 第 2 轮.*新值 月费30元/s);
+});
+
 test("本机演练、出处回看、历史授权、保存与删除",async t=>{
   const {page,requests}=await newPage(t);
   await page.click("#example"); await page.click("#send");
@@ -119,6 +225,7 @@ test("本机演练、出处回看、历史授权、保存与删除",async t=>{
   assert.equal(await page.isDisabled("#preview .solid"),true);
   assert.equal(requests.some(r=>r.path==="/api/start"),false);
   assert.match(await page.textContent("#preview"),/16000.*120000/s);
+  assert.doesNotMatch(await page.textContent("#preview"),/结构化费用核算/);
   await approve(page);
   await page.waitForSelector("#turns .answer");
   assert.match(await page.innerText("#turns"),/歌单和已保存/);
@@ -335,7 +442,7 @@ test("模拟密钥、追加主题、带前提的费用、未决问题和依据�
   const {page,requests}=await newPage(t,(path,data)=>{
     if(path==="/api/config"||path==="/api/key") return {demo_only:false,has_key:path==="/api/key",model:"Fake"};
     if(path==="/api/preview") {
-      draft={...data,preview_id:"preview-local",history:[],materials:[],recipient:"model.invalid",
+      draft={...data,billing:true,preview_id:"preview-local",history:[],materials:[],recipient:"model.invalid",
         search_recipient:"search.invalid",model:"Fake",budget:{calls:6,output_tokens:16000,total_tokens:120000},expires_in:90};
       return draft;
     }
@@ -360,7 +467,9 @@ test("模拟密钥、追加主题、带前提的费用、未决问题和依据�
   await page.fill("#message","3 人每席年付 96 美元，另收团队开通费 18 美元。首次实付多少？");
   await page.click("#scope");await page.fill("[name=service]","Software");
   await page.check("[name=web]");await page.click("#scope-box .solid");
-  await page.click("#send");await approve(page);
+  await page.click("#send");
+  await page.locator("#preview").getByText("结构化费用核算 · 逐项检查计费区间和来源",{exact:true}).waitFor();
+  await approve(page);
   await page.getByText("Software refund",{exact:true}).waitFor();
   await page.getByText("允许本次查询").click();
   await page.waitForSelector(".answer .badge");

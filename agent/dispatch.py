@@ -37,6 +37,8 @@ def _preflight(turn, calls):
         try:
             name, args = tools.parse(call["function"])
             journal.emit("parsed", parsed=args)
+            if name == "calculate_plan" and len(calls) > 1:
+                raise Invalid("mixed_plan", message="本批均未执行。下一次只发 calculate_plan，不要同时查规范或提交答案。")
             if name in FINAL and len(calls) > 1:
                 raise Invalid("mixed_terminal", message="收尾动作需与调查分开，单独提交。")
             sig = tools.preflight(name, args)
@@ -57,6 +59,10 @@ def _preflight(turn, calls):
                                   rejected="请选用本轮已有的 E 编号。同一材料可重复引用，用不同的原文片段区分收费项。")
             if blocked[i]["code"] == "ambiguous_correction":
                 blocked[i].update(next="ask_user", field="correction")
+            if blocked[i]["code"] == "duration_missing":
+                blocked[i].update(next="ask_user", field="duration")
+            if blocked[i]["code"] == "plan_limit":
+                blocked[i].update(next="use_evidence")
             journal.emit("preflight", status="blocked", code=blocked[i]["code"],
                          path=blocked[i].get("path"), next=blocked[i]["next"])
     return prepared, blocked
@@ -94,6 +100,15 @@ def dispatch(turn, msg):
     if budget.total_tokens >= MAX_TOKENS or not budget.remaining():
         raise BudgetExceeded
     prepared, blocked = _preflight(turn, calls)
+    plan_retry = None
+    if blocked and tools.billing:
+        # One failed group costs one request, even if it contains multiple proposals.
+        failed = [i for i in blocked if calls[i]["function"]["name"] == "calculate_plan"]
+        if failed:
+            first = blocked[failed[0]]
+            plan_retry = tools.plan_feedback(first)
+            for i in failed[1:]:
+                blocked[i]["next"] = first["next"]
     advanced = False
     terminal = (None, None)
     for i, call in enumerate(calls):
@@ -124,6 +139,9 @@ def dispatch(turn, msg):
                     journal.emit("execute", cached=cached, inputs=args)
                     obs = tools.execute(name, args, signature)
                     turn.guard()
+                    if name == "calculate_plan":
+                        # Never retain an approved line after replacing the underlying plan.
+                        turn.claims = [c for c in turn.claims if not c.get("calculation", {}).get("billing")]
                     if previous != turn.ledger.version:
                         journal.emit("evidence", ledger_before=previous)
                         if turn.review_version is not None:
@@ -162,4 +180,8 @@ def dispatch(turn, msg):
         turn.messages.append({"role": "tool", "tool_call_id": call["id"], "content": compact(obs)})
     journal.select(None, "")
     tools.stale = 0 if advanced else tools.stale + 1
+    if plan_retry is not None:
+        # Different first-time errors may be repaired within the original
+        # request/time/token ceiling. A repeated error forces a final draft.
+        tools.stale = 0 if plan_retry else 2
     return terminal

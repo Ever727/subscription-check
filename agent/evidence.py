@@ -42,6 +42,8 @@ _MARK = rf"(?:{_SYMBOL}|(?:CNY|USD|HKD|EUR|GBP|JPY|TWD|SGD|AUD|CAD|KRW|INR|CHF)(
 _PREFIX = re.compile(rf"({_MARK})\s*$", re.I)
 _SUFFIX = re.compile(rf"\s*({_MARK})", re.I)
 _MONTH = re.compile(r"\s*(?:个?月(?![份日])|months?\b)", re.I)
+_YEAR = re.compile(r"\s*(?:年(?!份)|years?\b)", re.I)
+_PERIOD = re.compile(r"\s*(?:期(?!限)|(?:billing\s+)?periods?\b)", re.I)
 _COUNT = re.compile(r"\s*(?:个(?:新?团队)?|席(?:位)?|人|份|套|台|支|团队|队|(?:new\s+)?(?:teams?|seats?|users?)\b)", re.I)
 _DOCUMENT = re.compile(
     r"\s*份\s*(?:规则|条款|材料|文件|原文|协议|文档|表述(?:一致|不同)|"
@@ -50,7 +52,7 @@ AMOUNT_SLOT = "{amount}"
 _TOTAL = re.compile(r"(?:合计|小计|共计|共需|总计|总(?:费用|额|价|支出)|总共|共|total)\s*(?:为|是|约|需|支付|应付|[:：=])*\s*$", re.I)
 _STAGE_COST = re.compile(r"(?:^|[，,。；;\n]|(?:前|后|持续|使用)\s*\d+\s*个?月)\s*(?:阶段)?费用\s*(?:为|是)\s*$")
 _FIELD = (
-    ("first", r"首月|第一个月|第1个月"), ("activation", r"开通费|开户费|初装费|激活费|开通费用"),
+    ("activation", r"开通费|开户费|初装费|激活费|开通费用"), ("first", r"首月|第一个月|第1个月"),
     ("monthly", r"月费|每月|月租|月价|月付"), ("annual", r"年费|年付|每年"),
     ("team", r"团队|teams?\b"), ("seat", r"席|seats?\b"),
 )
@@ -126,6 +128,10 @@ def figures(text):
             if (before.strip() == "前"
                     and re.match(r"\s*个?月\s*[,，]?\s*(?:每月|月费)\s*(?:为|是)?\s*\d", after)):
                 field = "initial_period"
+        elif _YEAR.match(after) and value < 1000:
+            unit = "years"
+        elif _PERIOD.match(after):
+            unit = "periods"
         elif (_DOCUMENT.match(after) or (re.search(r"(?:规则|条款|文件|协议)\s*$", before)
                                          and re.match(r"\s*份\s*一致", after))):
             unit = "documents"
@@ -133,9 +139,9 @@ def figures(text):
             unit, field = "count", _field(count[0]) or _field(before)
         else:
             unit = ""
-        restricted = unit == "months" and bool(re.search(
+        restricted = unit in ("months", "periods", "years") and bool(re.search(
             r"优惠|试用|最低|最少|至少|起订|合约期|承诺期|(?:^|限)前\s*$", before)
-            or re.match(r"\s*个?月(?:优惠|试用|起订|起付|起购|免费)", after))
+            or re.match(r"\s*(?:个?月|年|期)(?:优惠|试用|起订|起付|起购|免费)", after))
         total = unit == "money" and bool(_TOTAL.search(before) or _STAGE_COST.search(text, max(0, start-64), start))
         yield Figure(value, start, end, unit, currency, field, total, restricted)
 
@@ -173,6 +179,7 @@ class Ledger:
         self.records, self.calculations = {}, {}
         self.version = 0
         self._indexed, self._blocked, self._image_changes, self._pending = {}, {}, [], []
+        self._replaced_rates = {}
         self.mode = mode
         self.new_sources = []
         self.turn = len(history) + 1
@@ -360,9 +367,15 @@ class Ledger:
                     self._block(key, f, code)
             elif replacement and matches:
                 target = matches[0][1]
+                if target.unit == "money" and len(old) == 1:
+                    self._replaced_rates[key, replacement.start] = target
                 current[current.index(replacement)] = replace(
                     replacement, unit=replacement.unit or target.unit,
                     currency=replacement.currency or target.currency, field=field or target.field)
+
+    def previous_rate(self, ref, figure):
+        """Identify a superseded rate for note deduplication only, never for billing."""
+        return self._replaced_rates.get((ref["id"], figure.start))
 
     def bindings(self, ref):
         """Return (source figure, exclusion reason) pairs for a verified citation."""
@@ -378,7 +391,8 @@ class Ledger:
                 if start <= f.start and f.end <= start + len(ref["quote"]):
                     yield f, self._blocked.get((ref["id"], f.start))
 
-    def _current_input(self, ref, value, unit, currency):
+    def current_input(self, ref, value, unit, currency, *, stage=False):
+        """Bind an occurrence to its current value. Only a tariff stage may use an offer length."""
         candidates = [(f, reason) for f, reason in self.bindings(ref) if f.value == value]
         if not candidates:
             raise EvidenceError("amount_mismatch", "请逐字引用完整数字及其单位。", "inputs.*.quote")
@@ -395,7 +409,7 @@ class Ledger:
         f, reason = matching[0]
         if reason:
             raise EvidenceError(reason, "请核对更正针对的字段，并引用有效值。", "inputs.*.quote")
-        if f.restricted and f.field != "initial_period":
+        if f.restricted and f.field != "initial_period" and not stage:
             raise EvidenceError("unit_mismatch", "优惠或最低期限不能代替用户的计算时长。", "inputs.*.quote")
         if unit == "money":
             # CNY is the legacy calculation code for a literal 元. Keep its
@@ -440,7 +454,7 @@ class Ledger:
                 if not all(k in item for k in ("id", "quote")):
                     raise EvidenceError("missing_input", "输入需附证据编号和原文。", "inputs.*.quote")
                 ref = self.citation(item)
-                f = self._current_input(ref, value, unit, currency)
+                f = self.current_input(ref, value, unit, currency)
                 row.update(turn=ref["turn"], version=ref["version"], field=f.field)
                 if ref["kind"] != "image":
                     row["offset"] = f.start

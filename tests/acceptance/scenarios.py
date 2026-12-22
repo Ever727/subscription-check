@@ -3,18 +3,42 @@
 import json
 
 from agent import demo
+from agent.budget import Budget, BudgetExceeded, MAX_CALLS, MAX_TOKENS
 from agent.runtime import run_turn
 from storage.history import history_for
 
 
 DEFAULT = ("A", "B")
-PRESETS = {"A": ("A",), "B": ("B",), "C": ("C",), "E": ("E",), "G": ("G",), "I": ("I1", "I2")}
+BILLING = ("C6", "C2", "F1", "F2")
+CORRECTIONS = {"I2": "I1", "F2": "F1"}
+PRESETS = {"A": ("A",), "B": ("B",), "C": ("C",), "E": ("E",), "G": ("G",), "I": ("I1", "I2"),
+           "billing": BILLING}
 ALLOWED = (DEFAULT, *PRESETS.values())
 TEXT_CASES = frozenset(case for preset in PRESETS.values() for case in preset) - set(DEFAULT)
 
 
 class TraceError(RuntimeError):
     """Fail closed without copying the offending data to the report."""
+
+
+def batch_limits(cases):
+    return {"calls": MAX_CALLS * len(cases),
+            "stop_at_reported_tokens": MAX_TOKENS if tuple(cases) == BILLING else MAX_TOKENS * len(cases)}
+
+
+class BillingBudget(Budget):
+    """Allow each turn its own reserves, but check the shared stop line before every request."""
+    def __init__(self, prior_tokens, prior_calls, **kwargs):
+        super().__init__(**kwargs)
+        self._prior_tokens = prior_tokens
+        self._prior_calls = prior_calls
+        self._limits = batch_limits(BILLING)
+
+    def _plan(self, stage, messages, tools):
+        if (self._prior_tokens + self.total_tokens >= self._limits["stop_at_reported_tokens"]
+                or self._prior_calls + self.calls >= self._limits["calls"]):
+            raise BudgetExceeded("本次费用验收已到整批停发线。")
+        return super()._plan(stage, messages, tools)
 
 
 def grader(case):
@@ -26,6 +50,9 @@ def grader(case):
     if case in ("E", "G"):
         from . import evidence_cases
         return evidence_cases
+    if case in BILLING:
+        from . import billing_cases
+        return billing_cases
     raise ValueError("未知受控案例")
 
 
@@ -54,9 +81,19 @@ def calculations(claims):
     for claim in claims:
         if "calculation" in claim:
             trace = claim["calculation"]
-            records.append({k: trace[k] for k in ("id", "expression", "value", "display_unit", "turn")} | {
+            record = {k: trace[k] for k in ("id", "expression", "value", "display_unit", "turn")} | {
                 "inputs": {key: {k: v for k, v in row.items() if k in ("id", "value", "unit", "turn")}
-                           for key, row in trace["inputs"].items()}})
+                           for key, row in trace["inputs"].items()}}
+            if "billing" in trace:
+                # Report only reviewed, published rows, never the pending plan or the raw user context.
+                fields = ("plan_id", "line_id", "role", "label", "period", "quantity", "unit_price",
+                          "depends_on", "condition", "derivation", "start", "end", "cycles", "units", "factors",
+                          "price_key")
+                record["billing"] = {k: trace["billing"][k] for k in fields if k in trace["billing"]}
+                if "price_ref" in trace["billing"]:
+                    record["billing"]["price_ref"] = {k: v for k, v in trace["billing"]["price_ref"].items()
+                                                       if k in ("id", "field", "offset", "version", "turn")}
+            records.append(record)
     return records
 
 
@@ -113,15 +150,19 @@ def run_case(case, *, client=None, previous=None, **callbacks):
     if case in DEFAULT:
         return demo.run_case(client if client is not None else demo.DemoClient(), case, **callbacks)
     inputs = case_input(case)
-    if case == "I2" and previous is not None:
+    if case == "F2" and previous is None:
+        raise TraceError("incomplete_history")
+    if case in CORRECTIONS and previous is not None:
         # Rebuild the same context as the app, never feed the previous answer to the next turn.
-        turn = {**case_input("I1"), "demo": False, "result": previous}
+        turn = {**case_input(CORRECTIONS[case]), "demo": False, "result": previous}
         mode, history = history_for([turn], inputs["scope"], inputs["mode"], False, True)
         if (mode, history) != (inputs["mode"], inputs["history"]):
             raise TraceError("history_diverged")
         inputs.update(mode=mode, history=history)
     if client is None:
         client = ScriptedClient(case)
+    if case in BILLING:
+        callbacks["billing"] = True
     result = run_turn(client=client, transport=NoWeb(), **inputs, **callbacks)
     result["checks"] = score(result, case)
     return result

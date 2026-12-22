@@ -27,18 +27,88 @@ export function withoutWeb(scope) {
   return { ...scope, web: false, topics: [], domains: [] };
 }
 
-export function draftBody(session, data, scope, demo) {
+// Only the current task is selectable. An incompatible scope starts a separate task.
+export function selectableTurns(turns, scope) {
+  const rows = [];
+  for (let i = turns.length - 1; i >= 0; i--) {
+    const turn = turns[i];
+    if (turn.task_id !== turns.at(-1).task_id) break;
+    if (turn.demo || ["service", "region", "channel", "plan"].some(key =>
+      turn.scope[key] && scope[key] && turn.scope[key].toLowerCase() !== scope[key].toLowerCase())) return [];
+    rows.push(turn);
+    if (turn.mode === "switch") break;
+  }
+  return rows.reverse();
+}
+
+export function turnSources(turn) {
+  const records = [{label:"原问",source_id:turn.user_source_id,version:1,kind:"user",content:turn.message},
+    ...turn.materials, ...(turn.result.state?.sources || [])];
+  if (turn.correction) records.push({label:"用户确认的识别更正",source_id:turn.correction.replacement_id,
+    version:1,kind:"correction",content:turn.correction.new,basis:turn.correction.basis});
+  return records;
+}
+
+// A position must name a precise source and version. Browser string indices count
+// UTF-16 units, while Python uses Unicode code points.
+export function correctionOptions(turns, selection, old) {
+  const rows = [];
+  if (!old) return rows;
+  const changes = turns.map(turn=>turn.correction).filter(Boolean);
+  const length = Array.from(old).length;
+  for (const turn of turns) {
+    if (!selection.includes(turn.number)) continue;
+    for (const item of turnSources(turn)) {
+      if (!item.source_id) continue;
+      const edits = changes.filter(c=>c.source_id === item.source_id && c.version === item.version);
+      if (edits.length && !["user","text"].includes(item.kind)) continue;
+      const name = "第 " + turn.number + " 轮 · " + item.label;
+      const target = {source_id:item.source_id, version:item.version};
+      if (item.kind === "image") {
+        rows.push({name:name + (item.page ? " · 第 " + item.page + " 页" : ""), target, image:true});
+        continue;
+      }
+      const text = Array.from(item.content);
+      const masked = edits.map(c=>[c.offset,c.offset + Array.from(c.old).length]);
+      for (const [start,end] of masked) text.fill("█",start,end);
+      for (let pos = item.content.indexOf(old); pos !== -1; pos = item.content.indexOf(old, pos + 1)) {
+        const offset = Array.from(item.content.slice(0,pos)).length;
+        if (masked.some(([start,end])=>offset < end && offset + length > start)) continue;
+        if (rows.length >= 100) throw Error("符合原值的位置太多，请补充前后文字或减少所选历史。");
+        const excerpt = text.slice(Math.max(0,offset-12),offset+length+12).join("");
+        rows.push({name:name + " · 第 " + (offset + 1) + " 字 · " + excerpt, target:{...target, offset}});
+      }
+    }
+  }
+  return rows;
+}
+
+export function draftBody(session, data, scope, demo, v25=false) {
   const message = data.get("message").trim(), mode = data.get("mode");
   if (!message) throw Error("请先输入要核对的问题。");
-  const body = { id: session.id, revision: session.revision, message, mode, demo, scope,
-    include_history: mode !== "switch" && data.has("history") };
+  const body = { id: session.id, revision: session.revision, message, mode, demo, scope };
+  if (v25) {
+    body.history_selection = mode === "switch" ? [] : data.getAll("selected_turn").map(Number);
+  } else body.include_history = mode !== "switch" && data.has("history");
   if (mode === "correction") {
     body.correction = Object.fromEntries(["old", "new", "basis"].map(k => [k, data.get(k).trim()]));
     if (Object.values(body.correction).some(v => !v)) throw Error("请补全原值、新值和更正依据。");
+    if (v25) {
+      const options = correctionOptions(session.turns,body.history_selection,body.correction.old);
+      const choice = options[data.get("location")];
+      if (!choice) throw Error("请勾选待更正的历史轮次，核对原值并选择具体位置。");
+      Object.assign(body.correction,choice.target);
+      if (choice.image) {
+        body.correction.region = data.get("region").trim();
+        if (!body.correction.region) throw Error("请说明需要更正的图片区域。");
+      }
+    }
   }
   if (mode === "after") {
+    if (v25 && !body.history_selection.length) throw Error("请勾选同一订阅的历史轮次。");
     if (!data.has("same")) throw Error("请确认这是同一订阅的操作后页面。");
     body.same_subscription = true;
+    if (v25) body.later_observation = data.has("later");
   }
   return body;
 }

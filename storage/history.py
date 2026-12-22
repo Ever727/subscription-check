@@ -3,6 +3,8 @@
 import base64
 import json
 
+from agent.state import CONTRACT, SNAPSHOTS
+
 HISTORY_FIELDS = ("label", "kind", "url", "content", "retrieved_at", "truncated")
 
 
@@ -14,6 +16,8 @@ def raw_content(material):
 
 def material_size(turn):
     total = len(turn["message"].encode("utf-8"))
+    if turn.get("correction"):
+        total += sum(len(turn["correction"][key].encode("utf-8")) for key in ("old", "new", "basis"))
     for item in turn["materials"]:
         if item["kind"] == "image":
             data = item["content"]
@@ -39,22 +43,27 @@ def snapshot(session):
         payload = {k: v for k, v in turn.items() if k not in ("number", "message", "materials")}
         turns.append({"number": turn["number"], "message": turn["message"], "model_label": turn["model"],
                       "answer": {**payload, "materials": metadata}, "files": files})
-    return {"revision": session["revision"], "context": {"version": "agent-v2"}, "turns": turns}
+    version = SNAPSHOTS.get(session.get("contract_version"), "agent-v2")
+    return {"revision": session["revision"], "context": {"version": version}, "turns": turns}
 
 
-def restore(identifier, saved):
-    legacy = saved["context"].get("version") != "agent-v2"
+def restore(identifier, saved, *, v25=False):
+    version = saved["context"].get("version")
+    contract = next((c for c, fmt in SNAPSHOTS.items() if fmt == version), None)
+    expected = CONTRACT if v25 is True else v25
+    legacy = version != SNAPSHOTS.get(expected, "agent-v2")
     turns = []
     for record in saved["turns"]:
         base = {"number": record["number"], "message": record["message"], "model": record["model_label"]}
-        if legacy:
+        if version not in ("agent-v2", *SNAPSHOTS.values()):
             # Do not infer account facts or turn old files into model inputs.
             answer = record["answer"]
             reply = answer.get("reply") if isinstance(answer, dict) else None
             paragraphs = (reply.get("paragraphs") or []) if isinstance(reply, dict) else []
             text = "\n".join(p["text"] for p in paragraphs if isinstance(p, dict) and isinstance(p.get("text"), str))
             if not text:
-                text = json.dumps(answer, ensure_ascii=False, indent=2)
+                text = (json.dumps(answer, ensure_ascii=False, indent=2) if version is None
+                        else "旧记录缺少可安全展示的正文。")
             turns.append({**base, "mode": "normal", "demo": False, "scope": {}, "materials": [],
                           "result": {"status": "legacy", "answer": text, "claims": [], "gaps": []}})
             continue
@@ -70,6 +79,7 @@ def restore(identifier, saved):
             items.append({**meta, "content": content})
         turns.append({**base, **payload, "materials": items})
     return {"id": identifier, "revision": saved["revision"], "saved": True,
+            **({"contract_version": contract} if contract else {}),
             "legacy": legacy, "turns": turns}
 
 

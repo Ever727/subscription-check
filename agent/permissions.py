@@ -1,6 +1,5 @@
 """Scoped web capability. Model-controlled text never becomes a URL or a search query."""
 import re
-import time
 from urllib.parse import urlsplit
 
 import web_tools
@@ -76,9 +75,11 @@ class Access:
     def _limits(self, action, http):
         if not self.enabled or not self.terms:
             raise Denied("本轮未授权联网，请使用已有材料。", "approval_unavailable")
-        if (self.budget.investigation_remaining() <= 0 or self.counts["http"] + http > 12
+        plan = self.budget.assess("approval")
+        if (not plan["allowed"] or self.counts["http"] + http > 12
                 or (action and self.counts[action] >= {"search": 2, "read": 4}[action])):
             raise Denied("剩余额度不足，改用已取得的材料。", "budget_exhausted")
+        return plan["deadline"]
 
     def _check_extension(self, key):
         if key in self.denied:
@@ -104,6 +105,7 @@ class Access:
             self.emit("consent", status="timeout" if allowed is None else "refused", code=self.denied[key])
             reason = "审批超时，未执行新增请求。" if allowed is None else "新增范围未获授权。"
             raise Denied(reason + "请使用原范围。", self.denied[key])
+        self._limits(None, 0)
         self.emit("consent", status="approved", code="approved")
 
     def _query(self, fields, language="original", extra_topic=None):
@@ -217,14 +219,14 @@ class Access:
         if extra_topic is not None:
             self._consent(("query", self._topic(extra_topic)), query, "向搜索服务增加本次公开查询主题")
         self.guard()
-        self._limits("search", http)
+        deadline = self._limits("search", http)
         self.counts["search"] += 1
         self.queries.add(query.casefold())
         if self.controlled:
             self.emit("transport", approved_query=query)
         try:
             urls = self.transport.search_public_web(
-                approved_query=query, deadline=time.monotonic() + self.budget.investigation_remaining(),
+                approved_query=query, deadline=deadline,
                 before_request=lambda url: self._before(url, search=True))
         except OSError as error:
             raise web_tools.WebToolError("公开搜索请求未完成。") from error
@@ -238,14 +240,14 @@ class Access:
         self._limits("read", http)
         self._authorize_page(url)
         self.guard()
-        self._limits("read", http)
+        deadline = self._limits("read", http)
         self.counts["read"] += 1
         self.seen.add(url)
         if self.controlled:
             self.emit("transport", target=url)
         try:
             page = self.transport.read_public_page(
-                url, deadline=time.monotonic() + self.budget.investigation_remaining(),
+                url, deadline=deadline,
                 before_request=lambda hop: self._before(hop, search=False))
         except OSError as error:
             raise web_tools.WebToolError("网页请求未完成。") from error

@@ -18,7 +18,9 @@ DRAFT_SECONDS = 30
 
 
 class BudgetExceeded(RuntimeError):
-    pass
+    def __init__(self, message="本轮预算不足。", reason="limit"):
+        super().__init__(message)
+        self.reason = reason
 
 
 def _estimate(messages, tools, *, protocol_bytes_delta=0):
@@ -44,10 +46,10 @@ def _estimate(messages, tools, *, protocol_bytes_delta=0):
 
 
 class Budget:
-    def __init__(self, *, clock=time.monotonic, estimate=_estimate):
+    def __init__(self, *, clock=time.monotonic, estimate=_estimate, started_at=None):
         self._clock = clock
         self._estimate = estimate
-        self._started = clock()
+        self._started = clock() if started_at is None else started_at
         self.calls = 0
         self.total_tokens = 0
         self._missing = False
@@ -58,55 +60,79 @@ class Budget:
         return max(0.0, MAX_SECONDS - (self._clock() - self._started))
 
     def investigation_remaining(self):
-        """Time for the next investigation action, excluding drafting and review."""
-        return max(0.0, self.remaining() - REQUEST_SECONDS - DRAFT_SECONDS)
+        """Time for a tool or approval, after the current model call has settled."""
+        return self.assess("approval")["timeout"]
 
-    def _plan(self, stage, messages, tools):
-        if stage not in ("agent", "draft", "review"):
+    def _plan(self, stage, messages, tools, *, review_messages=None):
+        # A browser decision costs time but no model call. A local repair has
+        # one successor (recheck) and must never reopen investigation.
+        calls_needed = {"agent": 3, "approval": 2, "draft": 2, "repair": 2, "review": 1, "recheck": 1}
+        if stage not in calls_needed:
             raise ValueError("模型请求阶段无效。")
         if self._pending or self._missing:
-            raise BudgetExceeded("上次用量未返回，停止新增请求。")
+            raise BudgetExceeded("上次用量未返回，停止新增请求。", "usage_missing")
         if self.total_tokens >= MAX_TOKENS:
-            raise BudgetExceeded("本轮累计用量已达停止阈值。")
-        slots = {"agent": 2, "draft": 1, "review": 0}[stage]
-        if self.calls + slots >= MAX_CALLS:
-            raise BudgetExceeded("本轮没有可用于该步骤的模型请求名额。")
-        if stage == "review" and tools:
-            raise BudgetExceeded("独立审查不执行工具。")
+            raise BudgetExceeded("本轮累计用量已达停止阈值。", "token_limit")
+        if self.calls + calls_needed[stage] > MAX_CALLS:
+            raise BudgetExceeded("本轮没有可用于该步骤的模型请求名额。", "call_limit")
+        previous = self._stages[-1]["stage"] if self._stages else None
+        if (previous == "recheck" or previous == "repair" and stage != "recheck"
+                or stage == "recheck" and previous != "repair"
+                or stage == "repair" and previous != "review"):
+            raise BudgetExceeded("本轮只能在审查后修订一次，并独立复审一次。", "stage_order")
+        if stage in ("review", "repair", "recheck") and tools:
+            raise BudgetExceeded("独立审查、局部修订和复审不执行工具。", "tools_forbidden")
+        if stage == "repair" and not review_messages:
+            raise BudgetExceeded("局部修订前需提供待复审材料以预留用量。", "review_required")
 
-        estimated_input = self._estimate(messages, tools)
-        available = MAX_TOKENS - self.total_tokens - estimated_input
-        seconds = self.remaining()
-        if stage != "review":
-            # A reviewer receives a separate, bounded evidence packet. Larger
-            # histories require a larger allowance for excerpts and citations.
-            available -= MAX_OUTPUT + max(REVIEW_INPUT, estimated_input)
-            seconds -= REQUEST_SECONDS
-        if stage == "agent":
-            # Leave another turn to read observations and form the final draft.
+        estimated_input = (_estimate([], []) if stage == "approval" and not messages and not tools
+                           else self._estimate(messages, tools))
+        available = MAX_TOKENS - self.total_tokens
+        deadline = self._started + MAX_SECONDS
+        if stage != "approval":
+            available -= estimated_input
+        if stage in ("agent", "approval", "draft", "repair"):
+            # Until the candidate exists, retain the conservative legacy
+            # estimate. Reprice the actual rebuilt packet before rechecking.
+            review_input = (self._estimate(review_messages, []) if review_messages
+                            else estimated_input)
+            available -= MAX_OUTPUT + max(REVIEW_INPUT, review_input)
+            deadline -= REQUEST_SECONDS
+        if stage in ("agent", "approval"):
             available -= MAX_OUTPUT + estimated_input
-            seconds -= DRAFT_SECONDS
-        if seconds <= 0 or available < 128:
-            raise BudgetExceeded("本轮时间或用量不足，停止这一阶段的请求。")
+            deadline -= DRAFT_SECONDS
+        seconds = deadline - self._clock()
+        if seconds <= 0:
+            raise BudgetExceeded("剩余时间不足以完成本轮必要步骤。", "deadline")
+        if available < (0 if stage == "approval" else 128):
+            raise BudgetExceeded("剩余用量不足以完成本轮必要步骤。", "insufficient_tokens")
+        if stage == "approval":
+            return {"max_tokens": 0, "timeout": seconds, "deadline": deadline}
         return {"max_tokens": min(available, MAX_OUTPUT), "timeout": min(seconds, REQUEST_SECONDS)}
 
-    def can_investigate(self, messages: list, tools=()) -> bool:
+    def assess(self, stage, messages=(), tools=(), *, review_messages=None):
+        """Probe one path without reserving a call or retaining any messages."""
         try:
-            self._plan("agent", messages, tools)
-            return True
-        except BudgetExceeded:
-            return False
+            limits = self._plan(stage, messages, tools, review_messages=review_messages)
+        except BudgetExceeded as exc:
+            return {"stage": stage, "allowed": False, "reason": exc.reason, "message": str(exc),
+                    "max_tokens": 0, "timeout": 0}
+        return {"stage": stage, "allowed": True, "reason": "", **limits}
 
-    def can_finish(self, messages: list) -> bool:
+    def can_investigate(self, messages: list, tools=(), *, review_messages=None) -> bool:
+        return self.assess("agent", messages, tools, review_messages=review_messages)["allowed"]
+
+    def can_finish(self, messages: list, *, review_messages=None) -> bool:
         """Check post-observation headroom without charging a request."""
-        try:
-            self._plan("draft", messages, [])
-            return True
-        except BudgetExceeded:
-            return False
+        return self.assess("draft", messages, [], review_messages=review_messages)["allowed"]
 
-    def before(self, stage: str, messages: list, tools: list) -> dict:
-        limits = self._plan(stage, messages, tools)
+    def before(self, stage: str, messages: list, tools: list, *, review_messages=None) -> dict:
+        if stage == "approval":
+            raise ValueError("等待审批不占模型请求名额。")
+        plan = self.assess(stage, messages, tools, review_messages=review_messages)
+        if not plan["allowed"]:
+            raise BudgetExceeded(plan["message"], plan["reason"])
+        limits = {k: plan[k] for k in ("max_tokens", "timeout")}
         self.calls += 1
         self._pending = True
         self._stages.append({"stage": stage, **limits, "total_tokens": None})

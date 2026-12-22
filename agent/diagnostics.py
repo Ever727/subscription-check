@@ -1,10 +1,27 @@
 """A small, value-free projection for normal turns. The optional sink is test-only."""
 from time import monotonic
 
+from .state import CONTRACT as TASK_CONTRACT, R2, R3
 from .tools import LABELS
 
 VERSION = 1
 CONTRACT = "v2.4"
+# Activity logs and per-question traces have different replay semantics.
+TASK_TRACE_VERSION = 2
+
+
+def trace_version(contract):
+    if contract == R3:
+        return 4
+    if contract == R2:
+        return 3
+    if contract == TASK_CONTRACT:
+        return TASK_TRACE_VERSION
+    if contract in ("v2.1", "v2.2", "v2.3", CONTRACT):
+        return VERSION
+    return None
+
+
 NORMAL_STOPS = {"extension_refused", "approval_refused", "approval_timeout", "approval_unavailable",
                 "recipient_denied", "limit", "budget_exhausted", "batch_skipped", "transport_failed",
                 "no_candidates", "empty_document", "duplicate_action", "repeated_action", "repeated_query",

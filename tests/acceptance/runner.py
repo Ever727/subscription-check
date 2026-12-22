@@ -407,8 +407,19 @@ def _replay(path, *, rescore=False):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="用受控材料核对 V2 案例。只有 live 会调用真实模型。")
+    from . import controlled_r2
+    parser = argparse.ArgumentParser(description="受控材料核对。仅 live、live-v25-r2 和 live-v25-r3 会调用真实模型。")
     commands = parser.add_subparsers(dest="mode", required=True)
+    commands.add_parser("offline-v25", help="本机 V2.5 多轮验收，使用独立测试会话和固定脚本")
+    for contract, revision in controlled_r2.REVISIONS.items():
+        label = revision.upper()
+        commands.add_parser(f"offline-v25-{revision}", help=f"用本机脚本验收 {label} 两案四轮").set_defaults(
+            contract=contract, operation="offline")
+        commands.add_parser(f"plan-v25-{revision}", help=f"生成供单独批准的 DeepSeek {label} 测试清单").set_defaults(
+            contract=contract, operation="plan")
+        live = commands.add_parser(f"live-v25-{revision}", help=f"付费执行一次已批准的 {label} 清单")
+        live.set_defaults(contract=contract, operation="live")
+        live.add_argument("--approve", required=True, help=f"plan-v25-{revision} 显示的一次性批准摘要")
     offline = commands.add_parser("offline", help="使用本地模拟模型")
     offline.add_argument(
         "--inject-first-error", action="store_true", help="在 A 第一步注入一次非法字段，核对纠错和停批")
@@ -421,6 +432,15 @@ def main(argv=None):
     commands.add_parser("rescore", help="确认原动作和答复一致后，按当前规则重新评分").add_argument("trace")
     args = parser.parse_args(argv)
     try:
+        if hasattr(args, "contract"):
+            if args.operation == "plan":
+                return controlled_r2.prepare(OUTPUT, contract=args.contract)
+            if args.operation == "live":
+                return controlled_r2.live(OUTPUT, args.approve, _credential, contract=args.contract)
+            return controlled_r2.offline(OUTPUT, contract=args.contract)
+        if args.mode == "offline-v25":
+            from .controlled_v25 import record
+            return record(OUTPUT / ("offline-v25-" + token_hex(8)))
         if args.mode in ("replay", "rescore"):
             return _replay(args.trace, rescore=args.mode == "rescore")
         if args.mode == "live":
@@ -431,7 +451,7 @@ def main(argv=None):
             return 0
         return _run("offline", inject=args.inject_first_error, cases=cases)
     except TraceError:
-        print("该轨迹不完整、版本不兼容或含有非受控内容，未执行真实请求。")
+        print("受控记录不完整、版本不兼容或内容不合规。已停止，不会自动重试。")
         return 2
     except (ValueError, KeyError, TypeError, IndexError, AttributeError, OSError, EOFError, ModelError, getpass.GetPassWarning):
         print("未能完成本批次。请核对计划、一次性批准摘要、模型凭据及报告目录。不会自动重试。")

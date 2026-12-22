@@ -62,7 +62,60 @@ FINAL_INSTRUCTION = {"role": "user", "content":
 AMOUNT_ERRORS = {"invalid_amount_slot", "amount_mismatch", "currency_mismatch"}
 
 
-class Turn:
+class ModelRequests:
+    """Shared request accounting, continuation and draft reserves."""
+
+    def review_reserve(self):
+        # The legacy reviewer sizes its reserve from the whole transcript.
+        return None
+
+    def request(self, stage, messages, tools, *, review_messages=None):
+        self.guard()
+        reserve = {} if review_messages is None else {"review_messages": review_messages}
+        limits = self.budget.before(stage, messages, tools, **reserve)
+        try:
+            raw = self.client.complete(messages, tools=tools, json_mode=stage != "agent", **limits)
+        except (ModelError, TimeoutError, OSError) as exc:
+            self.budget.record({"usage": getattr(exc, "usage", None)})
+            if stage in ("review", "recheck") and (
+                    isinstance(exc, TimeoutError) or getattr(exc, "code", "") == "timeout"):
+                self.diagnostics.append("provider_timeout")
+            self.journal.emit("model_error", status="failed", phase=stage)
+            raise
+        self.budget.record(raw)
+        self.guard()
+        if self.journal.sink is not None:
+            self.journal.sink.response(stage, tools, raw, self.budget.report())
+        if not self.budget.remaining():
+            raise BudgetExceeded("已超时", "deadline")
+        if self.budget.report()["usage_missing"]:
+            raise BudgetExceeded("未返回用量", "usage_missing")
+        choice = raw["choices"][0]
+        if choice["finish_reason"] not in ("stop", "tool_calls"):
+            raise ValueError("异常结束")
+        if choice["message"].get("tool_calls") and not tools:
+            raise ValueError("当前阶段不允许工具调用")
+        return choice["message"]
+
+    def draft(self):
+        """Allow only a draft when the next investigation would eat the review reserve."""
+        self.reviewing = False
+        self.progress("agent", "根据已取得的依据选择下一步")
+        definitions = self.tools.definitions()
+        packet = self.review_reserve()
+        reserve = {"review_messages": packet} if packet is not None else {}
+        if self.tools.stale < 2 and self.budget.can_investigate(self.messages, definitions, **reserve):
+            try:
+                return self.request("agent", self.messages, definitions, **reserve)
+            except BudgetExceeded:
+                if self.budget.report()["usage_missing"] or self.budget.total_tokens >= MAX_TOKENS:
+                    raise
+        self.guard()
+        self.progress("draft", "整理已有依据，保留独立审查额度")
+        return self.request("draft", [*self.messages, self.final_instruction], [], **reserve)
+
+
+class Turn(ModelRequests):
     def __init__(self, client, message, materials, history, scope, mode, progress, guard,
                  approve, budget, transport, recorder=None, *, billing=False):
         self.client, self.guard, self.progress = client, guard, progress
@@ -131,47 +184,6 @@ class Turn:
         self.diagnostics.append(reason)
         self.gaps.append(text)
         return self.result("partial" if self.claims else "unverified")
-
-    def request(self, stage, messages, tools):
-        self.guard()
-        limits = self.budget.before(stage, messages, tools)
-        try:
-            raw = self.client.complete(messages, tools=tools, json_mode=stage != "agent", **limits)
-        except (ModelError, TimeoutError, OSError) as exc:
-            self.budget.record({"usage": getattr(exc, "usage", None)})
-            if stage == "review" and (isinstance(exc, TimeoutError) or getattr(exc, "code", "") == "timeout"):
-                self.diagnostics.append("provider_timeout")
-            self.journal.emit("model_error", status="failed", phase=stage)
-            raise
-        self.budget.record(raw)
-        self.guard()
-        if self.journal.sink is not None:
-            self.journal.sink.response(stage, tools, raw, self.budget.report())
-        if not self.budget.remaining():
-            raise BudgetExceeded("已超时")
-        if self.budget.report()["usage_missing"]:
-            raise BudgetExceeded("未返回用量")
-        choice = raw["choices"][0]
-        if choice["finish_reason"] not in ("stop", "tool_calls"):
-            raise ValueError("异常结束")
-        if choice["message"].get("tool_calls") and not tools:
-            raise ValueError("当前阶段不允许工具调用")
-        return choice["message"]
-
-    def draft(self):
-        """Allow only a draft when the next investigation would eat the review reserve."""
-        self.reviewing = False
-        self.progress("agent", "根据已取得的依据选择下一步")
-        definitions = self.tools.definitions()
-        if self.tools.stale < 2 and self.budget.can_investigate(self.messages, definitions):
-            try:
-                return self.request("agent", self.messages, definitions)
-            except BudgetExceeded:
-                if self.budget.report()["usage_missing"] or self.budget.total_tokens >= MAX_TOKENS:
-                    raise
-        self.guard()
-        self.progress("draft", "整理已有依据，保留独立审查额度")
-        return self.request("draft", [*self.messages, self.final_instruction], [])
 
     def revision_messages(self, draft, failures, missing, *, amounts_only=False):
         instruction = ("只改 problems 指出的计算句。仅提交修订句组成的 claims，gaps 用空数组，其他结论和缺项由系统保留。"

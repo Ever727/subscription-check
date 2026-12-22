@@ -87,6 +87,17 @@ def _unique(seq):
     return list(dict.fromkeys(seq))
 
 
+def user_horizon(ledger, cite, selected_horizons=None):
+    """An R2 history reference must match an explicitly approved occurrence."""
+    if cite["kind"] != "user":
+        return False
+    if not cite["historical"]:
+        return True
+    if selected_horizons is None:
+        return ledger.mode == "correction"
+    return (cite["id"], cite["offset"], cite["quote"]) in selected_horizons
+
+
 def _purchase_event(ledger, scenario):
     """Find an actual purchase request, never a matching word in the fee schedule.
 
@@ -151,8 +162,13 @@ def _restoration_policy(ledger, cites):
 
 
 class _Plan:
-    def __init__(self, ledger, args, plan_id):
+    infer_policy = True
+    once_period = "开通时"
+    once_label = "开通费"
+
+    def __init__(self, ledger, args, plan_id, *, selected_horizons=None):
         self.ledger = ledger
+        self.selected_horizons = selected_horizons
         self.id = plan_id
         self.goal = args["goal"]
         self.currency = args["currency"]
@@ -183,10 +199,15 @@ class _Plan:
         self.base_keys = _unique([self.horizon, *self.conditions])
         self._evidence([*self.base_keys, *self.scope])
         self.scenario = self.goal == "scenario"
-        self.covered = {cite["id"] for cite in self._evidence(self.scope) if self._covers(cite)}
         self.eligibility = {}
-        self.event, self.event_ref = _purchase_event(ledger, self.scenario)
         self.extra_evidence = []
+        if self.infer_policy:
+            self._infer_policy(args)
+
+    def _infer_policy(self, args):
+        ledger = self.ledger
+        self.covered = {cite["id"] for cite in self._evidence(self.scope) if self._covers(cite)}
+        self.event, self.event_ref = _purchase_event(ledger, self.scenario)
         for cite in self.cites.values():
             if cite["kind"] not in ("text", "image") or cite["historical"] or cite.get("truncated"):
                 continue
@@ -265,7 +286,8 @@ class _Plan:
             _require(value > 0 and value == int(value), "invalid_input", path + ".value",
                      "整期和数量请使用正整数。")
         try:
-            f = self.ledger.current_input(cite, value, unit, self.currency, stage=stage)
+            offset = raw.get("offset") if self.selected_horizons is not None else None
+            f = self.ledger.current_input(cite, value, unit, self.currency, stage=stage, selected_offset=offset)
         except EvidenceError as exc:
             raise EvidenceError(exc.code, str(exc), path + "." + exc.path.split(".")[-1]) from None
         original = cite["quote"] if cite["kind"] == "image" else self.ledger.records[cite["id"]]["content"]
@@ -283,7 +305,7 @@ class _Plan:
             _require(re.search(r"尚余|剩余|还剩|未付|待付|仍需|还要付|还需|尚有", text),
                      "duration_missing", "horizon", "请引用明确的剩余付款期数。")
         else:
-            _require(cite["kind"] == "user" and (not cite["historical"] or self.ledger.mode == "correction"),
+            _require(user_horizon(self.ledger, cite, self.selected_horizons),
                      "duration_missing", "horizon", "请引用用户选定的计算期间。")
         first = _FIRST.search(text)
         if first and not remaining and (self.goal == "first_period" or "value" not in raw):
@@ -408,7 +430,7 @@ class _Plan:
             _require(not re.search(r"不(?:再)?免费|未免费|非免费|免费(?:期)?(?:届满|结束)后", text + suffix),
                      "invalid_input", path, "此处没有可用的免费期依据。")
         restriction = _clause(original, pos)
-        if _RESTRICT.search(restriction):
+        if self.infer_policy and _RESTRICT.search(restriction):
             criteria = re.search(r"(?:新用户|新客|学生|老用户|老客)", restriction)
             evidence = [r for r in self._evidence(conditions) if r["kind"] == "user"]
             if criteria:
@@ -459,17 +481,17 @@ class _Plan:
             cite = self._ref(event, path + ".event") if event else None
             _require(self.goal != "remaining_due", "event_missing", path + ".event",
                      "请按明确的未付期数核算，不能另加开户时的费用。")
-            _require(self.event != "renewal", "event_not_applicable", path + ".event",
+            _require(not self.infer_policy or self.event != "renewal", "event_not_applicable", path + ".event",
                      "本次不适用首次开通费，请移除这一项并保留周期收费。")
             price = self._price(charge["price"], charge, path + ".price")
-            if self.event != "opening":
+            if (self.infer_policy and self.event != "opening") or (not self.infer_policy and not cite):
                 # Keep independently known recurring fees without silently
                 # interpreting the missing opening event as a zero-price item.
                 self.gaps.append("activation")
                 return
-            inferred = not (cite and cite["id"] == self.event_ref["id"]
-                            and _OPENING.search(cite["quote"]) and cite["quote"] in self.event_ref["quote"]
-                            and self.event_ref.get("offset", 0) <= cite.get("offset", 0))
+            inferred = self.infer_policy and not (cite and cite["id"] == self.event_ref["id"]
+                        and _OPENING.search(cite["quote"]) and cite["quote"] in self.event_ref["quote"]
+                        and self.event_ref.get("offset", 0) <= cite.get("offset", 0))
             if inferred:
                 # This private key cannot collide with a supplied ref name.
                 event = "$purchase"
@@ -532,8 +554,8 @@ class _Plan:
         one_time = start is None
         cycles = 1 if one_time else end-start
         display = price["source_currency"]
-        period = "开通时" if one_time else _period(start, end, _UNITS[self.unit])
-        label = "开通费" if one_time else "年费" if charge["basis"] == "year" else "月费"
+        period = self.once_period if one_time else _period(start, end, _UNITS[self.unit])
+        label = self.once_label if one_time else "年费" if charge["basis"] == "year" else "月费"
         if price["field"] == "free":
             label = "免费期"
         proposed = charge.get("label", "")

@@ -22,6 +22,8 @@ def _failure(error):
         result["path"] = error.path
     if isinstance(error, EvidenceError) and getattr(error, "errors", None):
         result["errors"] = error.errors
+    if hasattr(error, "candidates"):
+        result.update(ok=False, reason=hint, candidates=error.candidates)
     if isinstance(error, Invalid) and error.allowed:
         result["allowed"] = error.allowed
     return result
@@ -32,12 +34,14 @@ def _preflight(turn, calls):
     tools, journal = turn.tools, turn.journal
     access = tools.access
     counts = dict(access.counts)
+    if tools.task is not None:
+        tools.task.begin()
     for i, call in enumerate(calls):
         turn.guard()
         journal.select(i, call["function"]["name"])
         journal.emit("proposed", arguments=call["function"]["arguments"])
         try:
-            name, args = tools.parse(call["function"])
+            name, args = tools.parse(call["function"], first=i == 0)
             journal.emit("parsed", parsed=args)
             if name == "calculate_plan" and len(calls) > 1:
                 raise Invalid("mixed_plan", message="本批均未执行。下一次只发 calculate_plan，不要同时查规范或提交答案。")
@@ -59,14 +63,15 @@ def _preflight(turn, calls):
             if blocked[i]["code"] == "stale_reference" and blocked[i].get("path") == "id":
                 blocked[i].update(allowed=list(turn.ledger.records),
                                   rejected="请选用本轮已有的 E 编号。同一材料可重复引用，用不同的原文片段区分收费项。")
-            if blocked[i]["code"] == "ambiguous_correction":
-                blocked[i].update(next="ask_user", field="correction")
-            if blocked[i]["code"] == "duration_missing":
-                blocked[i].update(next="ask_user", field="duration")
+            if blocked[i]["code"] in ("ambiguous_correction", "duration_missing"):
+                blocked[i].update(next="ask_user" if "ask_user" in tools.specs else "submit_answer",
+                                  field="correction" if blocked[i]["code"] == "ambiguous_correction" else "duration")
             if blocked[i]["code"] == "plan_limit":
                 blocked[i].update(next="use_evidence")
             journal.emit("preflight", status="blocked", code=blocked[i]["code"],
                          path=blocked[i].get("path"), next=blocked[i]["next"])
+    if tools.task is not None and not blocked:
+        tools.task.accept()
     return prepared, blocked
 
 
@@ -131,7 +136,9 @@ def dispatch(turn, msg):
                 obs = {"received": True}
             else:
                 try:
-                    if not budget.can_finish(turn.messages) or budget.investigation_remaining() <= 0:
+                    reserve = {"review_messages": turn.review_reserve()} if tools.task is not None else {}
+                    if (not budget.can_finish(turn.messages, **reserve)
+                            or budget.investigation_remaining() <= 0):
                         tools.stale = 2
                         raise Denied("保留收尾额度。", "budget_exhausted")
                     if name == "list_evidence":
@@ -147,7 +154,7 @@ def dispatch(turn, msg):
                         if obs.get("normalized"):
                             journal.emit("plan_normalized", adjustments=obs["normalized"])
                         direct = args.get("output") == "fees_only"
-                        if obs.get("check_coverage"):
+                        if obs.get("check_coverage") and tools.task is None:
                             # Preserve the original subtotal until a separately sourced replacement is accepted.
                             suggestion = {
                                 **obs,

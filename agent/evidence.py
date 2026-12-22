@@ -391,7 +391,7 @@ class Ledger:
                 if start <= f.start and f.end <= start + len(ref["quote"]):
                     yield f, self._blocked.get((ref["id"], f.start))
 
-    def current_input(self, ref, value, unit, currency, *, stage=False):
+    def current_input(self, ref, value, unit, currency, *, stage=False, selected_offset=None):
         """Bind an occurrence to its current value. Only a tariff stage may use an offer length."""
         candidates = [(f, reason) for f, reason in self.bindings(ref) if f.value == value]
         if not candidates:
@@ -401,8 +401,10 @@ class Ledger:
             if any(reason == "ambiguous_correction" for f, reason in candidates):
                 raise EvidenceError("ambiguous_correction", "请指明更正针对的原项。", "inputs.*.quote")
             raise EvidenceError("unit_mismatch", "请核对数字所在短语的单位。", "inputs.*.unit")
-        if ref["kind"] != "image" and self.records[ref["id"]]["content"].find(
-                ref["quote"], ref["offset"] + 1) >= 0:
+        # A task with an explicitly selected location can distinguish two
+        # identical quotes. A legacy first-match lookup still cannot.
+        if (ref["kind"] != "image" and ref["offset"] != selected_offset
+                and self.records[ref["id"]]["content"].find(ref["quote"], ref["offset"] + 1) >= 0):
             raise EvidenceError("ambiguous_input", "引文出现多次，请补充收费项和紧邻条件。", "inputs.*.quote")
         if len(matching) > 1 and len({(f.field, f.currency, reason) for f, reason in matching}) > 1:
             raise EvidenceError("ambiguous_input", "请缩短引文，定位到单一收费项。", "inputs.*.quote")

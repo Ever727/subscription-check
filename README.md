@@ -47,6 +47,21 @@ python -B app.py --billing
 
 ## 架构与验收
 
+**V2.5 R3 独立审查**　主模型决定还要问什么，直接撰写追问。计算器只提供缺项和区间。[审查 Skill](skills/v2.5-r3/evidence_review/SKILL.md) 核对语义和证据，可以批准、略去、否决或要求改写某个问句。改写后独立复审，程序只展示通过的原句，并核对引用、权限、金额依赖和版本。见[追问与修订示例](docs/agent-v2.5-protocol.md#追问与修订)。普通启动仍是 V2.4，受控验收关闭网页工具。
+
+在仓库根目录运行以下免费命令。第一条执行两案四轮并生成报告，第二条只生成另行审批的真实批次清单。
+
+```powershell
+python -B -m tests.acceptance offline-v25-r3
+python -B -m tests.acceptance plan-v25-r3
+```
+
+查看[协议及消息示例](docs/agent-v2.5-protocol.md#r3)、[测试矩阵](docs/acceptance/v2.5-generalization.md#r3)与[复跑、申请和回放说明](tests/acceptance/README.md)。模拟回执仅验证程序行为。真实模型的选证、语义识别和独立泛化需另行验证。使用 `offline-v25-r2` 可跑旧协议对照。
+
+**早期受控分支**　V2.5 已接入本地受控测试，基线为 `qty` 的 `8cc3cb3`。首次演练包含两个问题，先回答有依据的一项，再由用户选择历史、补交另一项的材料。第二轮只需提交新答句。对于单独引用原文且没有额外前提的旧答案，服务重新定位已选原件，再与新候选一同核验。测试使用本机脚本响应，正常启动仍沿用 V2.4。详细复跑方式见[受控验收说明](tests/acceptance/README.md)。
+
+受控流程还支持一次局部修订和一次独立复审。漏答时只补指定问题。单阶段月费漏引同页收费范围时，程序重新计算并核验新方案。修订失败或资源不足时，保留已核对的独立结论。见[D 阶段架构复盘](docs/agent-v2.5-stage-d.md)。
+
 - [V2.5 详细开发计划](docs/agent-v2.5-development-plan.md)列出 15 项工单、实施顺序、首个两轮演练、免费回归、真实对照和回退条件。
 - [V2.5 架构设计细则（评审稿）](docs/agent-v2.5-architecture.md)说明拟议的任务状态、证据更新与局部纠错，另附[接口与审查协议](docs/agent-v2.5-protocol.md)和[泛化验收设计](docs/acceptance/v2.5-generalization.md)。现行运行方式保持不变。
 - [V2 智能体架构设计](docs/agent-v2-architecture.md)与[现行接口、预算和验收说明](docs/v2-implementation.md)说明运行方式及检查机制。
@@ -60,6 +75,10 @@ python -B app.py --billing
 | --- | --- |
 | [app.py](app.py)、[storage/](storage/) 与 [web/](web/) | 本机 HTTP、会话、浏览器聊天、选页遮盖和逐轮授权 |
 | [agent/runtime.py](agent/runtime.py)、[agent/tools.py](agent/tools.py) 与 [skills/](skills/) | 模型行动循环、工具定义、七份带反例的技能规范 |
+| [R3 运行时](agent/runtime_r3.py)、[审查回执](agent/review_r3.py)、[审查与修订规范](skills/v2.5-r3/) | 独立判定、局部修订与重新审查 |
+| [R2 工具](agent/actions_r2.py)、[运行时](agent/runtime_r2.py)、[费用](agent/billing_r2.py)、[审查发布](agent/release_r2.py)、[局部修订](agent/repair_r2.py)与[独立 Skill](skills/v2.5-r2/) | 原协议与 R3 复用的事实、计费及发布机制 |
+| [V2.5 运行时](agent/runtime_v25.py)、[任务状态](agent/state.py)、[历史选择](storage/task_view.py) 与 [逐项发布](agent/publication.py) | 受控测试中的跨轮授权、原文定位、逐问题审查与冲突处理 |
+| [局部修订](agent/repairs.py)与[计费补引](agent/plan_repair.py) | 一次性许可、同页片段选择、费用记录重建和独立复审 |
 | [agent/evidence.py](agent/evidence.py) 与 [agent/reviewer.py](agent/reviewer.py) | 原文定位、计算依赖、候选核对与逐项发布 |
 | [providers/deepseek.py](providers/deepseek.py)、[预算](agent/budget.py) 与 [联网授权](agent/permissions.py) | Chat Completions 工具续接、审查预留、公开查询和逐跳检查 |
 | [materials.py](materials.py) | 附件类型、大小与编码检查，通用文件名，DOCX 正文读取 |
@@ -81,13 +100,14 @@ python -B app.py --billing
 python -B -m unittest discover -s tests
 python -B -m tests.acceptance offline
 python -B -m tests.acceptance offline --case billing
+python -B -m tests.acceptance offline-v25
 python -B -m tests.acceptance.regression
 ```
 
 安装前端依赖后运行下列测试。浏览器用例自动启动独立演练服务，需要本机 Chrome 或 Edge。
 
 ```powershell
-node --test tests/ui.test.js tests/browser.test.js
+node --test tests/ui.test.js tests/browser.test.js tests/browser-v25.test.js
 ```
 
 ## 接入注意事项

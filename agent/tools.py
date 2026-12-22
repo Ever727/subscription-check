@@ -191,6 +191,8 @@ def decode(text):
 
 
 class Tools:
+    task = None
+
     def __init__(self, ledger, scope, guard, approve, budget, transport, progress, *, billing=False):
         self.ledger, self.progress, self.budget = ledger, progress, budget
         self.access = Access(scope, guard, approve, budget, transport)
@@ -235,7 +237,7 @@ class Tools:
         return [{"type": "function", "function": {"name": n, "description": d, "parameters": s}}
                 for n, (d, s) in self.specs.items()]
 
-    def parse(self, fn):
+    def parse(self, fn, *, first=True):
         name = fn["name"]
         if name not in self.specs:
             if name == "request_search" and "search_web" in self.specs:

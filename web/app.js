@@ -1,8 +1,8 @@
 import { $, action, decision, el, icon, setupDialog, QUESTION, DEMO_SCOPE, EMPTY_SCOPE,
-  draftBody, scopeLabel, scopeFrom, withoutWeb } from "./ui.js";
+  draftBody, scopeLabel, scopeFrom, withoutWeb, selectableTurns, correctionOptions } from "./ui.js";
 import { editImage, previewDialog } from "./privacy.js";
 import { encode, processFiles } from "./documents.js";
-import { renderTurns, detail } from "./turns.js";
+import { renderTurns, detail, TASK_VERSIONS } from "./turns.js";
 
 const form = $("composer");
 const field = name => form.elements.namedItem(name);
@@ -55,10 +55,14 @@ function controls() {
   const saved = !!session?.saved, old = !!session?.legacy, hasTurns = !!session?.turns.length;
   for (const input of form.elements) input.disabled = disabled || old;
   $("send").disabled = disabled || old || !$("message").value.trim();
-  $("engine").disabled = $("settings").disabled = disabled;
+  // A versioned acceptance service fixes the model and recipient for its batch.
+  $("engine").disabled = $("settings").disabled = disabled || !!config?.v25;
   $("new").disabled = busy || !!job || !config;
-  $("engine").replaceChildren(icon(demo ? "monitor" : "globe"),demo ? "本机演练" : "DeepSeek",icon("down"));
-  $("engine").classList.toggle("live",!demo);
+  const version = TASK_VERSIONS.get(config?.contract_version) || "V2.5";
+  const engine = config?.controlled ? "本机验证 · " + version :
+    demo ? "本机演练" : config?.v25 ? "DeepSeek · " + version : "DeepSeek";
+  $("engine").replaceChildren(icon(demo || config?.controlled ? "monitor" : "globe"), engine, icon("down"));
+  $("engine").classList.toggle("live",!demo && !config?.controlled);
   $("storage").disabled = !session;
   $("storage").replaceChildren(icon(saved ? "bookmark":"clock"),saved ? "已保存" : "临时会话");
   $("storage").title = saved ? "已保存至本机" : "临时会话 · 空闲 60 分钟清除 · 50 MiB 上限";
@@ -79,17 +83,65 @@ function controls() {
   let hint = saved ? "本次及后续轮次都会保存在本机。" : "临时会话 · 空闲 60 分钟清除 · 累计材料上限 50 MiB";
   if (demo) hint = "本机演练使用固定示例，不联网，不计费。" +
     (config?.demo_only ? "" : "分析自己的问题请切换到 DeepSeek。");
+  if (config?.controlled) hint = "本机脚本模拟模型，不联网，不计费。 " + hint;
   $("helper").textContent = old ? "旧版记录只供查阅，请新建会话继续。" : job ? "" : hint;
   $("message").placeholder = hasTurns ? "继续追问，或补充新的材料…" : "输入你的问题，或粘贴一段订阅条款…";
   $("change").hidden = $("mode").value !== "correction";
   $("same").hidden = $("mode").value !== "after";
-  $("history-opt").hidden = !hasTurns || $("mode").value === "switch" || session.turns.at(-1)?.demo !== demo;
+  $("later").hidden = !config?.v25 || $("mode").value !== "after";
+  $("history-opt").hidden = !!config?.v25 || !hasTurns || $("mode").value === "switch" || session.turns.at(-1)?.demo !== demo;
   if ($("history-opt").hidden) field("history").checked = false;
   $("scope").setAttribute("aria-pressed",String(scope.web));
   $("scope").replaceChildren(icon("globe"),scope.web ? "可联网" : "范围");
   $("scope-summary").textContent = [scopeLabel(scope),...(scope.web ? scope.topics : [])].filter(Boolean).join(" · ");
   $("scope-summary").hidden = demo || !$("scope-summary").textContent;
 }
+
+function refreshLocation() {
+  const option = field("location").selectedOptions[0];
+  $("correction-region").hidden = option?.dataset.image !== "true";
+  field("region").value = "";
+}
+function refreshSelection() {
+  const selection = [...$("history-list").querySelectorAll("input:checked")].map(x=>Number(x.value));
+  $("history-selection").querySelector("summary").textContent = "本轮携带历史材料 · " +
+    (selection.length ? "已选 " + selection.length + " 轮" : "未选择");
+  $("correction-source").hidden = !config?.v25 || $("mode").value !== "correction";
+  const locations = field("location");
+  locations.replaceChildren();
+  if (!$("correction-source").hidden) {
+    let options = [];
+    let hint = !selection.length ? "请先在下方勾选历史轮次" : field("old").value.trim() ?
+      "未找到原值，请核对所选材料" : "输入原值后可选择位置";
+    try { options = correctionOptions(session.turns,selection,field("old").value.trim()); }
+    catch (e) { hint = e.message; }
+    if (options.length !== 1) locations.add(new Option(options.length ? "请选择要更正的位置" : hint,""));
+    options.forEach(({name,image}, index)=>{
+      const option = new Option(name,index);
+      if (image) option.dataset.image = "true";
+      locations.add(option);
+    });
+  }
+  refreshLocation();
+}
+function renderSelection() {
+  const box = $("history-selection"), list = $("history-list");
+  list.replaceChildren();
+  const choices = config?.v25 && session && !session.legacy && $("mode").value !== "switch" ?
+    selectableTurns(session.turns,scope) : [];
+  box.hidden = !choices.length;
+  box.open = !box.hidden && $("mode").value === "correction";
+  for (const turn of choices) {
+    const row = el("label","","tick"), check = el("input");
+    check.type = "checkbox"; check.name = "selected_turn"; check.value = turn.number;
+    const title = "第 " + turn.number + " 轮 · " + turn.materials.length + " 份附件 · " + turn.message.slice(0,100);
+    row.append(check,el("span",title));
+    list.append(row);
+  }
+  refreshSelection();
+}
+$("history-list").onchange = field("old").oninput = refreshSelection;
+field("location").onchange = refreshLocation;
 $("message").oninput = ()=>{ $("send").disabled = !!job || busy || !$("message").value.trim(); };
 $("message").onkeydown = e => {
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
@@ -98,8 +150,13 @@ $("message").onkeydown = e => {
   }
 };
 $("mode").onchange = ()=>{
-  field("same").checked = false;
+  field("same").checked = field("later").checked = false;
   if ($("mode").value === "switch") scope = {...EMPTY_SCOPE};
+  if (config?.v25) {
+    if ($("mode").value === "switch" || $("history-selection").hidden) renderSelection();
+    else refreshSelection();
+    if ($("mode").value === "correction") $("history-selection").open = true;
+  }
   controls();
 };
 $("example").onclick = ()=>{
@@ -177,6 +234,7 @@ function reset() {
   clearTimeout(idleTimer);
   job = null; session = null;
   clearDraft(); scope = demo ? {...DEMO_SCOPE} : {...EMPTY_SCOPE};
+  renderSelection();
   $("turns").replaceChildren();
   $("events").replaceChildren();
   $("approval").replaceChildren();
@@ -198,6 +256,7 @@ function display(next) {
   session = next;
   scheduleExpiry();
   renderTurns(session.turns);
+  renderSelection();
   controls();
   const feed = $("feed"), latest = $("turns").lastElementChild;
   // Read the beginning of a long reply, without jumping past its first claim.
@@ -216,7 +275,7 @@ function openSession(id) {
     const next = id ? await api("conversations/"+encodeURIComponent(id)) : await api("new",{});
     if (next.turns.length && !next.legacy) {
       const last=next.turns.at(-1);
-      demo = last.demo || config.demo_only || !config.has_key;
+      demo = !config.v25 && (last.demo || config.demo_only || !config.has_key);
       if (!demo) scope=withoutWeb(last.scope);
     }
     display(next); await listSessions();
@@ -251,6 +310,7 @@ $("settings").onclick = $("engine").onclick = ()=>{
   menu(false);
   setup.reset(); status("",setup.querySelector(".notice"));
   setup.elements.provider.value = demo ? "demo":"live";
+  setup.querySelector('[value="demo"]').disabled = !!config.v25;
   setup.querySelector('[value="live"]').disabled = config.demo_only;
   $("provider-note").textContent = config.demo_only ? "当前服务仅支持本机演练。" :
     config.model + " · 真实模型调用可能产生费用，每轮发送前单独确认。";
@@ -267,10 +327,10 @@ function chooseMode(value) {
   controls();
 }
 $("forget").onclick = async()=>{
-  if (!await confirm("清除本机密钥？","本机服务不会继续使用当前密钥。","清除并回到演练",true)) return;
+  if (!await confirm("清除本机密钥？","本机服务不会继续使用当前密钥。",config.v25 ? "清除密钥" : "清除并回到演练",true)) return;
   try {
     config = await api("key",{key:""});
-    chooseMode(true); setupBox.close();
+    chooseMode(!config.v25); setupBox.close();
   } catch(e){ status(e.message,setup.querySelector(".notice")); }
 };
 setup.onsubmit = async e=>{
@@ -296,8 +356,9 @@ $("scope").onclick = ()=>{
     else input.value = Array.isArray(value) ? value.join("，") : value;
   }
   status("",scopeForm.querySelector(".notice"));
-  scopeForm.elements.web.disabled = demo;
-  $("scope-demo").hidden = !demo;
+  scopeForm.elements.web.disabled = demo || !!config.v25;
+  $("scope-demo").hidden = !scopeForm.elements.web.disabled;
+  $("scope-demo").textContent = demo ? "演练只使用示例资料，联网已关闭。" : "当前版本仅分析本轮授权材料。";
   $("web-options").hidden = !scope.web;
   $("scope-box").showModal();
 };
@@ -306,6 +367,7 @@ scopeForm.onsubmit = e=>{
   e.preventDefault();
   try {
     scope = scopeFrom(new FormData(scopeForm),demo);
+    if (config.v25) renderSelection();
     $("scope-box").close(); controls();
   } catch(error) { status(error.message,scopeForm.querySelector(".notice")); }
 };
@@ -382,7 +444,7 @@ form.onsubmit = e=>{
   if (demo && !$("message").value.trim()) return;
   const data = new FormData(form);
   locked(async()=>{
-    const body = draftBody(session,data,scope,demo);
+    const body = draftBody(session,data,scope,demo,config.v25);
     const signal = generation.signal;
     body.attachments = await Promise.all(drafts.map(encode));
     signal.throwIfAborted();
@@ -422,5 +484,6 @@ form.onsubmit = e=>{
 };
 try {
   config = await api("config");
+  if (config.v25) demo = false;
   await openSession();
 } catch(e) { report(e); }

@@ -11,6 +11,76 @@ python -m tests.acceptance offline --case B
 
 默认依次运行 A 和 B。用 `--case A` 或 `--case B` 只运行指定案例。离线模式使用模拟模型，能验证工具、审查和报告流程。它不读取凭据，真实模型调用次数为零。模拟审查按预设结果返回，不能衡量真实模型的语义判断能力。
 
+### V2.5 R3 与 R2 双案例验收
+
+在仓库根目录运行以下命令。它们都不读取密钥，也不产生真实 API 费用。
+
+```powershell
+python -B -m unittest tests.acceptance.test_contract_r3 tests.acceptance.test_contract_r2
+python -B -m tests.acceptance offline-v25-r3
+python -B -m tests.acceptance plan-v25-r3
+```
+
+保留的 R2 入口是 `offline-v25-r2`、`plan-v25-r2` 和 `live-v25-r2`。两版使用相同的合成材料、用量限制和逐轮评分规则，各有独立的协议、版本清单和一次性批准。
+
+离线验收将公开合成材料交给实际的预览、任务服务和 DeepSeek 适配器，底层使用本机脚本。两个案例分开建临时会话，每案的第二轮只选第一轮历史。每轮同时检查实际请求里的原件和授权范围、引用定位、可见答句和追问，以及问题是否已完成。
+
+| 场景 | 第 1 轮 | 第 2 轮 |
+|---|---|---|
+| 退出与收藏 | 确认权益保留至到期，追问缺少的收藏条款 | 只补收藏条款，核对 30 天及原有权益 |
+| 分段计费 | 用户选八个月，前三个月每月 16 元。应显示已知小计 48 元和第 4 至第 8 个月缺价 | 用户只补续费页，按每月 27 元算出 135 元。收费范围已完整，合计 183 元 |
+
+脚本判定按预设结果产生。它能证明程序处理回执、引用和依赖的行为。真实模型能否主动发现漏项、否定、错写期限或身份变化，须另外用真实模型与人工核对。看报告时分别记录自动检查的轮数、完整任务数、首次接口错误和最终恢复情况。
+
+**离线回放**　把下例的目录名换成该次命令输出的目录。回放读取已记录的结构化回复，在新临时会话里重新执行动作和计算，不调用模型。R3 使用第 4 版轨迹，R2 使用第 3 版。旧 V2.5 固定脚本仍走下文的旧入口。不同协议或版本清单不互转，R2 和 R3 均不支持 `rescore`。缺少可回放的结构化动作时报告 `replay_unavailable`。回放不还原服务商内部推理或原始耗时。
+
+R3 记录每次首审和复审的随机批号。重放时，只有原回执正确回传了当时的批号，才会同步替换为新批号。错填和漏填的回执保持原样。报告的 `matched` 只表示复现了原有结果，原本失败的轮次可以同时得到 `matched: true` 和 `passed: false`。
+
+```powershell
+python -B -m tests.acceptance replay "myworkspace/acceptance/<本批目录>/trace.jsonl"
+```
+
+**真实批次须单独批准**　`plan-v25-r3` 只在 `myworkspace/acceptance/r3-plan-<摘要>/` 写入待批的 `plan.json`。R2 使用独立的 `r2-plan-<摘要>/` 目录。清单包含材料、接收方、模型、限制和参与运行的源码、Skill 与评分版本。核对清单并明确批准后才能执行它打印的一次性命令。任何相关文件发生变化均应重新生成清单。凭据通过已有的隐藏输入或进程环境变量 `SUBSCRIPTION_MODEL_DEEPSEEK` 提供。
+
+```powershell
+python -B -m tests.acceptance live-v25-r3 --approve <已批准的R3清单摘要>
+```
+
+接收方固定为 DeepSeek Chat Completions，模型为 `deepseek-flash`，低思考强度，网页工具关闭。每轮最多 6 次请求、240 秒，单次最多 85 秒和 16,000 输出 tokens。四轮共用 24 次请求和 120,000 已知 tokens 的停发线。达到停发线、缺用量、超时、关键检查失败均停止。单次响应可能越过停发线，按实际账单计费。未执行轮次列入 `not_run`。批准在读取凭据前即被消耗，不会自动重试。
+
+各批的 `report.html` 与 `report.json` 用于人工复核，`trace.jsonl` 只保存本批受控材料产生的结构化动作、判定、可见结果及用量。不要把个人材料加入这些固定案例。真实批次的自动检查全部通过后，还须对照原件检查每个用户实际看到的结论、范围和应追问事项。已知案例通过单独记作回归结果。
+
+### V2.4 差异复现与旧 V2.5 多轮验收
+
+```powershell
+python -B -m tests.acceptance.baseline_v24
+python -B -m tests.acceptance offline-v25
+python -B -m unittest tests.acceptance.test_contract_v25
+python -B -m unittest tests.test_state_v25 tests.test_authorization_v25 tests.test_publication_v25
+node --test tests/browser-v25.test.js
+```
+
+第一条输出九个合成样本的比较结果，包含观察位置、实际表现、目标表现与最终可见答复。`differences` 列出已知差异。命令运行结束只表示采样完成。五类问题分别涉及漏答影响范围、已授权的历史时长、操作后页面与合同图片、同义改写和同页不同套餐、第四次请求后的修订机会。检查候选与最终发布时请分别看 `proposed` 和 `published`。图片摘录由脚本提供，仅测试证据用途。
+
+`offline-v25` 在两个独立临时会话中重跑同一个首轮。云盘降级后已有照片是否保留有据可答，超额后能否上传仍需补证。第二轮一条分支携带首轮材料，脚本只提交新的上传条款答句，服务须从首轮获准原件重新定位照片规则并再次送审。另一条切换到书库订阅，检查旧原问与材料未进入本次模型和审查请求。两条分支分别计入调用次数。实际服务执行预览、确认、任务与审查，DeepSeek 适配器使用本机固定响应，网页关闭。
+
+浏览器测试使用独立临时目录和本机回环服务。它检验本期权益与收藏规则的分步补证、重启前后引用、非连续选材、同价更正、审查超时和删除。操作后页面有两项独立确认，同一订阅用于确定归属，后续页面是否晚于历史记录用于判断能否替换旧观察。缺少先后依据时，保留争议材料。
+
+运行结束后用 `python -B -m tests.acceptance replay "myworkspace/acceptance/<本批目录>/trace.jsonl"` 重跑同一份受控脚本并逐轮比较。目录中的 `plan.json` 固定输入、动作和模拟审查，`trace.jsonl` 列出问题、状态、缺口、引文和可见答复，`report.json` 汇总检查。V2.5 本机脚本暂不支持真实调用或单独重评。旧版动作轨迹继续使用原流程。
+
+### V2.5 局部修订与独立复审
+
+在项目根目录运行以下离线检查。仅使用公开合成材料，不读取模型密钥。
+
+```powershell
+python -X utf8 -B -m unittest tests.test_budget_v25 tests.test_plan_repair_v25 tests.test_repair_v25 tests.test_repair_authorization_v25 -v
+node --test tests/browser-v25.test.js
+```
+
+`test_repair_v25` 检查每次传输实际携带的内容。首审漏答收藏时可补原句或提出有依据的追问。费用用例先得到每月 19 元、连续 4 个月的小计 76 元。第 4 次请求首审，第 5 次只选范围引文，第 6 次独立复审。成功时核对 P2 的合计、依赖和原文。错引、缺收费项、超时或用量异常时检查 P1 的保留范围。明细中也可能出现“合计”二字，验收需核对 `billing.role` 与方案编号。
+
+`test_repair_authorization_v25` 在修订和复审时阻塞模拟接收端，分别测试历史选择、更正遮盖、会话删除、取消、过期和并发写入。浏览器演练另含修订成功与复审超时，逐条回查剩余引用。`offline-v25` 的四轮补证与换任务脚本单独计数。上述测试不估算真实模型的主动发现率。
+
 ### 计费方案四轮验收
 
 ```powershell

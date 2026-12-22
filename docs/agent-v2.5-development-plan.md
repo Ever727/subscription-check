@@ -1,6 +1,53 @@
 # 订阅有数 V2.5 详细开发计划
 
-**状态 · 待实施**　适用分支 `qty`。依据[架构设计细则](agent-v2.5-architecture.md)、[接口与审查协议](agent-v2.5-protocol.md)和[泛化验收设计](acceptance/v2.5-generalization.md)。当前可运行功能见[现行实现](v2-implementation.md)。下文的模块拆分、工期、开关和放行阈值均为实施建议，未标作现有的命令与文件需在对应任务中新增。
+**状态 · 本机受控重构进行中**　适用分支 `qty`。依据[架构设计细则](agent-v2.5-architecture.md)、[接口与审查协议](agent-v2.5-protocol.md)和[泛化验收设计](acceptance/v2.5-generalization.md)。当前默认运行方式见[现行实现](v2-implementation.md)。下文的工期、开关和放行阈值均为实施建议。
+
+## R3 审查层
+
+R3 把问题拆分、追问措辞、语义审查与修订反馈交给模型。保留受控外发、历史授权、精确计费和会话隔离。普通启动沿用 V2.4，旧 R2 与 R3 的快照、回放和批准各自独立。
+
+| 工作 | 验收依据 |
+|---|---|
+| 将自然语言条件、否定、适用身份与遗漏交给独立审查模型 | [协议与示例](agent-v2.5-protocol.md#r3) |
+| 把原因和修改建议交给主模型，只允许修订一个被拒项 | [修订规范](../skills/v2.5-r3/revision/SKILL.md) |
+| 保留已核对的引用、金额、来源权限、批号与依赖检查 | [离线反例与版本测试](acceptance/v2.5-generalization.md#r3) |
+| 检验真实模型能否稳定完成问题拆分和独立审查 | 待另行批准真实批次。自然发生的错误与专门构造的反例分开统计 |
+
+### R3 的程序职责审查
+
+| 位置 | 已经调整的行为 | 仍由程序保证 |
+|---|---|---|
+| [工具与提问](../agent/runtime_r3.py) | 撤掉模板直返入口。计算器提供缺项和区间，主模型决定是否提问、问什么。同类问句独立送审 | 只接收本任务的问题，并把原句与指定问题绑定 |
+| [独立审查](../agent/review_r3.py) | 审查模型决定通过、略去、拒绝或要求改写。取消重复的完成度推断 | 确认批号、编号和依赖，不把审查建议直接展示给用户 |
+| [修订](../agent/repair_r2.py) | 主模型按反馈只改指定问句，或放弃修订 | 单次许可、原问题、字段和金额保持不变，复审后才可发布 |
+| [发布](../agent/release_r2.py) | 仅说明收费范围时可单独引用范围条款，是否偷带了无依据的金额由审查模型判断 | 校验引文和计算行。根据最终可见内容确定完成度，小计仍为小计 |
+| [共用流程](../agent/runtime_v25.py) | 合并 V2.5、R2、R3 的执行循环、审查请求、冻结和失败处理 | 各版本保留各自的协议、授权范围和回放基线 |
+
+**下一处建议精简计费输入。** [单价简写](../agent/plan_inputs.py) 在整份文本中搜索后续费率，[按阶段提交](../agent/billing.py) 则主要核对引用附近的文字。同一报价可能因参数写法不同得到相反结果。应先将两种写法统一为同一个阶段表示，让主模型绑定同一套餐的原文、价格和期限，审查模型核对范围、阶段衔接和遗漏。计算器保留明确期限、单位、重复收费、区间覆盖和算术检查。
+
+验收时给两种写法使用同一组材料。增加另一套餐的分段价格后，原套餐的四个月固定费用应保持相同。把优惠期改到原套餐后，漏填期限的两种写法都不能直接出全期总额。上述调整待实现。旧版本的模板和兼容代码待版本迁移后再清理。
+
+## R2 实施记录
+
+新版本使用 [v2.5-r2 通信协议](agent-v2.5-protocol.md#r2)。原有 D 阶段脚本保留为独立基线，普通启动仍走 V2.4。验收范围以 [R2 测试矩阵](acceptance/v2.5-generalization.md#r2)为准。下表是本轮对原计划的调整。
+
+| 工单 | 实现位置 | 完成后如何核查 |
+|---|---|---|
+| D0 固定基线 | `agent/state.py`、`storage/history.py`、`agent/diagnostics.py` | V2.4 差异与隔离副本一致，旧版记录可读，新旧令牌与快照不能跨版续写 |
+| D3 问题登记 | `agent/actions_r2.py`、`agent/dispatch.py` | 同次登记原问和费用输入，整组校验失败不分配正式编号 |
+| D4 审查与发布 | `agent/runtime_r2.py`、`agent/release_r2.py` | 已获准的追问可见，先核实本期权益再补收藏规则 |
+| D5 局部修订 | `agent/repair_r2.py` | 只修被拒项，复审失败不覆盖无关已审内容 |
+| E1 跨轮选择 | `storage/task_view.py`、`agent/state.py`、`agent/plan_inputs.py` | 过滤失效引用、用户确认的更正和未获准历史。暂停时长仍保留可见问题 |
+| E2 计费 | `agent/billing_r2.py` 和共享计费器 | 每段绑定自己的价格及范围。八个月 183 元，改四个月为 75 元 |
+| E3 联调 | `skills/v2.5-r2/`、`storage/service.py`、`web/` | 工具、独立审查和七份 Skill 同版本。浏览器复测采用实际本机服务、临时目录和模拟传输 |
+| F1 离线验收 | `tests/acceptance/controlled_r2.py`、`tests/test_*r2*.py`、`tests/browser-v25.test.js` | 分别执行全量测试、旧路径复现、R2 模拟和录制动作回放 |
+| F2 待单独批准 | `plan-v25-r2` 与 `live-v25-r2` | 已知任务先要求四轮、两案全部通过。模型主动纠错与陌生材料对照需独立成绩 |
+
+**回退**　停止受控验收，使用普通启动命令。旧会话按所属版本只读显示。未切换默认入口，无需迁移数据库。保留原失败报告和未执行项。禁止把模拟轨迹重新标成真实结果。
+
+## 原计划与 D 阶段记录
+
+**受控进展**　V2.4 基线已固定在 `8cc3cb3`。A–C 的两轮流程已接通任务原话、逐轮选材、局部更正、按问题发布、引用定位及保存恢复。D1、D2 已接通按路径预留、一次性局部修订和独立复审。费用补引先支持同一份短材料内单阶段价格紧邻的独立声明。详见[D 阶段架构复盘](agent-v2.5-stage-d.md)和[验收说明](../tests/acceptance/README.md)。此路径只接入本机脚本，网页工具关闭。跨页计费、Skill 联调和真实模型独立评测仍待推进。
 
 ## 1. 先交付什么
 
@@ -245,7 +292,7 @@
 
 ```powershell
 python -X utf8 -B -m unittest discover -s tests -t .
-node --test tests/ui.test.js tests/browser.test.js
+node --test tests/ui.test.js tests/browser.test.js tests/browser-v25.test.js
 python -B -m tests.acceptance.matrix
 python -B -m tests.acceptance.regression
 python -B -m tests.acceptance offline
@@ -264,11 +311,11 @@ python -B -m tests.acceptance offline --case billing
 | A1–A2 | `tests/acceptance/test_cli.py`、`test_review_playback.py` | `tests/acceptance/test_contract_v25.py` |
 | B1–B3 | `tests/test_evidence_v2.py`、`test_service_v2.py`、`test_previews.py`、`test_conversations.py`、`test_analysis_jobs.py` | `tests/test_state_v25.py`、`tests/test_authorization_v25.py` |
 | C1–C3 | `tests/test_interfaces_v2.py`、`test_runtime_v2.py`、`tests/acceptance/test_publication.py`、`tests/browser.test.js` | `tests/test_publication_v25.py`、`tests/browser-v25.test.js` |
-| D1–D2 | `tests/test_budget_v2.py`、`test_permissions_v2.py`、`tests/acceptance/test_repair_trace.py` | `tests/test_repair_v25.py` |
+| D1–D2 | `tests/test_budget_v2.py`、`test_permissions_v2.py`、`tests/acceptance/test_repair_trace.py` | `tests/test_budget_v25.py`、`tests/test_repair_v25.py`、`tests/test_plan_repair_v25.py`、`tests/test_repair_authorization_v25.py`、`tests/browser-v25.test.js` |
 | E1–E3 | `tests/test_plan_inputs.py`、`test_billing_flow.py`、`test_billing_applicability.py`、`test_billing_runtime.py` | `tests/test_billing_v25.py`、`tests/test_skills_v25.py` |
 | F1–F2 | `tests/acceptance/test_scenarios.py`、`test_review_playback.py` | `tests/acceptance/test_generalization_v25.py` |
 
-新 Python 测试纳入自动发现。C3 新增的浏览器文件需要单独加入 Node 命令。F1 为 V2.5 成对集增加离线入口及逐项报告，同步更新 README 和验收说明。开发者先跑受影响测项，每阶段结束再跑旧路径和已交付的新测试。
+新 Python 测试纳入自动发现。上方 Node 命令包含 C3 和 D2 的浏览器演练。F1 为 V2.5 成对集增加离线入口及逐项报告，同步更新 README 和验收说明。开发者先跑受影响测项，每阶段结束再跑旧路径和已交付的新测试。
 
 ## 10. 回退与交付
 
@@ -288,4 +335,4 @@ python -B -m tests.acceptance offline --case billing
 - [ ] F1 有旧路径差异、13 类成对检查、7 类强制检查、回退演习和可复跑说明。
 - [ ] F2 分开提交真实回归、独立对照、资源报告和用户理解结果，未执行项注明原因。由团队根据证据决定继续试验、扩大试用或回退。默认入口切换、合并和发布另行决定。
 
-**下一次开发从 A1 开始。** 先在隔离目录还原基线，再用“完整费用依据加一个独立收藏问题”复现整轮误拦，随后只把遗漏项改成必收费用。保留这两条相反预期，作为 C2 和 E2 共同的验收依据。
+**下一步**　进入 E1，先让计费输入直接指向已定位的片段，并逐步覆盖跨页、多阶段和适用条件。保留“漏答收藏仍可发布已核实费用”和“漏掉必收费时禁止完整总额”两条相反预期，作为 E2 的验收依据。

@@ -3,7 +3,7 @@ from copy import deepcopy
 import re
 
 from calculator import decimal_value
-from .billing import _FIRST, _FREE, _bounded_rate
+from .billing import _FIRST, _FREE, _bounded_rate, user_horizon
 from .evidence import EvidenceError, figures
 
 
@@ -29,7 +29,7 @@ _FOLLOWING = re.compile(r"(?:第\s*[一二两三四五六七八九十\d]+\s*个?
 
 
 def _links(item, path=""):
-    for field in ("coverage_refs", "condition_refs"):
+    for field in ("coverage_refs", "condition_refs", "scope_refs"):
         for i, key in enumerate(item.get(field, [])):
             yield key, "source", f"{path}{field}[{i}]"
 
@@ -52,10 +52,6 @@ def _references(plan):
             yield from _links(stage, prefix)
 
 
-def _user_source(ledger, record):
-    return record["kind"] == "user" and (not record["historical"] or ledger.mode == "correction")
-
-
 def _uncertain(text, start, end, role, goal):
     """Inspect the surrounding source, so a clipped quote cannot drop 'not' or 'or'."""
     left = re.split(r"[。；;！？!?\n]", text[max(0, start - 100):start])[-1]
@@ -74,11 +70,15 @@ def _uncertain(text, start, end, role, goal):
     return _ALTERNATIVE.search(before + after)
 
 
-def _duration_problem(ledger, goal):
+def _duration_problem(ledger, goal, selected_horizons=None):
     # Offer source IDs to the model only. Never substitute an unrelated user quotation.
     choices = []
     for key, row in ledger.records.items():
-        if not _user_source(ledger, row):
+        if selected_horizons is not None and row["historical"]:
+            if row["kind"] == "user" and any(item[0] == key for item in selected_horizons):
+                choices.append(key)
+            continue
+        if not user_horizon(ledger, row):
             continue
         text = row["content"]
         source = {**row, "quote": text, "offset": 0}
@@ -93,7 +93,7 @@ def _duration_problem(ledger, goal):
     return dict(code="duration_missing", path="horizon", message="需要用户明确选择计算期间，不能以条款期限代替。")
 
 
-def _bind(ledger, ref, cite, role, plan):
+def _bind(ledger, ref, cite, role, plan, *, selected_horizons=None):
     """Only infer fields from one exact, active occurrence of the required kind."""
     goal = plan["goal"]
     first = _FIRST.search(cite["quote"])
@@ -111,7 +111,7 @@ def _bind(ledger, ref, cite, role, plan):
         if any(not start <= f.start < stop for f, _ in options):
             raise EvidenceError("ambiguous_input", "请分别引用首期和其他期间。")
         if role == "horizon" and _uncertain(text, start, stop, role, goal):
-            raise PlanInputError([_duration_problem(ledger, goal)])
+            raise PlanInputError([_duration_problem(ledger, goal, selected_horizons)])
         return False  # Keep 首月, 第1个月 etc. as semantic references.
     if role == "price" and not options and _FREE.search(cite["quote"]):
         return False
@@ -122,7 +122,7 @@ def _bind(ledger, ref, cite, role, plan):
         if role == "stage":
             raise EvidenceError("unit_mismatch", "duration_ref 必须引用条款期限。持续费率只填 price。")
         if role == "horizon" and goal != "remaining_due":
-            raise PlanInputError([_duration_problem(ledger, goal)])
+            raise PlanInputError([_duration_problem(ledger, goal, selected_horizons)])
         raise EvidenceError("unit_mismatch", "请引用完整数字和与字段相符的计价单位。")
     if len(options) != 1:
         raise EvidenceError("ambiguous_input", "请缩短引文，每项只引用一个对应数字和完整单位。")
@@ -130,10 +130,10 @@ def _bind(ledger, ref, cite, role, plan):
     if blocked:
         raise EvidenceError(blocked, "请引用当前有效的数值并核对更正对象。")
     if (role == "horizon" and goal != "remaining_due" and (f.restricted or f.field == "initial_period")):
-        raise PlanInputError([_duration_problem(ledger, goal)])
+        raise PlanInputError([_duration_problem(ledger, goal, selected_horizons)])
     if _uncertain(text, f.start, f.end, role, goal):
         if role == "horizon" and goal != "remaining_due":
-            raise PlanInputError([_duration_problem(ledger, goal)])
+            raise PlanInputError([_duration_problem(ledger, goal, selected_horizons)])
         raise EvidenceError("ambiguous_input", "请排除否定、转述、备选和区间，引用已明确适用的数值。")
     if not explicit and not any(x.value == f.value and x.unit == f.unit for x in figures(cite["quote"])):
         raise EvidenceError("invalid_quote", "补全数值需要连续引用完整的数字和单位。")
@@ -149,7 +149,8 @@ def _bind(ledger, ref, cite, role, plan):
         raise EvidenceError("currency_mismatch", "请核对该引用的币种，不同币种须分别核算。")
     if value != f.value:
         raise EvidenceError("amount_mismatch", "所填数值与引文数字不一致。")
-    ledger.current_input(cite, value, f.unit, plan["currency"], stage=role == "stage")
+    offset = ref.get("offset") if selected_horizons is not None else None
+    ledger.current_input(cite, value, f.unit, plan["currency"], stage=role == "stage", selected_offset=offset)
     if explicit:
         return False
     ref.setdefault("value", format(value, "f"))
@@ -176,7 +177,7 @@ def _single_rate(ledger, charge, cite):
     charge["stages"] = [{"price": charge.pop("price")}]
 
 
-def normalize_plan(ledger, args):
+def normalize_plan(ledger, args, *, selected_horizons=None):
     """Pure preflight for schema-validated tool inputs. Full plan validation still follows."""
     refs = args["refs"]
     if not 1 <= len(refs) <= 16 or not all(re.fullmatch(r"[A-Za-z][A-Za-z0-9_]{0,29}", k) for k in refs):
@@ -199,9 +200,10 @@ def normalize_plan(ledger, args):
             cite = cites[key]
             if cite.get("prior_observation"):
                 raise EvidenceError("superseded_input", "请勿使用已被后续观察替代的证据。")
-            if role == "horizon" and result["goal"] != "remaining_due" and not _user_source(ledger, cite):
-                issues.append(_duration_problem(ledger, result["goal"]))
-            elif role != "source" and _bind(ledger, ref, cite, role, result):
+            if (role == "horizon" and result["goal"] != "remaining_due"
+                    and not user_horizon(ledger, cite, selected_horizons)):
+                issues.append(_duration_problem(ledger, result["goal"], selected_horizons))
+            elif role != "source" and _bind(ledger, ref, cite, role, result, selected_horizons=selected_horizons):
                 changes.append(role)
         except PlanInputError as exc:
             issues.extend(exc.errors)

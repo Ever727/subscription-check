@@ -6,8 +6,9 @@ from pathlib import Path
 
 from agent import demo
 from agent.budget import Budget, _estimate
-from agent.diagnostics import CONTRACT, NORMAL_STOPS, VERSION
+from agent.diagnostics import CONTRACT, NORMAL_STOPS, TASK_CONTRACT, VERSION, trace_version
 from agent.repairs import parse_repairs
+from agent.state import R2, R3
 from agent.tools import LABELS, decode
 from . import scenarios
 from .scenarios import TraceError
@@ -405,14 +406,27 @@ def replay(path, root, *, rescore=False):
         raise TraceError("missing_manifest")
     plan = json.loads(path.with_name("plan.json").read_text("utf-8"))
     report = json.loads(path.with_name("report.json").read_text("utf-8"))
+    source_contract = plan.get("contract_version")
+    if type(plan.get("trace_version")) is not int or plan["trace_version"] != trace_version(source_contract):
+        raise TraceError("incompatible_contract")
+    if source_contract in (R2, R3):
+        from .controlled_r2 import compare
+        if rescore:
+            raise TraceError("replay_only")
+        return compare(path, plan, report)
+    if source_contract == TASK_CONTRACT:
+        # Never synthesize question states for the older action logs.
+        from .controlled_v25 import compare
+        if rescore:
+            raise TraceError("replay_only")
+        return compare(path, plan, report)
     planned = validate_cases(plan["cases"])
     billing = planned == scenarios.BILLING
-    source_contract = plan.get("contract_version")
-    if source_contract not in (CONTRACT, "v2.3", "v2.2") and (source_contract != "v2.1" or billing):
+    if source_contract == "v2.1" and billing:
         raise TraceError("incompatible_contract")
     if billing and plan.get("limits_per_batch") != scenarios.batch_limits(planned):
         raise TraceError("incompatible_budget")
-    if (plan.get("trace_version") != VERSION or encoded(plan.get("input")) != encoded(scenarios.manifest_input(planned))
+    if (encoded(plan.get("input")) != encoded(scenarios.manifest_input(planned))
             or plan.get("approval_channel") != "none"
             or report.get("planned_cases", ["A", "B"]) != list(planned)
             or plan.get("controlled_pages") != {v: scenarios.pages(v) for v in planned}
@@ -430,7 +444,10 @@ def replay(path, root, *, rescore=False):
     progress = batch_progress(report["cases"], planned)
     if any(key in report and report[key] != value for key, value in progress.items()):
         raise TraceError("report_mismatch")
-    if not rows or any(row["schema_version"] != VERSION or row["case_id"] not in planned
+    if not rows or any(type(row["schema_version"]) is not int or row["schema_version"] != VERSION
+                       or row["case_id"] not in planned
+                       or row["kind"] == "fixture" and row["data"].get("contract") != source_contract
+                       or row["kind"] == "event" and row["data"].get("contract_version") != source_contract
                        or row["run_id"] != rows[0]["run_id"] or PRIVATE.search(encoded(row))
                        or row["kind"] not in {"fixture", "model", "event", "final"} for row in rows):
         raise TraceError("invalid_trace")

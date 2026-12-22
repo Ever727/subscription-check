@@ -95,7 +95,12 @@ footer .icon { width: 15px; height: 15px; }
 .tick, .choice { display: flex; align-items: flex-start; gap: 10px; margin: 14px 0; font-size: .94rem; cursor: pointer; }
 .history-opt { border-top: 1px solid var(--line); margin-bottom: 0; padding-top: 9px; font-size: .86rem; color: #465775; }
 #change, .pair { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); gap: 10px; margin-bottom: 10px; }
-#change label:last-child { grid-column: 1/-1; }
+#change label:last-child, #correction-source, #correction-region { grid-column: 1/-1; }
+#correction-source select { display: block; margin-top: 4px; width: 100%; max-width: 100%; text-overflow: ellipsis; }
+#history-selection { margin: 12px 0 0; padding: 8px 12px; }
+#history-list { overflow: auto; max-height: 16dvh; }
+#history-list label { margin: 8px 0; }
+#history-list span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 #local-state, .note, small, .meta { color: var(--muted); font-size: .88rem; }
 #error, .notice { background: #fff2ec; color: var(--warn); padding: 10px 14px; border-radius: 10px; font-size: .92rem; overflow-wrap: anywhere; margin-top: 10px; }
 #feed { overflow-y: auto; flex: 1; outline: none; padding-bottom: 28px; overflow-wrap: anywhere; }
@@ -105,6 +110,11 @@ footer .icon { width: 15px; height: 15px; }
 .answer-title img { width: 25px; }
 .badge { font-weight: 500; color: #3c58b5; background: #eff3ff; padding: 2px 7px; border-radius: 6px; font-size: .78rem; }
 .answer { font-size: 1.05rem; line-height: 1.85; white-space: pre-wrap; margin-bottom: 12px; }
+.topic h3 { display: flex; gap: 10px; align-items: baseline; margin-block: 12px 4px; }
+.topic h3 span { flex: none; }
+.topic .answered { background: #e8f7f1; color: #166552; }
+.topic .waiting, .topic .partial, .topic .conflict { background: #fff2da; color: #834411; }
+.topic .unverified { background: #ffebe7; color: var(--warn); }
 .billing {
   width: 100%; border: 1px solid var(--line); border-spacing: 0; border-radius: 13px;
   overflow: hidden; table-layout: fixed; text-align: left; font-variant-numeric: tabular-nums;

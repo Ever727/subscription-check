@@ -123,13 +123,23 @@ export function showMaterial(item) {
     image.alt = "处理后图片";
     image.src = item.content;
     block.append(image);
-  } else if (["text","web"].includes(item.kind) && typeof item.content === "string") {
+  } else if (["text","web","correction"].includes(item.kind) && typeof item.content === "string") {
     block.append(el("p",item.content,"copy"));
+    if (item.kind === "correction") block.append(el("small","依据 · " + item.basis));
   } else throw Error("材料无法预览，请检查后重试。");
   return block;
 }
 
 export const MODES = {normal:"提问",after:"操作后页面 · 已确认同一订阅",correction:"更正识别",switch:"新任务 · 与之前的证据隔离"};
+
+function correctionPreview(change) {
+  const block = el("section","","copy");
+  block.append(el("strong","用户更正 · 第 " + change.turn_id + " 轮"),el("p","原值 · " + change.old),el("p","新值 · " + change.new),
+    el("p","依据 · " + change.basis));
+  if (change.region) block.append(el("small","图片区域 · " + change.region));
+  if (Number.isInteger(change.offset)) block.append(el("small","原文第 " + (change.offset + 1) + " 字起"));
+  return block;
+}
 
 export function previewDialog(p, saved, signal) {
   const dialog = $("preview");
@@ -138,21 +148,38 @@ export function previewDialog(p, saved, signal) {
   const web = p.scope.web && !p.demo;
   const h = text => el("h3",text);
   const note = text => el("p",text,"note");
-  body.append(h(p.demo ? "本机演练 · 模拟数据" : "发给 DeepSeek · " + p.model), note(p.recipient));
+  const local = p.demo || p.controlled;
+  body.append(h(p.controlled ? "V2.5 · 本机验证" : p.demo ? "本机演练 · 模拟数据" : "发给 DeepSeek · " + p.model),
+    note(p.recipient));
   if (p.billing === true) body.append(note("结构化费用核算 · 逐项检查计费区间和来源"));
-  body.append(note(p.demo ? "本机只演示固定的 Spotify 案例。提交的其他材料可用于预览，不会改变演练答案。" :
+  body.append(note(p.v25 ? "以下授权内容可用于本轮分析、修订和独立审查。" :
+    p.demo ? "本机只演示固定的 Spotify 案例。提交的其他材料可用于预览，不会改变演练答案。" :
     "本轮分析和证据审查可使用下列材料、指定范围及其分析结果。"));
+  for (const text of p.notices || []) body.append(el("p",text,"gap"));
   body.append(h("本轮材料 · " + MODES[p.mode]),el("p",p.message,"copy"));
+  if (p.correction) body.append(correctionPreview(p.correction));
+  if (p.v25 && p.mode === "after") body.append(note(p.later_observation ?
+    "已确认本次页面晚于所选历史中的状态记录。" : "尚未确认状态记录的先后顺序。"));
   if (scopeLabel(p.scope)) body.append(note("订阅范围 · " + scopeLabel(p.scope)));
   for (const item of p.materials) body.append(showMaterial(item));
   if (p.history.length) {
     const previous = group("携带的历史 · " + p.history.length + " 轮，展开核对");
     for (const turn of p.history) {
-      previous.append(h(MODES[turn.mode]),el("p",turn.message,"copy"));
-      for (const item of [...turn.materials,...turn.sources]) previous.append(showMaterial(item));
+      previous.append(h((turn.number ? "第 " + turn.number + " 轮 · " : "") + MODES[turn.mode]),
+        el("p",turn.message,"copy"));
+      if (turn.correction) previous.append(correctionPreview(turn.correction));
+      for (const item of [...turn.materials,...(turn.sources || [])]) previous.append(showMaterial(item));
     }
     body.append(previous);
   } else body.append(note("本轮不携带历史材料。"));
+  if (p.questions?.length) {
+    body.append(h("继续核对的问题"));
+    for (const q of p.questions) body.append(el("p",q.intent));
+  }
+  if (p.facts?.length) {
+    body.append(h("携带的条件"));
+    for (const f of p.facts) body.append(el("p",[f.subject,f.attribute,f.value].join(" · ")));
+  }
   if (web) {
     body.append(h("发给搜索服务"), note(p.search_recipient),
       el("p",[p.scope.service,p.scope.region,p.scope.channel,p.scope.plan,...p.scope.topics].filter(Boolean).join(" · "),"copy"),
@@ -162,18 +189,18 @@ export function previewDialog(p, saved, signal) {
   } else body.append(note("不调用外部搜索服务，也不访问公开网站。"));
   body.append(h("本机存储"),note(saved ? "已保存会话，本轮将随会话保存在本机。" : "临时会话，空闲 60 分钟清除，累计材料上限 50 MiB。"));
   const b = p.budget;
-  body.append(h(p.demo ? "模拟用量 · 不产生费用" : "用量限制 · 可能产生服务商费用"),
+  body.append(h(local ? "模拟用量 · 不产生费用" : "用量限制 · 可能产生服务商费用"),
     note("本轮最多 " + b.calls + " 次模型请求，每次输出最多 " + b.output_tokens +
     " tokens、超时 " + b.request_seconds + " 秒。累计用量达到 " + b.total_tokens +
     " tokens 或用量缺失即停止后续请求。本轮限时 " + b.seconds + " 秒，不自动重试。"));
   if (web) body.append(note("最多搜索 " + b.searches + " 次、读取 " + b.pages + " 个页面，网络请求共 " + b.http_requests + " 次。"));
   const label = el("label","","tick"), consent = el("input");
   consent.type = "checkbox";
-  label.append(consent,p.demo ? "我已核对以上内容，开始本机演练" : "我已核对材料、接收方与用量限制，同意按上述范围发送");
+  label.append(consent,local ? "我已核对以上内容，开始本机演练" : "我已核对材料、接收方与用量限制，同意按上述范围发送");
   const controls = el("div","","actions");
   controls.append(action("返回修改",()=>dialog.close("back")));
   if (web) controls.append(action("仅分析所选材料",()=>dialog.close("narrow")));
-  const send = action(p.demo ? "开始演练" : "确认发送并分析",()=>{
+  const send = action(p.controlled ? "确认本机分析" : p.demo ? "开始演练" : "确认发送并分析",()=>{
     if (consent.checked && !consent.disabled) dialog.close("send");
   },"solid");
   controls.append(send);

@@ -1,10 +1,13 @@
 """Closed catalog of synthetic inputs for local rehearsal and paid acceptance."""
 
+from copy import deepcopy
 import json
+from threading import Event
 
 from agent import demo
 from agent.budget import Budget, BudgetExceeded, MAX_CALLS, MAX_TOKENS
 from agent.runtime import run_turn
+from providers import deepseek
 from storage.history import history_for
 
 
@@ -34,11 +37,11 @@ class BillingBudget(Budget):
         self._prior_calls = prior_calls
         self._limits = batch_limits(BILLING)
 
-    def _plan(self, stage, messages, tools):
+    def _plan(self, stage, messages, tools, *, review_messages=None):
         if (self._prior_tokens + self.total_tokens >= self._limits["stop_at_reported_tokens"]
                 or self._prior_calls + self.calls >= self._limits["calls"]):
-            raise BudgetExceeded("本次费用验收已到整批停发线。")
-        return super()._plan(stage, messages, tools)
+            raise BudgetExceeded("本次费用验收已到整批停发线。", "batch_limit")
+        return super()._plan(stage, messages, tools, review_messages=review_messages)
 
 
 def grader(case):
@@ -108,6 +111,61 @@ class NoWeb:
     read_public_page = search_public_web
 
 
+class FakeClock:
+    """Shared monotonic time for deterministic service and budget checks."""
+    def __init__(self):
+        self.seconds = 0
+
+    def __call__(self):
+        return self.seconds
+
+    def advance(self, seconds):
+        if seconds < 0:
+            raise ValueError("clock cannot go backwards")
+        self.seconds += seconds
+
+
+class ScriptedTransport:
+    """Exercise the actual provider adapter without a credential or network.
+
+    Request bodies are copied only in memory for privacy assertions. The
+    transcript must never be passed to a report or a normal diagnostic sink.
+    """
+    def __init__(self, *steps):
+        self.steps = iter(steps)
+        self.sent = []
+        self.holds = {}
+
+    def hold(self, number):
+        self.holds[number] = (Event(), Event())
+        return self.holds[number]
+
+    def client_factory(self, demo=False, key=None):
+        if demo:
+            raise TraceError("unexpected_demo")
+        return deepseek.DeepSeek(deepseek.create_connection("synthetic"), transport=self)
+
+    def __call__(self, url, body, *, timeout):
+        if url != deepseek.BASE_URL + "/chat/completions" or body["model"] != deepseek.MODEL:
+            raise TraceError("unexpected_endpoint")
+        if any(t["function"]["name"] in {"search_web", "request_search", "read_webpage"}
+               for t in body.get("tools", ())):
+            raise TraceError("unexpected_web_tool")
+        self.sent.append(deepcopy(body))
+        number = len(self.sent)
+        if number in self.holds:
+            entered, release = self.holds[number]
+            entered.set()
+            if not release.wait(5):
+                raise TraceError("test_hold_timeout")
+        step = next(self.steps, None)
+        if step is None:
+            raise TraceError("script_exhausted")
+        if isinstance(step, Exception):
+            raise step
+        return deepcopy(step)
+
+
 class ScriptedClient:
     def __init__(self, case):
         self.steps = iter(grader(case).script(case))
@@ -129,6 +187,44 @@ class ScriptedClient:
         if step is None:
             raise TraceError("script_exhausted")
         return step
+
+
+def task_branches():
+    """Closed synthetic scripts. Branches start by replaying a fresh shared prefix."""
+    photos = "云盘降级后已有照片继续保留。"
+    uploads = "云盘降级后空间超额时暂停上传。"
+    books = "书库订阅到期后停止新借阅。"
+
+    def turn(prompt, material, questions, answers, *, mode="normal", history=(), waiting=False):
+        targets = (["Q1", "Q2"] if history else [f"new.{i+1}" for i in range(len(questions))])
+        draft = {"targets": targets, "claims": [], "gaps": []}
+        if questions:
+            draft["new_questions"] = [{"intent": q, "anchors": [{"id": "E1", "quote": q}]} for q in questions]
+        review = {"decisions": [], "coverage": [], "issues": []}
+        for i, (source, text) in enumerate(answers, 1):
+            if source is not None:
+                draft["claims"].append({"targets": [targets[i-1]], "text": text,
+                                        "refs": [{"id": source, "quote": text}]})
+            review["decisions"].append({"id": f"C{i}", "verdict": "SUPPORTED"})
+            review["coverage"].append({"target": f"Q{i}", "state": "answered", "by": [f"C{i}"]})
+        if waiting:
+            draft["gaps"].append({"targets": [targets[-1]], "field": "terms", "need": "超额时的上传规则"})
+            review["decisions"].append({"id": "G1", "verdict": "SUPPORTED"})
+            review["coverage"].append({"target": "Q2", "state": "waiting", "by": ["G1"]})
+            review["issues"].append({"code": "missing_source", "targets": ["Q2"], "affected": ["G1"],
+                                     "sources": [], "next": "ask_user"})
+        return {"message": prompt, "material": material, "history_selection": list(history),
+                "mode": mode, "proposal": draft, "review": review}
+
+    start = turn("云盘降级后已有照片还在吗？超额能上传吗？", photos,
+                 ["已有照片还在吗", "超额能上传吗"], [("E2", photos)], waiting=True)
+    supplement = turn("同一套餐，补充上传规则。", uploads, [],
+                      [(None, photos), ("E2", uploads)], history=[1])
+    # The model only submits the new answer. The server must locate the first
+    # passage in selected material and include it in the independent review.
+    supplement["proposal"]["targets"] = ["Q2"]
+    switch = turn("换到书库订阅。到期能借书吗？", books, ["到期能借书吗"], [("E2", books)], mode="switch")
+    return {"supplement": [start, supplement], "switch": [deepcopy(start), switch]}
 
 
 def score(result, case):

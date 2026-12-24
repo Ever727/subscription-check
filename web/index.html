@@ -48,16 +48,14 @@
         <p id="subtitle">看懂续费条件，算清实际支出，确认取消后的权益。</p>
       </div>
       <div id="compose-area" class="measure">
+        <nav id="v3-tools" aria-label="当前订阅任务" hidden>
+          <button id="task-picker" data-icon="down" title="选择或新建订阅任务"><span></span></button>
+          <button id="memory" data-icon="book">记忆与更正</button>
+          <button id="continue-example" hidden>补交价格</button>
+        </nav>
         <form id="composer">
           <div id="attachments"></div>
           <div id="scope-summary" hidden></div>
-          <div id="change" hidden>
-            <label>原值<input name="old" maxlength="300" autocomplete="off" placeholder="原来识别到的内容"></label>
-            <label>新值<input name="new" maxlength="300" autocomplete="off" placeholder="你确认的正确内容"></label>
-            <label id="correction-source" hidden>更正位置<select name="location"></select></label>
-            <label id="correction-region" hidden>图片区域<input name="region" autocomplete="off" maxlength="100" placeholder="例如，页面右下角的月费"></label>
-            <label>更正依据<input name="basis" maxlength="500" autocomplete="off" placeholder="例如，账单第 2 页"></label>
-          </div>
           <label class="tick" id="same" hidden><input name="same" type="checkbox">我确认这是同一订阅在本次操作后的页面</label>
           <label class="tick" id="later" hidden><input name="later" type="checkbox">我确认本次页面晚于所选历史中的状态记录（不确定可不选）</label>
           <textarea rows="2" name="message" id="message" maxlength="24000" aria-label="本轮问题" placeholder="输入你的问题，或粘贴一段订阅条款…"></textarea>
@@ -66,24 +64,23 @@
             <button type="button" id="attach" data-icon="clip" title="添加截图、PDF、TXT、Markdown 或 DOCX" aria-label="添加材料"><span>添加材料</span></button>
             <button type="button" id="scope" data-icon="globe" title="设置订阅范围与联网权限">范围</button>
             <label class="mode"><select name="mode" id="mode" aria-label="本轮用途">
-              <option value="normal">提问</option><option value="correction">更正识别</option>
-              <option value="after">操作后页面</option><option value="switch">切换任务</option>
+              <option value="normal">提问</option>
+              <option value="after">操作后页面</option>
             </select></label>
             <div class="spacer"></div>
             <button type="submit" id="send" class="solid" disabled data-icon="arrow">预览</button>
           </div>
-          <label class="tick history-opt" id="history-opt" hidden><input name="history" type="checkbox">本轮带上同一任务的历史材料，发送前可查看</label>
           <details id="history-selection" hidden>
             <summary>选择本轮携带的历史材料</summary>
-            <small>勾选后，原问和该轮材料会出现在发送预览中。每轮需重新选择。</small>
+            <small>默认建议最近两轮，可取消。取消更正只会排除新值，不会恢复旧值。请在发送前核对实际材料。</small>
             <div id="history-list"></div>
           </details>
         </form>
         <div id="local-state" role="status" hidden></div>
         <div id="error" role="alert" hidden></div>
         <button id="example" hidden>
-          <span class="record" data-icon="music"></span>
-          <span><strong>试试演练<span>Spotify · 香港</span></strong><span id="example-text"></span></span>
+          <span class="record" data-icon="book"></span>
+          <span><strong>费用演练 · 第 1 轮</strong><span id="example-text">先算前三个月，再补交标准价。点击载入示例问题和套餐条款。</span></span>
           <span data-icon="insert"></span>
         </button>
         <div id="helper"></div>
@@ -96,13 +93,13 @@
     <form id="setup">
       <h2 id="settings-title">选择分析模式</h2>
       <label class="choice"><input type="radio" name="provider" value="demo">
-        <span><strong>本机演练</strong><small>使用固定的 Spotify 示例和模拟材料。无需密钥，不联网，不产生模型费用。</small></span>
+        <span><strong>本机演练</strong><small>演练八个月订阅费用的两轮核对。仅使用固定材料，不联网、不计费。</small></span>
       </label>
       <label class="choice"><input type="radio" name="provider" value="live">
-        <span><strong>DeepSeek</strong><small id="provider-note"></small></span>
+        <span><strong id="provider-name">DeepSeek</strong><small id="provider-note"></small></span>
       </label>
       <div id="credential" hidden>
-        <label>DeepSeek API Key<input type="password" name="key" autocomplete="off" spellcheck="false" placeholder="仅在本机服务内存中使用"></label>
+        <label><span id="key-label">DeepSeek API Key</span><input type="password" name="key" autocomplete="off" spellcheck="false" placeholder="仅在本机服务内存中使用"></label>
         <p class="note" id="key-note"></p>
         <button type="button" id="forget" hidden>清除本机密钥</button>
       </div>
@@ -134,5 +131,6 @@
   <dialog id="preview" aria-labelledby="preview-title"></dialog>
   <dialog id="confirm" aria-labelledby="confirm-title"></dialog>
   <dialog id="detail" aria-labelledby="detail-title"></dialog>
+  <dialog id="v3-dialog" aria-labelledby="v3-dialog-title"></dialog>
 </body>
 </html>

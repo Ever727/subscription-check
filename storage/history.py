@@ -1,103 +1,105 @@
-"""Translate public sessions to SQLite records without duplicating image data."""
-
-import base64
+"""Read and delete pre-V3 records in place. Never turn old answers into task memory."""
+from base64 import b64encode
 import json
 
-from agent.state import CONTRACT, SNAPSHOTS
-
-HISTORY_FIELDS = ("label", "kind", "url", "content", "retrieved_at", "truncated")
+from conversations import CONVERSATION_CHANGED, HistoryError
 
 
-def raw_content(material):
-    if material["kind"] == "image":
-        return base64.b64decode(material["content"].split(",", 1)[1], validate=True)
-    return material["content"].encode("utf-8")
+SNAPSHOTS = {"agent-v2", "agent-v2.5", "agent-v2.5-r2", "agent-v2.5-r3"}
+WEB_FIELDS = ("label", "kind", "url", "content", "retrieved_at", "truncated")
+NO_TEXT = "旧记录缺少可安全展示的正文。"
 
 
-def material_size(turn):
-    total = len(turn["message"].encode("utf-8"))
-    if turn.get("correction"):
-        total += sum(len(turn["correction"][key].encode("utf-8")) for key in ("old", "new", "basis"))
-    for item in turn["materials"]:
-        if item["kind"] == "image":
-            data = item["content"]
-            encoded_size = len(data) - data.index(",") - 1
-            total += encoded_size // 4 * 3 - data[-2:].count("=")
-        else:
-            total += len(item["content"].encode("utf-8"))
-    for item in turn.get("result", {}).get("state", {}).get("sources", []):
-        total += len(item["content"].encode("utf-8"))
-    return total
+def exists(db):
+    return db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='conversations'").fetchone() is not None
 
 
-def snapshot(session):
-    turns = []
-    for turn in session["turns"]:
-        files, metadata = [], []
-        for item in turn["materials"]:
-            name = item["label"]
-            if item["kind"] == "text":
-                name = name.rsplit(".", 1)[0] + ".txt"
-            files.append((name, raw_content(item)))
-            metadata.append({k: v for k, v in item.items() if k != "content"})
-        payload = {k: v for k, v in turn.items() if k not in ("number", "message", "materials")}
-        turns.append({"number": turn["number"], "message": turn["message"], "model_label": turn["model"],
-                      "answer": {**payload, "materials": metadata}, "files": files})
-    version = SNAPSHOTS.get(session.get("contract_version"), "agent-v2")
-    return {"revision": session["revision"], "context": {"version": version}, "turns": turns}
+def _header(db, identifier):
+    if not exists(db):
+        return None
+    return db.execute("SELECT context, last_turn FROM conversations WHERE id=?", (identifier,)).fetchone()
 
 
-def restore(identifier, saved, *, v25=False):
-    version = saved["context"].get("version")
-    contract = next((c for c, fmt in SNAPSHOTS.items() if fmt == version), None)
-    expected = CONTRACT if v25 is True else v25
-    legacy = version != SNAPSHOTS.get(expected, "agent-v2")
-    turns = []
-    for record in saved["turns"]:
-        base = {"number": record["number"], "message": record["message"], "model": record["model_label"]}
-        if version not in ("agent-v2", *SNAPSHOTS.values()):
-            # Do not infer account facts or turn old files into model inputs.
-            answer = record["answer"]
-            reply = answer.get("reply") if isinstance(answer, dict) else None
-            paragraphs = (reply.get("paragraphs") or []) if isinstance(reply, dict) else []
+def revision(db, identifier):
+    row = _header(db, identifier)
+    return json.loads(row["context"]).get("_revision", row["last_turn"]) if row else None
+
+
+def _published_text(payload):
+    """V1 stores paragraphs. Only the release text is relevant to the read-only view."""
+    if isinstance(payload, str):
+        return payload
+    if isinstance(payload, dict):
+        reply = payload.get("reply")
+        if isinstance(reply, dict):
+            paragraphs = reply.get("paragraphs") or []
             text = "\n".join(p["text"] for p in paragraphs if isinstance(p, dict) and isinstance(p.get("text"), str))
-            if not text:
-                text = (json.dumps(answer, ensure_ascii=False, indent=2) if version is None
-                        else "旧记录缺少可安全展示的正文。")
-            turns.append({**base, "mode": "normal", "demo": False, "scope": {}, "materials": [],
-                          "result": {"status": "legacy", "answer": text, "claims": [], "gaps": []}})
-            continue
-        payload = record["answer"]
-        items = []
-        if len(payload["materials"]) != len(record["files"]):
-            raise ValueError("已保存会话的附件不完整。")
-        for meta, (_, raw) in zip(payload["materials"], record["files"]):
-            if meta["kind"] == "image":
-                content = "data:image/png;base64," + base64.b64encode(raw).decode("ascii")
-            else:
-                content = raw.decode("utf-8")
-            items.append({**meta, "content": content})
-        turns.append({**base, **payload, "materials": items})
-    return {"id": identifier, "revision": saved["revision"], "saved": True,
-            **({"contract_version": contract} if contract else {}),
-            "legacy": legacy, "turns": turns}
+            if text:
+                return text
+        for key in ("reply", "answer", "text"):
+            if isinstance(payload.get(key), str):
+                return payload[key]
+    return NO_TEXT
 
 
-def history_for(turns, scope, mode, demo, include):
-    """Select one task. Missing fields never implicitly grant search terms."""
-    if mode == "switch" or (turns and turns[-1]["demo"] != demo):
-        return "switch", []
-    history = []
-    for turn in reversed(turns):
-        for key in ("service", "channel", "region", "plan"):
-            old = turn["scope"].get(key)
-            if old and scope[key] and old.casefold() != scope[key].casefold():
-                return "switch", []
-        if include:
-            sources = turn["result"].get("state", {}).get("sources", [])
-            history.append({"message": turn["message"], "mode": turn["mode"], "materials": turn["materials"],
-                            "sources": [{k: item[k] for k in HISTORY_FIELDS if k in item}
-                                        for item in sources if item.get("kind") == "web"]})
-        if turn["mode"] == "switch":
-            break
-    return mode, history[::-1]
+def _materials(metadata, files):
+    if len(metadata) != len(files):
+        raise ValueError("已保存会话的附件不完整。")
+    items = []
+    for meta, raw in zip(metadata, files):
+        if meta["kind"] == "image":
+            content = "data:image/png;base64," + b64encode(raw).decode("ascii")
+        else:
+            content = raw.decode("utf-8")
+        items.append({**meta, "content": content})
+    return items
+
+
+def restore(db, identifier):
+    """Read under the same transaction as the V3 lookup, including attachment bytes."""
+    row = _header(db, identifier)
+    if row is None:
+        raise HistoryError(404, "会话不存在或临时会话已清除，请新建会话。")
+    context = json.loads(row["context"])
+    version = context.get("version")
+    is_snapshot = version in SNAPSHOTS
+    files = {}
+    if is_snapshot:
+        for item in db.execute("SELECT turn,content FROM attachments WHERE conversation_id=? ORDER BY turn,position",
+                               (identifier,)):
+            files.setdefault(item["turn"], []).append(item["content"])
+    turns = []
+    for record in db.execute("SELECT number,message,model_label,answer FROM turns WHERE conversation_id=? ORDER BY number",
+                             (identifier,)):
+        number = record["number"]
+        payload = json.loads(record["answer"])
+        if is_snapshot:
+            # The V2 variants saved their complete published claims and follow-ups
+            # in result.answer. Do not return draft, review or hidden state fields.
+            result = payload["result"]
+            answer = _published_text(result)
+            materials = _materials(payload.get("materials", []), files.get(number, []))
+            for source in result.get("state", {}).get("sources", []):
+                if source.get("kind") == "web":
+                    materials.append({k: source[k] for k in WEB_FIELDS if k in source})
+            demo = payload.get("demo") is True
+        else:
+            answer = _published_text(payload)
+            materials = []
+            demo = False
+        turns.append(dict(number=number, message=record["message"], model=record["model_label"],
+                          mode="normal", demo=demo, materials=materials,
+                          result={"status": "legacy", "answer": answer}))
+    session = dict(id=identifier, revision=context.get("_revision", row["last_turn"]),
+                   saved=True, legacy=True, turns=turns)
+    if is_snapshot and version != "agent-v2":
+        session["contract_version"] = version.removeprefix("agent-")
+    return session
+
+
+def delete(db, identifier, expected_revision):
+    if expected_revision is None or revision(db, identifier) != expected_revision:
+        raise HistoryError(409, CONVERSATION_CHANGED)
+    db.execute("DELETE FROM attachments WHERE conversation_id=?", (identifier,))
+    db.execute("DELETE FROM turns WHERE conversation_id=?", (identifier,))
+    db.execute("DELETE FROM conversations WHERE id=?", (identifier,))

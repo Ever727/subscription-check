@@ -81,9 +81,9 @@ class Budget:
                 or stage == "repair" and previous != "review"):
             raise BudgetExceeded("本轮只能在审查后修订一次，并独立复审一次。", "stage_order")
         if stage in ("review", "repair", "recheck") and tools:
-            raise BudgetExceeded("独立审查、局部修订和复审不执行工具。", "tools_forbidden")
+            raise BudgetExceeded("独立审查、修订和复审不执行工具。", "tools_forbidden")
         if stage == "repair" and not review_messages:
-            raise BudgetExceeded("局部修订前需提供待复审材料以预留用量。", "review_required")
+            raise BudgetExceeded("修订前需提供待复审材料以预留用量。", "review_required")
 
         estimated_input = (_estimate([], []) if stage == "approval" and not messages and not tools
                            else self._estimate(messages, tools))

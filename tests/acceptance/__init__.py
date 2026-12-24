@@ -1,1 +1,1 @@
-"""Controlled two-case acceptance for V2."""
+"""Rehearsal, opt-in live acceptance and offline grading for V3."""

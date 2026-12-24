@@ -169,7 +169,7 @@ def prepare_turn(data, turn):
 
 
 def preview_materials(data):
-    """Construct the only representations permitted in V2 history and model calls."""
+    """Construct the only representations permitted in history and model calls."""
     message, _, files = prepare_turn(data, 1)
     result = []
     for (item, _), upload in zip(files, data.get("attachments", [])):

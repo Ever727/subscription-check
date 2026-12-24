@@ -2,7 +2,7 @@
 import { test, before, after } from "node:test";
 import assert from "node:assert/strict";
 import { chromium } from "playwright-core";
-import { execFileSync, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { once } from "node:events";
 import { mkdtemp, realpath, rm } from "node:fs/promises";
 import { join, dirname, basename } from "node:path";
@@ -15,6 +15,7 @@ before(async()=>{
   folder = await mkdtemp(join(tmp,"subscription-ui-"));
   const env = {...process.env, PYTHONIOENCODING:"utf-8"};
   delete env.SUBSCRIPTION_MODEL_DEEPSEEK;
+  delete env.SUBSCRIPTION_MODEL_PARATERA;
   service = spawn(env.PYTHON || (process.platform === "win32" ? "python":"python3"),
     ["-B","app.py","--demo","--port","0","--data-dir",folder],
     {env, cwd:fileURLToPath(new URL("../",import.meta.url)),windowsHide:true,stdio:["ignore","pipe","inherit"]});
@@ -57,7 +58,8 @@ async function newPage(t, mock) {
   });
   t.after(async()=>{await page.close();assert.deepEqual(errors,[]);});
   await page.goto(base);
-  await page.locator("#new:enabled").waitFor();
+  await page.locator("#engine:enabled").waitFor();
+  assert.match(await page.innerText("#engine"),/V3 · 本机演练/);
   return {page,requests};
 }
 
@@ -84,182 +86,30 @@ async function approve(page) {
   await page.locator("#preview button.solid").click();
 }
 
-test("恢复已审计算时，正文和明细都保留原始计价单位", async t=>{
-  const answer="连续使用6个月，合计102元。";
-  const {page}=await newPage(t, path=>{
-    if (path==="/api/conversations") return {conversations:[{id:"saved",title:"已审计算"}]};
-    if (path==="/api/conversations/saved") return {
-      id:"saved",revision:1,saved:true,legacy:false,turns:[{
-        message:"6个月多少钱？",materials:[],number:1,mode:"normal",demo:false,model:"模拟模型",
-        result:{status:"complete",answer,gaps:[],claims:[{
-          text:answer,verdict:"SUPPORTED",evidence:[],calculation:{
-            value:"102",currency:"CNY",display_unit:"元",currency_verified:false,
-            expression:"p*m+q*(n-m)", assumptions:[], inputs:{
-              p:{value:"9",unit:"money"},q:{value:"25",unit:"money"},
-              m:{value:"3",unit:"months"},n:{value:"6",unit:"months"}
-            }
-          }
-        }]}
-      }]
+test("旧版记录只读，能查看原问、答复和材料，无发送或更正入口",async t=>{
+  const {page,requests}=await newPage(t,path=>{
+    if (path==="/api/conversations") return {conversations:[{id:"past",title:"历史存档"}]};
+    if (path==="/api/conversations/past") return {
+      id:"past",revision:1,saved:true,legacy:true,
+      turns:[{message:"还能用几天？",number:1,mode:"normal",demo:false,
+        materials:[{kind:"text",label:"当时的条款",content:"月底到期"}],
+        result:{status:"legacy",answer:"本期会员有效至月底。"}}]
     };
   });
-  await page.locator("#sessions button").click();
-  await page.locator("#turns .answer summary").click();
-  const body=await page.innerText("#turns .answer");
-  assert.ok(body.startsWith(answer));
-  assert.match(body,/查看计算 · 102 元/);
-  assert.match(body,/p = 9 元/);
-  assert.doesNotMatch(body,/CNY|\{amount\}/);
-});
-
-function billingClaim({id,label,period,value,rate="",quantity="",condition="",depends=[],derivation="",evidence=[]}) {
-  return {verdict:condition ? "CONDITIONAL":"SUPPORTED",text:label+" "+period+"合计"+value+"元。",evidence,
-    calculation:{id,value,currency:"CNY",display_unit:"元",currency_verified:false,
-      expression:depends.length ? "intro+normal":"price*months",inputs:{},assumptions:[],
-      billing:{version:1,plan_id:"P1",line_id:id,role:depends.length ? "total":"line",label,period,
-        quantity,unit_price:rate,condition,derivation,depends_on:depends}}};
-}
-
-async function openBill(t, turns) {
-  const {page} = await newPage(t,path=>{
-    if (path==="/api/conversations") return {conversations:[{id:"bill",title:"保存的费用方案"}]};
-    if (path==="/api/conversations/bill") return {id:"bill",saved:true,legacy:false,revision:turns.length,
-      turns:turns.map(({claims,message,mode="normal",gaps=[]},i)=>({
-        message,mode,materials:[],number:i+1,history_size:i,model:"模拟模型",demo:false,
-        result:{status:gaps.length ? "partial":"complete",claims,gaps,answer:"未审核的原始草稿"}
-      }))};
-  });
-  await page.locator("#sessions button").click();
-  await page.waitForSelector("#turns article");
-  return page;
-}
-
-test("分段收费表只展示一次，手机可展开已审原句、推导、公式和引用",async t=>{
-  const first = billingClaim({id:"P1.K1",label:"起始月费",period:"第1–3个月",rate:"9元/月",quantity:"3个月",value:"27"});
-  const later = billingClaim({id:"P1.K2",label:"后续月费",period:"第4–6个月",rate:"25元/月",quantity:"3个月",value:"75",
-    derivation:"连续6个月，扣除起始3个月，剩余3个月。",
-    evidence:[{kind:"text",turn:1,label:"套餐条款",quote:"之后每月25元。"}]});
-  later.calculation.inputs={price:{value:"25",unit:"money"},months:{value:"3",unit:"months"}};
-  const total = billingClaim({id:"P1.K3",label:"合计",period:"6个月",value:"102",depends:["P1.K1","P1.K2"]});
-  const page=await openBill(t,[{message:"使用6个月需要多少钱？",claims:[first,later,total]}]);
-  const table=page.getByRole("table",{name:"费用明细"});
-  assert.deepEqual(await table.locator(".billing-amount strong").allTextContents(),["27 元","75 元","102 元"]);
-  assert.doesNotMatch(await page.innerText("#turns"),/原始草稿|CNY|\{amount\}/);
-  assert.equal(await page.getByText(later.text,{exact:true}).count(),1);
-  assert.equal(await page.getByText(later.text,{exact:true}).isVisible(),false);
-  await page.setViewportSize({width:375,height:820});
-  const button=table.getByRole("button",{name:/后续月费.*计算与依据/});
-  await button.click();
-  assert.equal(await button.getAttribute("aria-expanded"),"true");
-  const detail=table.locator(".billing-details:visible");
-  assert.match(await detail.innerText(),/后续月费 第4–6个月合计75元。.*剩余3个月.*price\*months = 75.*price = 25 元/s);
-  assert.equal(await page.locator("#feed").evaluate(el=>el.scrollWidth<=el.clientWidth),true);
-  await detail.locator(".cite").click();
-  assert.equal(await page.innerText("#detail blockquote"),"之后每月25元。");
+  await page.click("#sessions button");
+  await page.locator("#turns article").waitFor();
+  assert.match(await page.innerText("#turns"),/还能用几天.*旧版记录.*有效至月底/s);
+  assert.ok(await page.isHidden("#composer"));
+  assert.ok(await page.isHidden("#v3-tools"));
+  await page.click(".question .cite");
+  assert.match(await page.innerText("#detail"),/月底到期/);
   await page.keyboard.press("Escape");
-  await button.click();
-  assert.equal(await button.getAttribute("aria-expanded"),"false");
-});
-
-test("已保存的更正结果展示前提和历史引文，另一轮同名编号不能补足缺失的明细",async t=>{
-  const initial = billingClaim({id:"P1.K1",label:"月费",period:"首月",value:"25",rate:"25元/月",quantity:"1个月"});
-  const condition="假设本次为新开通";
-  const fee = billingClaim({id:"P1.K2",label:"开通费",period:"首次",value:"25",rate:"25元",quantity:"1次",condition,
-    evidence:[{kind:"text",label:"套餐说明",quote:"一次性开通费25元",historical:true,turn:1}]});
-  const amount = billingClaim({id:"P1.K3",label:"首月合计",period:"首月",value:"55",condition,depends:["P1.K1","P1.K2"]});
-  const page=await openBill(t,[
-    {message:"我准备开通。",claims:[initial]},
-    {message:"更正月费，其他条件不变。",mode:"correction",gaps:["月费仍待核实。"],claims:[
-      {text:"权益保留至月底。",verdict:"SUPPORTED",evidence:[]},
-      {...initial,text:"未获准的新月费",verdict:"INSUFFICIENT"},fee,amount
-    ]}
-  ]);
-  const turn=page.locator("#turns article").last();
-  assert.equal(await turn.locator("tbody").count(),1);
-  assert.doesNotMatch(await turn.textContent(),/未获准|草稿|55|首月合计/);
-  assert.match(await turn.innerText(),/权益保留至月底.*开通费.*25 元.*有条件.*假设本次为新开通.*月费仍待核实/s);
-  await turn.locator(".billing-toggle").click();
-  await turn.locator(".billing .cite").click();
-  assert.match(await page.innerText("#detail"),/历史材料 · 第 1 轮.*一次性开通费25元/s);
-});
-
-test("只更正月费后保留原开通费，更正记录和更正依据随明细展示",async t=>{
-  // Exercise the actual plan, review and saved JSON schema with the offline client.
-  const source=`
-import json
-from storage.history import snapshot, restore
-from tests.acceptance.scenarios import case_input, run_case
-turns, previous = [], None
-for number, case in enumerate(("F1","F2"),1):
-    request = case_input(case)
-    previous = run_case(case, previous=previous)
-    turns.append(dict(number=number, demo=False, model="Offline", history_size=number-1,
-                      result=previous, **{k:request[k] for k in ("message","mode","materials","scope")}))
-saved = snapshot({"turns":turns,"revision":2})
-print(json.dumps(restore("bill",saved)))
-`;
-  const env={...process.env};
-  delete env.SUBSCRIPTION_MODEL_DEEPSEEK;
-  const session=JSON.parse(execFileSync(env.PYTHON || (process.platform==="win32"?"python":"python3"),
-    ["-B","-c",source],{env,cwd:fileURLToPath(new URL("../",import.meta.url)),windowsHide:true,encoding:"utf8"}));
-  const {page}=await newPage(t,path=>{
-    if(path==="/api/conversations") return {conversations:[{id:"bill",title:"已保存的费用"}]};
-    if(path==="/api/conversations/bill") return session;
-  });
-  await page.locator("#sessions button").click();
-  const tables=page.getByRole("table",{name:"费用明细"});
-  await tables.nth(1).waitFor();
-  assert.deepEqual(await tables.first().locator("strong").allTextContents(),["25 元","25 元","50 元"]);
-  assert.deepEqual(await tables.last().locator("strong").allTextContents(),["30 元","25 元","55 元"]);
-  assert.match(await tables.last().innerText(),/按用户更正/);
-  assert.doesNotMatch(await tables.last().innerText(),/有条件/);
-  await tables.last().locator(".billing-toggle").first().click();
-  await tables.last().locator(".cite:visible").last().click();
-  assert.match(await page.innerText("#detail"),/本轮材料 · 第 2 轮.*新值 月费30元/s);
-});
-
-test("本机演练、出处回看、历史授权、保存与删除",async t=>{
-  const {page,requests}=await newPage(t);
-  await page.click("#example"); await page.click("#send");
-  await page.waitForSelector("#preview[open]");
-  assert.equal(await page.isDisabled("#preview .solid"),true);
-  assert.equal(requests.some(r=>r.path==="/api/start"),false);
-  assert.match(await page.textContent("#preview"),/16000.*120000/s);
-  assert.doesNotMatch(await page.textContent("#preview"),/结构化费用核算/);
-  await approve(page);
-  await page.waitForSelector("#turns .answer");
-  assert.match(await page.innerText("#turns"),/歌单和已保存/);
-  await page.locator(".answer .cite").first().click();
-  assert.match(await page.innerText("#detail blockquote"),/香港官网/);
-  await page.keyboard.press("Escape");
-  await page.click("#save"); await page.click("#confirm .solid");
-  await page.waitForSelector("#sessions button");
-  await page.selectOption("#mode","correction");
-  await page.fill("[name=old]","原值 A"); await page.fill("[name=new]","新值 B");
-  await page.fill("[name=basis]","材料第 2 页"); await page.fill("#message","请更正");
-  await page.check("[name=history]"); await page.click("#send");
-  await page.waitForSelector("#preview[open]");
-  assert.match(await page.innerText("#preview"),/新值 B.*携带的历史/s);
-  await page.keyboard.press("Escape");
-  await page.waitForSelector("#send:enabled");
-  await page.selectOption("#mode","after"); await page.click("#send");
-  assert.match(await page.innerText("#error"),/同一订阅/);
-  await page.check("[name=same]"); await page.click("#send");
-  await page.waitForSelector("#preview[open]"); await page.keyboard.press("Escape");
-  await page.waitForSelector("#send:enabled");
-  await page.selectOption("#mode","switch"); await page.click("#send");
-  await page.waitForSelector("#preview[open]");
-  assert.match(await page.innerText("#preview"),/不携带历史/);
-  await page.keyboard.press("Escape");
-  await page.reload(); await page.click("#sessions button"); await page.waitForSelector(".answer");
-  await page.click("#end"); await page.click("#confirm .danger");
-  await page.waitForSelector("#sessions button",{state:"detached"});
-  assert.equal(requests.filter(x=>x.path==="/api/start").length,1);
+  assert.equal(requests.filter(r=>r.path==="/api/start"||r.path==="/api/preview").length,0);
 });
 
 test("真实 PDF.js 选页、实色遮盖、撤销及本机保存字节一致",async t=>{
   const {page,requests}=await newPage(t);
-  await page.click("#example");
+  await page.fill("#message","请核对附件");
   await page.setInputFiles("#upload",{name:"SYNTHETIC-PRIVATE.pdf",mimeType:"application/pdf",buffer:samplePdf()});
   await page.getByText("下一页",{exact:true}).click();
   await page.getByText("逐页遮盖",{exact:true}).click();
@@ -294,7 +144,7 @@ test("真实 PDF.js 选页、实色遮盖、撤销及本机保存字节一致",a
 
 test("90° 旋转页按屏幕坐标遮盖，排除未选页及 PDF 隐藏字符串",async t=>{
   const {page,requests}=await newPage(t);
-  await page.click("#example");
+  await page.fill("#message","请核对附件");
   const pdf=samplePdf(true);
   await page.setInputFiles("#upload",{name:"PRIVATE-ROTATED.pdf",mimeType:"application/pdf",buffer:pdf});
   await page.getByText("下一页",{exact:true}).click();
@@ -342,7 +192,7 @@ test("手机截图本机处理，返回修改后只使用新预览",async t=>{
   });
   const fits=()=>page.evaluate(()=>document.documentElement.scrollWidth<=innerWidth);
   assert.equal(await fits(),true);
-  await page.click("#example");
+  await page.fill("#message","请核对附件");
   await page.setInputFiles("#upload",{name:"PRIVATE.png",mimeType:"image/png",buffer:Buffer.from(raw,"base64")});
   await page.click(".privacy-dialog .primary");
   await page.click("#send");await page.waitForSelector("#preview img");
@@ -365,12 +215,21 @@ test("手机截图本机处理，返回修改后只使用新预览",async t=>{
   assert.equal(await page.locator(".attachment").count(),0);
 });
 
+const mockConfig={engine:"v3",demo_only:false,has_key:true,model:"Fake",provider_label:"测试服务",recipient:"model.invalid"};
+function mockPreview(data) {
+  return {...data,preview_id:"local",history:[],materials:[],documents:[],number:1,
+    recipient:"model.invalid",search_recipient:"search.invalid",model:"Fake",
+    review_model:"Fake",review_recipient:"model.invalid",expires_in:90,budget:{
+      calls:6,output_tokens:16000,total_tokens:120000,request_seconds:85,seconds:240,
+      searches:2,pages:4,http_requests:12
+    }};
+}
+
 test("模拟联网预览、收窄、追加授权与停止，全程零外发",async t=>{
   let approved=false,stopped=false;
   const {page,requests}=await newPage(t,(path,data)=>{
-    if(path==="/api/config") return {demo_only:false,has_key:true,model:"Fake"};
-    if(path==="/api/preview") return {...data,preview_id:"local",history:[],materials:[],recipient:"model.invalid",
-      search_recipient:"search.invalid",model:"Fake",budget:{calls:6,output_tokens:16000,total_tokens:120000},expires_in:90};
+    if(path==="/api/config") return mockConfig;
+    if(path==="/api/preview") return mockPreview(data);
     if(path==="/api/start")return {job_id:"test"};
     if(path==="/api/jobs/test")return {status:stopped?"cancelled":approved?"running":"approval",events:[],message:stopped?"已停止":"本机模拟",
       approval:approved?null:{id:"a",kind:"domain",value:"https://source.invalid/new",reason:"模拟新增域名"}};
@@ -401,9 +260,8 @@ test("上一条审批的迟到响应不能清空同一任务的新审批",async 
   const {promise,resolve}=Promise.withResolvers();
   t.after(resolve);
   const {page,requests}=await newPage(t,async (path,data)=>{
-    if(path==="/api/config") return {demo_only:false,has_key:true,model:"Fake"};
-    if(path==="/api/preview") return {...data,preview_id:"local",history:[],materials:[],recipient:"model.invalid",
-      search_recipient:"search.invalid",model:"Fake",budget:{calls:6,output_tokens:16000,total_tokens:120000},expires_in:90};
+    if(path==="/api/config") return mockConfig;
+    if(path==="/api/preview") return mockPreview(data);
     if(path==="/api/start") return {job_id:"rapid"};
     if(path==="/api/jobs/rapid") {
       if(done) return {status:"cancelled",events:[],message:"模拟审批结束"};
@@ -436,50 +294,23 @@ test("上一条审批的迟到响应不能清空同一任务的新审批",async 
     {job_id:"rapid",approval_id:"one",allow:true},{job_id:"rapid",approval_id:"two",allow:false}]);
 });
 
-test("模拟密钥、追加主题、带前提的费用、未决问题和依据分开呈现",async t=>{
+test("密钥只发给本机密钥接口，外发前显示主答及审查接收方",async t=>{
   const fake="synthetic-session-value";
-  let allowed=false, draft;
   const {page,requests}=await newPage(t,(path,data)=>{
-    if(path==="/api/config"||path==="/api/key") return {demo_only:false,has_key:path==="/api/key",model:"Fake"};
-    if(path==="/api/preview") {
-      draft={...data,billing:true,preview_id:"preview-local",history:[],materials:[],recipient:"model.invalid",
-        search_recipient:"search.invalid",model:"Fake",budget:{calls:6,output_tokens:16000,total_tokens:120000},expires_in:90};
-      return draft;
-    }
-    if(path==="/api/start") return {job_id:"local"};
-    if(path==="/api/approve") {allowed=data.allow;return {ok:true};}
-    if(path==="/api/jobs/local") {
-      if(!allowed) return {status:"approval",message:"申请新主题",events:[],
-        approval:{id:"b",kind:"query",value:"Software refund",reason:"核对退款条件"}};
-      const evidence=[{kind:"user",turn:1,label:"用户原话",quote:"每席年付 96 美元"}];
-      const calculation={expression:"96 × 3 + 18",currency:"USD",value:"306",inputs:{
-        seats:{unit:"count",value:3}},assumptions:["首次开通一个团队"]};
-      const claims=[{verdict:"CONDITIONAL",text:"若首次开通一个团队，实付 306 美元。",evidence,calculation}];
-      return {status:"complete",events:[],result:{id:draft.id,saved:false,revision:1,
-        turns:[{number:1,demo:false,model:"Fake",mode:"normal",scope:draft.scope,message:draft.message,materials:[],
-          result:{status:"partial",claims,gaps:["退款仍需核对。"],answer:"不应展示的原始草稿"}}]}};
-    }
+    if(path==="/api/config"||path==="/api/key") return {...mockConfig,has_key:path==="/api/key"};
+    if(path==="/api/preview") return mockPreview(data);
   });
   await page.click("#engine");await page.check('[value="live"]');
   await page.fill('[name="key"]',fake);await page.click("#settings-box .solid");
   await page.waitForSelector("#engine.live");
   assert.equal(await page.inputValue('[name="key"]'),"");
-  await page.fill("#message","3 人每席年付 96 美元，另收团队开通费 18 美元。首次实付多少？");
-  await page.click("#scope");await page.fill("[name=service]","Software");
-  await page.check("[name=web]");await page.click("#scope-box .solid");
+  await page.fill("#message","请核对续费条款");
   await page.click("#send");
-  await page.locator("#preview").getByText("结构化费用核算 · 逐项检查计费区间和来源",{exact:true}).waitFor();
-  await approve(page);
-  await page.getByText("Software refund",{exact:true}).waitFor();
-  await page.getByText("允许本次查询").click();
-  await page.waitForSelector(".answer .badge");
-  assert.match(await page.innerText("#turns"),/若首次开通一个团队，实付 306 美元/);
-  assert.match(await page.innerText(".gap"),/退款/);
-  assert.doesNotMatch(await page.innerText("#turns"),/原始草稿/);
-  await page.click(".answer summary");
-  assert.match(await page.innerText(".answer details"),/假设.*首次开通一个团队/);
-  await page.click(".answer .cite");
-  assert.match(await page.innerText("#detail blockquote"),/每席年付 96 美元/);
+  await page.locator("#preview[open]").waitFor();
+  assert.match(await page.innerText("#preview"),/主模型 · Fake.*model.invalid.*审查模型 · Fake.*model.invalid/s);
+  assert.ok(await page.isDisabled("#preview button.solid"));
+  await page.getByText("返回修改").click();
+  assert.equal(requests.filter(r=>r.path==="/api/start").length,0);
   assert.equal(requests.filter(r=>r.path==="/api/key").length,1);
   assert.ok(!JSON.stringify(requests.filter(r=>r.path!=="/api/key")).includes(fake));
   assert.ok(!await page.evaluate(value=>JSON.stringify([localStorage,sessionStorage]).includes(value),fake));

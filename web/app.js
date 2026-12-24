@@ -1,17 +1,19 @@
-import { $, action, decision, el, icon, setupDialog, QUESTION, DEMO_SCOPE, EMPTY_SCOPE,
-  draftBody, scopeLabel, scopeFrom, withoutWeb, selectableTurns, correctionOptions } from "./ui.js";
+import { $, action, decision, el, icon, setupDialog, EMPTY_SCOPE,
+  draftBody, scopeLabel, scopeFrom, withoutWeb } from "./ui.js";
 import { editImage, previewDialog } from "./privacy.js";
 import { encode, processFiles } from "./documents.js";
-import { renderTurns, detail, TASK_VERSIONS } from "./turns.js";
+import { renderLegacy, detail } from "./turns.js";
+import { currentTurns, memoryDialog, pickTask, renderV3, showChanges, taskLabel, taskOf } from "./v3.js";
 
 const form = $("composer");
 const field = name => form.elements.namedItem(name);
 let config, session, job = null, busy = false, demo = true;
-let drafts = [], urls = [], scope = {...DEMO_SCOPE}, generation = new AbortController();
+let drafts = [], urls = [], scope = {...EMPTY_SCOPE}, generation = new AbortController();
 let idleTimer;
+const activeTurns = () => session && !session.legacy ?
+  session.turns.filter(t=>t.task_id===session.active_task) : session?.turns || [];
 for (const node of document.querySelectorAll("[data-icon]")) node.prepend(icon(node.dataset.icon));
 for (const button of document.querySelectorAll("[data-close]")) button.onclick = () => button.closest("dialog").close();
-$("example-text").textContent = QUESTION;
 
 async function api(path, body) {
   let response;
@@ -52,22 +54,19 @@ async function locked(fn) {
 
 function controls() {
   const disabled = busy || !!job || !session;
-  const saved = !!session?.saved, old = !!session?.legacy, hasTurns = !!session?.turns.length;
+  const saved = !!session?.saved, old = !!session?.legacy, hasTurns = !!activeTurns().length;
   for (const input of form.elements) input.disabled = disabled || old;
   $("send").disabled = disabled || old || !$("message").value.trim();
-  // A versioned acceptance service fixes the model and recipient for its batch.
-  $("engine").disabled = $("settings").disabled = disabled || !!config?.v25;
+  $("engine").disabled = $("settings").disabled = disabled;
   $("new").disabled = busy || !!job || !config;
-  const version = TASK_VERSIONS.get(config?.contract_version) || "V2.5";
-  const engine = config?.controlled ? "本机验证 · " + version :
-    demo ? "本机演练" : config?.v25 ? "DeepSeek · " + version : "DeepSeek";
-  $("engine").replaceChildren(icon(demo || config?.controlled ? "monitor" : "globe"), engine, icon("down"));
-  $("engine").classList.toggle("live",!demo && !config?.controlled);
+  const engine = "V3 · " + (demo ? "本机演练" : config.provider_label);
+  $("engine").replaceChildren(icon(demo ? "monitor" : "globe"), engine, icon("down"));
+  $("engine").classList.toggle("live",!demo);
   $("storage").disabled = !session;
   $("storage").replaceChildren(icon(saved ? "bookmark":"clock"),saved ? "已保存" : "临时会话");
   $("storage").title = saved ? "已保存至本机" : "临时会话 · 空闲 60 分钟清除 · 50 MiB 上限";
   $("save").hidden = saved;
-  $("save").disabled = disabled || !hasTurns;
+  $("save").disabled = disabled || !session?.turns.length;
   $("end").disabled = busy || !session;
   $("end").replaceChildren(icon("trash"),saved ? "删除会话" : "结束并清除");
   $("end").title = saved ? "删除会话" : "结束并清除";
@@ -77,71 +76,58 @@ function controls() {
   $("welcome").hidden = !empty;
   $("feed").hidden = empty;
   $("running").hidden = !job;
-  $("example").hidden = !empty || !demo;
+  $("example").hidden = !empty || !demo || old;
   $("example").disabled = disabled;
+  $("v3-tools").hidden = !session || old || !!job;
+  if (!$("v3-tools").hidden) {
+    $("task-picker").querySelector("span").textContent = taskLabel(taskOf(session));
+    $("continue-example").hidden = !demo || activeTurns().length!==1 || !activeTurns()[0].demo;
+    for (const b of $("v3-tools").querySelectorAll("button")) b.disabled=disabled;
+  }
   form.hidden = !!job || old;
   let hint = saved ? "本次及后续轮次都会保存在本机。" : "临时会话 · 空闲 60 分钟清除 · 累计材料上限 50 MiB";
   if (demo) hint = "本机演练使用固定示例，不联网，不计费。" +
-    (config?.demo_only ? "" : "分析自己的问题请切换到 DeepSeek。");
-  if (config?.controlled) hint = "本机脚本模拟模型，不联网，不计费。 " + hint;
+    (config?.demo_only ? "" : "分析自己的问题请切换到 " + (config?.provider_label || "DeepSeek") + "。");
   $("helper").textContent = old ? "旧版记录只供查阅，请新建会话继续。" : job ? "" : hint;
   $("message").placeholder = hasTurns ? "继续追问，或补充新的材料…" : "输入你的问题，或粘贴一段订阅条款…";
-  $("change").hidden = $("mode").value !== "correction";
-  $("same").hidden = $("mode").value !== "after";
-  $("later").hidden = !config?.v25 || $("mode").value !== "after";
-  $("history-opt").hidden = !!config?.v25 || !hasTurns || $("mode").value === "switch" || session.turns.at(-1)?.demo !== demo;
-  if ($("history-opt").hidden) field("history").checked = false;
+  $("same").hidden = $("later").hidden = $("mode").value !== "after";
   $("scope").setAttribute("aria-pressed",String(scope.web));
   $("scope").replaceChildren(icon("globe"),scope.web ? "可联网" : "范围");
   $("scope-summary").textContent = [scopeLabel(scope),...(scope.web ? scope.topics : [])].filter(Boolean).join(" · ");
   $("scope-summary").hidden = demo || !$("scope-summary").textContent;
 }
 
-function refreshLocation() {
-  const option = field("location").selectedOptions[0];
-  $("correction-region").hidden = option?.dataset.image !== "true";
-  field("region").value = "";
-}
 function refreshSelection() {
-  const selection = [...$("history-list").querySelectorAll("input:checked")].map(x=>Number(x.value));
+  const selection = [...$("history-list").querySelectorAll("[name=selected_turn]:checked")].map(x=>Number(x.value));
+  for (const row of $("history-list").querySelectorAll(".selected-change")) row.hidden=!selection.includes(Number(row.dataset.turn));
   $("history-selection").querySelector("summary").textContent = "本轮携带历史材料 · " +
     (selection.length ? "已选 " + selection.length + " 轮" : "未选择");
-  $("correction-source").hidden = !config?.v25 || $("mode").value !== "correction";
-  const locations = field("location");
-  locations.replaceChildren();
-  if (!$("correction-source").hidden) {
-    let options = [];
-    let hint = !selection.length ? "请先在下方勾选历史轮次" : field("old").value.trim() ?
-      "未找到原值，请核对所选材料" : "输入原值后可选择位置";
-    try { options = correctionOptions(session.turns,selection,field("old").value.trim()); }
-    catch (e) { hint = e.message; }
-    if (options.length !== 1) locations.add(new Option(options.length ? "请选择要更正的位置" : hint,""));
-    options.forEach(({name,image}, index)=>{
-      const option = new Option(name,index);
-      if (image) option.dataset.image = "true";
-      locations.add(option);
-    });
-  }
-  refreshLocation();
 }
-function renderSelection() {
+function renderSelection(preserve=false) {
   const box = $("history-selection"), list = $("history-list");
+  const checks = new Map();
+  if (preserve) {
+    for (const input of list.querySelectorAll("input"))
+      checks.set(input.name+input.value,input.checked);
+  }
   list.replaceChildren();
-  const choices = config?.v25 && session && !session.legacy && $("mode").value !== "switch" ?
-    selectableTurns(session.turns,scope) : [];
+  const choices = currentTurns(session,demo,scope,config.recipient);
   box.hidden = !choices.length;
-  box.open = !box.hidden && $("mode").value === "correction";
+  box.open = !box.hidden && preserve && box.open;
   for (const turn of choices) {
     const row = el("label","","tick"), check = el("input");
     check.type = "checkbox"; check.name = "selected_turn"; check.value = turn.number;
+    check.checked = choices.slice(-2).includes(turn);
     const title = "第 " + turn.number + " 轮 · " + turn.materials.length + " 份附件 · " + turn.message.slice(0,100);
     row.append(check,el("span",title));
     list.append(row);
   }
+  if (choices.length) showChanges(list,session,[]);
+  for (const input of list.querySelectorAll("input"))
+    input.checked=checks.get(input.name+input.value) ?? input.checked;
   refreshSelection();
 }
-$("history-list").onchange = field("old").oninput = refreshSelection;
-field("location").onchange = refreshLocation;
+$("history-list").onchange = refreshSelection;
 $("message").oninput = ()=>{ $("send").disabled = !!job || busy || !$("message").value.trim(); };
 $("message").onkeydown = e => {
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
@@ -151,19 +137,17 @@ $("message").onkeydown = e => {
 };
 $("mode").onchange = ()=>{
   field("same").checked = field("later").checked = false;
-  if ($("mode").value === "switch") scope = {...EMPTY_SCOPE};
-  if (config?.v25) {
-    if ($("mode").value === "switch" || $("history-selection").hidden) renderSelection();
-    else refreshSelection();
-    if ($("mode").value === "correction") $("history-selection").open = true;
-  }
   controls();
 };
-$("example").onclick = ()=>{
-  $("message").value = QUESTION;
-  scope = {...DEMO_SCOPE};
-  controls(); $("message").focus();
-};
+$("example").onclick = $("continue-example").onclick = ()=>locked(async()=>{
+  const step=config.demo_steps[activeTurns().length?1:0];
+  if ((drafts.length || $("message").value.trim()) &&
+      !await confirm("载入演练材料？","当前尚未提交的草稿和附件将被替换。","载入")) return;
+  clearDraft(); scope = {...EMPTY_SCOPE};
+  $("message").value=step.message;
+  files([{file:new File([step.material],"attachment.txt",{type:"text/plain"})}]);
+  renderSelection();
+});
 
 function files(next) {
   drafts = next;
@@ -233,7 +217,7 @@ function reset() {
   generation.abort(); generation = new AbortController();
   clearTimeout(idleTimer);
   job = null; session = null;
-  clearDraft(); scope = demo ? {...DEMO_SCOPE} : {...EMPTY_SCOPE};
+  clearDraft(); scope = {...EMPTY_SCOPE};
   renderSelection();
   $("turns").replaceChildren();
   $("events").replaceChildren();
@@ -252,11 +236,12 @@ function scheduleExpiry() {
     status("临时会话已空闲 60 分钟，已清除。");
   },60*60*1000);
 }
-function display(next) {
+function display(next, preserve=false) {
   session = next;
   scheduleExpiry();
-  renderTurns(session.turns);
-  renderSelection();
+  if (next.legacy) renderLegacy(next.turns);
+  else renderV3(session);
+  renderSelection(preserve);
   controls();
   const feed = $("feed"), latest = $("turns").lastElementChild;
   // Read the beginning of a long reply, without jumping past its first claim.
@@ -274,17 +259,54 @@ function openSession(id) {
     reset();
     const next = id ? await api("conversations/"+encodeURIComponent(id)) : await api("new",{});
     if (next.turns.length && !next.legacy) {
-      const last=next.turns.at(-1);
-      demo = !config.v25 && (last.demo || config.demo_only || !config.has_key);
-      if (!demo) scope=withoutWeb(last.scope);
+      const last=next.turns.findLast(t=>t.task_id===next.active_task);
+      if (last) {
+        demo = last.demo || config.demo_only || !config.has_key;
+        scope = demo ? {...EMPTY_SCOPE} : withoutWeb(last.scope);
+      }
     }
     display(next); await listSessions();
   });
 }
 $("new").onclick = ()=>openSession();
+$("task-picker").onclick = ()=>locked(async()=>{
+  const signal=generation.signal;
+  const selection=await pickTask(session,signal);
+  if (!selection) return;
+  if ((drafts.length || $("message").value.trim()) &&
+      !await confirm("切换任务？","未提交的草稿和附件将清除，历史记录仍留在原任务。","切换")) return;
+  signal.throwIfAborted();
+  const next=await api("task/select",{...target(),...selection});
+  signal.throwIfAborted();
+  clearDraft();
+  const task=taskOf(next);
+  if (task.demo!==undefined) demo = task.demo || config.demo_only || !config.has_key;
+  scope = {...EMPTY_SCOPE,...task.scope};
+  display(next);
+});
+$("memory").onclick = ()=>locked(async()=>{
+  const signal=generation.signal;
+  const proposal=await memoryDialog(session,signal);
+  if (!proposal) return;
+  const {action,old,new:value,basis,source_id}=proposal;
+  const task=taskOf(session);
+  const description=action==="correct" ?
+    ["原件 "+source_id+(proposal.region ? " · "+proposal.region : " · 第 "+(proposal.offset+1)+" 字"),
+      "原值 · "+old,"新值 · "+value,"依据 · "+basis,"确认后写入本机，旧值将不再随原件发出。"].join("\n") :
+    action==="dismiss_questions" ? "移除这一轮列出的待核事项，保留历史答复与原件。原任务摘要将失效。" :
+    action==="revoke" ? "撤回后，原件中的旧值可以再次用于核对。" :
+      "此条记忆不再自动带入。历史答复与原件保留，仍可手动选择原件。";
+  const label={correct:"确认更正",revoke:"撤回更正",withdraw:"停用记忆",dismiss_questions:"移除待核事项"}[action];
+  if (!await confirm(label+"？",description,label)) return;
+  signal.throwIfAborted();
+  const next=await api("memory/change",{...target(),task_id:task.id,task_revision:task.revision,...proposal});
+  signal.throwIfAborted();
+  display(next,true);
+  if (!$("history-selection").hidden) $("history-selection").open=true;
+});
 $("save").onclick = ()=>locked(async()=>{
   if (!await confirm("保存本次会话？","当前已提交的材料、证据、分析结果和本会话的后续轮次将保存在本机。新会话仍默认临时。","保存到本机")) return;
-  display(await api("save",target())); await listSessions();
+  display(await api("save",target()),true); await listSessions();
 });
 $("end").onclick = async()=>{
   const saved = session.saved, id=session.id;
@@ -310,7 +332,6 @@ $("settings").onclick = $("engine").onclick = ()=>{
   menu(false);
   setup.reset(); status("",setup.querySelector(".notice"));
   setup.elements.provider.value = demo ? "demo":"live";
-  setup.querySelector('[value="demo"]').disabled = !!config.v25;
   setup.querySelector('[value="live"]').disabled = config.demo_only;
   $("provider-note").textContent = config.demo_only ? "当前服务仅支持本机演练。" :
     config.model + " · 真实模型调用可能产生费用，每轮发送前单独确认。";
@@ -320,17 +341,18 @@ setupBox.onclose = ()=>setup.reset();
 setup.onchange = keyOptions;
 function chooseMode(value) {
   if (demo !== value) {
-    scope = value ? {...DEMO_SCOPE} : {...EMPTY_SCOPE};
-    field("history").checked = field("same").checked = false;
     demo = value;
+    scope = {...EMPTY_SCOPE};
+    field("same").checked = field("later").checked = false;
+    renderSelection();
   }
   controls();
 }
 $("forget").onclick = async()=>{
-  if (!await confirm("清除本机密钥？","本机服务不会继续使用当前密钥。",config.v25 ? "清除密钥" : "清除并回到演练",true)) return;
+  if (!await confirm("清除本机密钥？","本机服务不会继续使用当前密钥。","清除并回到演练",true)) return;
   try {
     config = await api("key",{key:""});
-    chooseMode(!config.v25); setupBox.close();
+    chooseMode(true); setupBox.close();
   } catch(e){ status(e.message,setup.querySelector(".notice")); }
 };
 setup.onsubmit = async e=>{
@@ -356,9 +378,8 @@ $("scope").onclick = ()=>{
     else input.value = Array.isArray(value) ? value.join("，") : value;
   }
   status("",scopeForm.querySelector(".notice"));
-  scopeForm.elements.web.disabled = demo || !!config.v25;
-  $("scope-demo").hidden = !scopeForm.elements.web.disabled;
-  $("scope-demo").textContent = demo ? "演练只使用示例资料，联网已关闭。" : "当前版本仅分析本轮授权材料。";
+  scopeForm.elements.web.disabled = demo;
+  $("scope-demo").hidden = !demo;
   $("web-options").hidden = !scope.web;
   $("scope-box").showModal();
 };
@@ -367,7 +388,7 @@ scopeForm.onsubmit = e=>{
   e.preventDefault();
   try {
     scope = scopeFrom(new FormData(scopeForm),demo);
-    if (config.v25) renderSelection();
+    renderSelection(true);
     $("scope-box").close(); controls();
   } catch(error) { status(error.message,scopeForm.querySelector(".notice")); }
 };
@@ -394,7 +415,7 @@ function showProgress(jobId,data) {
   const buttons = el("div","","actions");
   buttons.append(action("拒绝并继续",()=>approve(false)),action(domain?"允许该域名":"允许本次查询",()=>approve(true),"solid"));
   holder.replaceChildren(el("h3",domain?"允许读取新的公开网站？":"允许新增这次搜索？"),
-    el("p",req.reason), el("p",req.value,"copy"),el("small",domain ? "本轮可继续读取此域名的公开页面，相关正文交给 DeepSeek 核对。" :
+    el("p",req.reason), el("p",req.value,"copy"),el("small",domain ? "本轮可继续读取此域名的公开页面，相关正文交给 " + (config.provider_label || "DeepSeek") + " 核对。" :
       "将以上公开查询发送给 " + jobSearch),buttons);
   $("feed").scrollTop = $("feed").scrollHeight;
 }
@@ -444,7 +465,7 @@ form.onsubmit = e=>{
   if (demo && !$("message").value.trim()) return;
   const data = new FormData(form);
   locked(async()=>{
-    const body = draftBody(session,data,scope,demo,config.v25);
+    const body = draftBody(session,data,scope,demo);
     const signal = generation.signal;
     body.attachments = await Promise.all(drafts.map(encode));
     signal.throwIfAborted();
@@ -484,6 +505,7 @@ form.onsubmit = e=>{
 };
 try {
   config = await api("config");
-  if (config.v25) demo = false;
+  $("provider-name").textContent = config.provider_label;
+  $("key-label").textContent = config.provider_label+" API Key";
   await openSession();
 } catch(e) { report(e); }

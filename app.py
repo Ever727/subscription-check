@@ -5,12 +5,12 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
 from pathlib import Path
-from urllib.parse import urlsplit
+from urllib.parse import parse_qs, urlsplit
 
 from conversations import HistoryError
 from materials import MAX_TOTAL_SIZE
 from model_api import ModelError
-from storage.service import Service
+from storage.v3 import V3Service
 
 ROOT = Path(__file__).resolve().parent
 WEB_ROOT = ROOT / "web"
@@ -106,6 +106,12 @@ class Handler(BaseHTTPRequestHandler):
     def _api(self, path):
         service = self.server.service
         if self.command == "GET":
+            if path in ("/api/tasks", "/api/memory"):
+                query = parse_qs(urlsplit(self.path).query, max_num_fields=2)
+                sid = query.get("session", [""])[0]
+                if path == "/api/tasks":
+                    return service.tasks(sid)
+                return service.task_memory(sid, query.get("task", [""])[0])
             if path == "/api/config":
                 return service.config()
             if path == "/api/conversations":
@@ -118,6 +124,8 @@ class Handler(BaseHTTPRequestHandler):
         else:
             data = self._body()
             actions = {"/api/new": lambda: service.new(),
+                       "/api/task/select": lambda: service.select_task(data),
+                       "/api/memory/change": lambda: service.change_memory(data),
                        "/api/key": lambda: service.set_key(data.get("key")),
                        "/api/save": lambda: service.save(data),
                        "/api/delete": lambda: service.end(data, delete=True),
@@ -163,16 +171,19 @@ class LocalServer(ThreadingHTTPServer):
 
 
 def main():
-    parser = argparse.ArgumentParser(description="订阅有数 V2 本机服务")
+    parser = argparse.ArgumentParser(description="订阅有数本机服务")
     parser.add_argument("--port", type=int, default=8765)
     parser.add_argument("--data-dir", type=Path, default=ROOT / "private-data")
     parser.add_argument("--demo", action="store_true", help="仅本地演练，禁用真实模型和联网")
-    parser.add_argument("--billing", action="store_true", help="真实分析使用结构化计费方案（试验）")
+    # Existing launchers can keep passing --v3.
+    parser.add_argument("--v3", action="store_true", help=argparse.SUPPRESS)
+    parser.add_argument("--provider", choices=("deepseek", "paratera"), default="deepseek",
+                        help="指定模型服务，默认 deepseek")
     args = parser.parse_args()
-    key = "" if args.demo else os.environ.get("SUBSCRIPTION_MODEL_DEEPSEEK", "")
-    service = Service(args.data_dir, demo_only=args.demo, key=key, billing=args.billing)
+    key = "" if args.demo else os.environ.get("SUBSCRIPTION_MODEL_" + args.provider.upper(), "")
+    service = V3Service(args.data_dir, demo_only=args.demo, key=key, provider=args.provider)
     with LocalServer(service, args.port) as server:
-        print(f"订阅有数 V2 · http://127.0.0.1:{server.server_port}/", flush=True)
+        print(f"订阅有数 V3 · http://127.0.0.1:{server.server_port}/", flush=True)
         try:
             server.serve_forever()
         except KeyboardInterrupt:

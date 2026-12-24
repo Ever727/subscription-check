@@ -1,1 +1,1 @@
-"""Subscription V2. All outbound actions are mediated by the turn runtime."""
+"""Subscription assistant and shared request budgets and permissions."""

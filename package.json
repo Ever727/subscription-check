@@ -1,11 +1,11 @@
 {
   "name": "subscription-check-local",
-  "version": "2.0.0",
+  "version": "3.4.0",
   "private": true,
   "type": "module",
   "scripts": {
-    "test:ui": "node --test tests/ui.test.js",
-    "test:browser": "node --test tests/browser.test.js"
+    "test:ui": "node --test \"tests/ui*.test.js\"",
+    "test:browser": "node --test \"tests/browser*.test.js\""
   },
   "engines": {
     "node": ">=22.13.0"

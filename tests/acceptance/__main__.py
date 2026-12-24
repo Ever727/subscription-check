@@ -1,4 +1,4 @@
-from .runner import main
+from .v3 import cli
 
 if __name__ == "__main__":
-    raise SystemExit(main())
+    cli()

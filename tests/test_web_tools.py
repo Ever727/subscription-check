@@ -117,13 +117,14 @@ class WebToolsTest(unittest.TestCase):
                 web.fetch_public_url("https://example.org/start")
             self.assertEqual(request.call_count, web.MAX_REDIRECTS + 1)
 
-    def test_response_body_and_page_text_have_separate_limits(self):
+    def test_direct_reads_keep_text_within_the_response_byte_limit(self):
         with patch("web_tools.MAX_BODY_BYTES", 10), patch("web_tools._request", return_value=(200, {}, b"x" * 11)):
             with self.assertRaisesRegex(web.WebToolError, "过大"):
                 web.fetch_public_url("https://example.org/")
-        page = web.page_content("https://example.org/", "text/plain", b"x" * 12000)
-        self.assertLessEqual(len(page["text"]), web.MAX_PAGE_CHARS)
-        self.assertTrue(page["truncated"])
+        with patch("web_tools._request", return_value=(200, {"content-type": "text/plain"}, b"x" * 12000)):
+            page = web.read_public_page("https://example.org/")
+        self.assertEqual(page["text"], "x" * 12000)
+        self.assertFalse(page["truncated"])
 
     def test_extracts_only_visible_content_and_keeps_untrusted_text_as_data(self):
         body = HTML.replace(b"<main>", b'<nav>navigation secret</nav><script>send(credentials)</script><div hidden>hidden secret</div><main>')
@@ -163,25 +164,22 @@ class WebToolsTest(unittest.TestCase):
         self.assertNotIn("秘密", page["text"])
         self.assertFalse(page["truncated"])
 
-    def test_long_html_discloses_a_gap_and_preserves_the_last_list(self):
+    def test_long_html_preserves_every_paragraph_and_the_last_list(self):
         html = ("<main>" + "<p>Introductory paragraph.</p>" * 600 + "</main>"
                 "<section><ul><li>Monthly 18</li><li>Annual 168</li></ul></section>")
         page = web.page_content("https://example.org/", "text/html", html.encode())
-        self.assertTrue(page["truncated"])
-        self.assertLessEqual(len(page["text"]), web.MAX_PAGE_CHARS)
-        self.assertIn("Introductory paragraph.\n[中间部分已截断]\nIntroductory paragraph.", page["text"])
-        self.assertTrue(page["text"].endswith("Monthly 18\nAnnual 168"))
+        self.assertFalse(page["truncated"])
+        self.assertEqual(page["text"], "Introductory paragraph.\n" * 600 + "Monthly 18\nAnnual 168")
 
     def test_long_lists_cannot_evict_central_main_pricing(self):
-        for tag in ("main", "article"):
+        for tag in ("main", "article", "section"):
             html = ("<div>sidebar</div>" * 1500 +
                     f"<{tag}>Monthly 18 and annual 168</{tag}>" +
                     "<div>related articles</div>" * 1500 + "<p>Last paragraph</p>")
             page = web.page_content("https://example.org/", "text/html", html.encode())
-            self.assertTrue(page["truncated"])
-            self.assertLessEqual(len(page["text"]), web.MAX_PAGE_CHARS)
-            self.assertIn("Monthly 18 and annual 168", page["text"])
-            self.assertTrue(page["text"].endswith("Last paragraph"))
+            self.assertFalse(page["truncated"])
+            self.assertEqual(page["text"], "sidebar\n" * 1500 + "Monthly 18 and annual 168\n" +
+                             "related articles\n" * 1500 + "Last paragraph")
 
     def test_short_status_documents_allow_empty_document_fallback(self):
         for message in ("请登录后查看会员价格", "Sign in to continue", "Loading..."):
@@ -239,11 +237,24 @@ class WebToolsTest(unittest.TestCase):
                          ["https://example.org/archive", "https://example.org/files"])
         self.assertNotIn("Archive", result["text"])
 
-    def test_truncated_text_is_one_continuous_excerpt(self):
-        text = "A" * web.MAX_PAGE_CHARS + "Terms and cancellations " * 200
-        page = web.page_content("https://example.org/", "text/plain", text.encode())
-        self.assertTrue(page["truncated"])
-        self.assertEqual(page["text"], text[:web.MAX_PAGE_CHARS])
+    def test_long_single_line_preserves_interior_and_final_terms(self):
+        text = "活动介绍" * 3000 + "前两期不可解约。" + "其他条款" * 3000 + "到期前须自行取消。"
+        for kind in ("text/plain", "text/html", "application/xhtml+xml"):
+            with self.subTest(kind=kind):
+                page = web.page_content("https://example.org/", kind, text.encode())
+                self.assertFalse(page["truncated"])
+                self.assertEqual(page["text"], text)
+
+    def test_indexed_copy_retains_its_own_limit_and_remote_truncation_markers(self):
+        url = "https://example.org/"
+        for body in ("x" * web.MAX_PAGE_CHARS, "x" * (web.MAX_PAGE_CHARS + 1), "x" * 100 + "\n[truncated]"):
+            raw = "# Subscription terms\nURL: " + url + "\n\n" + body
+            result = {"content": [{"type": "text", "text": raw}]}
+            with self.subTest(length=len(body)), patch("web_tools._exa_tool", return_value=result):
+                page = web.read_search_copy(url, deadline=None, before_request=None)
+                self.assertEqual(page["retrieval"], "exa")
+                self.assertTrue(page["truncated"])
+                self.assertEqual(page["text"], body[:web.MAX_PAGE_CHARS])
 
     def test_invalid_query_never_reaches_search(self):
         with patch("web_tools._mcp_call") as rpc:

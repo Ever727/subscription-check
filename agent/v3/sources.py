@@ -29,6 +29,30 @@ def _normalize(text):
     return normalize("NFKC", text).casefold()
 
 
+def _matching_parts(doc, query):
+    # Use the same literal full-text lookup for initial and follow-up reads.
+    # Include the next few characters so phrases can cross a chunk boundary.
+    text = doc["content"]
+    for i in range(0, len(text), CHUNK):
+        if query in _normalize(text[i:i + CHUNK + len(query) - 1]):
+            yield i // CHUNK + 1
+
+
+def _window(n, total):
+    return set(range(max(1, n - 1), min(n + 1, total) + 1))
+
+
+def _unread(total, seen):
+    """Compact inclusive ranges, also for pages with hundreds of parts."""
+    ranges = []
+    start = 1
+    for end in [*sorted(seen), total + 1]:
+        if end > start:
+            ranges.append([start, end - 1])
+        start = end + 1
+    return ranges
+
+
 class Catalog:
     def __init__(self, draft):
         self.number = draft["number"]
@@ -115,6 +139,8 @@ class Catalog:
             entry.update(parts=total, partial=True, fragments=[
                 {"id": f"{key}.{n}", "text": doc["content"][(n-1)*CHUNK:n*CHUNK]}
                 for n in sorted(chunks)])
+            if doc["kind"] == "web":
+                entry["unread_ranges"] = _unread(total, chunks)
         return entry
 
     def view(self):
@@ -154,11 +180,13 @@ class Catalog:
             return self._visible(doc)
         # Include neighbors so that a rate cannot be read apart from the
         # immediately preceding/following condition at a chunk boundary.
-        parts = set(range(max(1, n-1), min(n+1, self.parts(doc))+1))
+        parts = _window(n, self.parts(doc))
         self.seen.setdefault(key, set()).update(parts)
         if self.parts(doc) == 1:
             return self._visible(doc)
-        return {**_metadata(doc), "parts": self.parts(doc),
+        coverage = ({"unread_ranges": _unread(self.parts(doc), self.seen[key])}
+                    if doc["kind"] == "web" else {})
+        return {**_metadata(doc), **coverage, "parts": self.parts(doc),
                 "fragments": [{"id": f"{key}.{i}", "text": doc["content"][(i-1)*CHUNK:i*CHUNK]}
                               for i in sorted(parts)]}
 
@@ -173,11 +201,9 @@ class Catalog:
                 if query in _normalize(doc["label"]):
                     hits.append({"source": key, "turn": doc["turn"], "kind": "image"})
                 continue
-            for i in range(self.parts(doc)):
-                text = doc["content"][i*CHUNK:(i+1)*CHUNK+len(query)-1]
-                if query in _normalize(text):
-                    source = key if self.parts(doc) == 1 else f"{key}.{i+1}"
-                    hits.append({"source": source, "turn": doc["turn"], "kind": doc["kind"]})
+            for n in _matching_parts(doc, query):
+                source = key if self.parts(doc) == 1 else f"{key}.{n}"
+                hits.append({"source": source, "turn": doc["turn"], "kind": doc["kind"]})
         for fact in self.facts:
             if query not in _normalize(fact["statement"]):
                 continue
@@ -190,7 +216,7 @@ class Catalog:
         return {"matches": hits[offset:offset+12], "more": len(hits) > offset+12,
                 "note": "请按 source 回读原文后引用。"}
 
-    def register(self, page):
+    def register(self, page, find=()):
         if not page.get("text"):
             raise ValueError("empty_page")
         doc = {"id": f"W{self.number}_{len(self.web)+1}", "kind": "web",
@@ -202,8 +228,29 @@ class Catalog:
             doc["retrieval"] = "exa"
         self.web.append(doc)
         self.docs[doc["id"]] = doc
-        self.seen[doc["id"]] = set(range(1, self.parts(doc)+1))
-        return {**self._visible(doc), "links": page.get("links", [])}
+        total = self.parts(doc)
+        locations = set()
+        if len(doc["content"]) <= DIRECT_TEXT:
+            selected = set(range(1, total + 1))
+        else:
+            # Keep the entire page in the authorized catalog. On first read, use
+            # model-chosen terms only, bounded by the same direct-text allowance.
+            selected = set()
+            for term in find:
+                matches = list(_matching_parts(doc, _normalize(term.strip())))
+                locations.update(matches)
+                hit = next((n for n in matches if n not in selected), None)
+                if hit:
+                    nearby = _window(hit, total)
+                    if len(selected | nearby) * CHUNK <= DIRECT_TEXT:
+                        selected.update(nearby)
+            if not selected:
+                selected = _window(1, total)
+        self.seen[doc["id"]] = selected
+        result = {**self._visible(doc), "links": page.get("links", [])}
+        if unseen := sorted(locations - selected):
+            result["unread_matches"] = [f"{doc['id']}.{n}" for n in unseen[:12]]
+        return result
 
     def citations(self, answer):
         refs, bad = [], []
@@ -214,7 +261,9 @@ class Catalog:
         for label in dict.fromkeys(MARK.findall(answer)):
             key, dot, part = label.partition(".")
             doc = self.docs.get(key)
-            if key not in self.seen or dot and (
+            if key not in self.seen or (
+                    not dot and doc["kind"] == "web" and len(self.seen[key]) < self.parts(doc)
+            ) or dot and (
                     doc["kind"] == "image" or not re.fullmatch(r"[1-9]\d{0,5}", part)
                     or int(part) not in self.seen[key]):
                 bad.append(label[:48])

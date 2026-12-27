@@ -10,6 +10,7 @@ import unittest
 from unittest.mock import patch
 
 from agent.v3.demo import DemoClient
+from conversations import HistoryError
 from model_api import PROBE_IMAGE
 from public_trial.server import IDLE, MAX_REQUEST, PublicApp, origin_for
 from tests.test_auto_web import NATURAL, PAGE, REQUEST, PublicWeb
@@ -210,6 +211,79 @@ class PublicServiceTests(unittest.TestCase):
         p = other.call("/api/preview", {**other.draft(), "auto_web": True, "message": REQUEST})
         self.assertFalse(p["scope"]["web"])
         self.assertFalse(p["scope"].get("auto") or p["search_recipient"])
+
+    def test_web_capacity_charges_only_new_utf8_sources_and_releases_on_delete(self):
+        app = self.app()
+        b = Browser(app)
+        b.call()
+        session = b.call("/api/new", {})
+        for number in (1, 2):
+            grant = b.grant({**ident(session), "message": REQUEST, "auto_web": True,
+                             "history_selection": [1] if number == 2 else []})
+            before = app.capacity.used
+            pages = [{"kind": "web", "turn": number, "id": f"W{number}_{index}",
+                      "label": "条款", "content": value}
+                     for index, value in enumerate(("付费说明" * 15000, "💡 19 USD"), 1)]
+            with patch("agent.v3.runtime.run_turn", return_value={"sources": pages}):
+                session = b.finish(b.call("/api/start", grant))
+            expected = before + sum(len(p["content"].encode()) for p in pages)
+            self.assertEqual(app.capacity.used, expected)
+        session = b.call("/api/task/select", {**ident(session), "title": "新任务"})
+        self.assertEqual(app.capacity.used, expected)
+        b.call("/api/delete", ident(session))
+        self.assertEqual(app.capacity.used, 0)
+
+    def test_web_capacity_rejection_and_failed_write_preserve_previous_turn(self):
+        app = self.app()
+        b = Browser(app)
+        b.call()
+        session = b.finish(b.call("/api/start", b.grant(b.draft())))
+        original = app.capacity.used
+        pages = [{"kind": "web", "turn": 2, "id": "W2_1", "label": "条款", "content": "价格"}]
+        with patch("agent.v3.runtime.run_turn", return_value={"sources": pages}):
+            for name, status in (("visitor", 413), ("site", 503), ("persistence", 503)):
+                grant = b.grant({**ident(session), "message": REQUEST, "auto_web": True})
+                limit = app.capacity.used + len("价格".encode()) - 1
+                constraints = {"visitor": patch("public_trial.service.VISITOR_LIMIT", limit),
+                               "site": patch.object(app.capacity, "limit", limit),
+                               "persistence": patch("public_trial.service.Visitor._persist",
+                                                    side_effect=HistoryError(503, "模拟写入失败"))}
+                with self.subTest(name=name), constraints[name]:
+                    state = b.wait_for(b.call("/api/start", grant), "error")
+                    self.assertEqual(state["error_status"], status)
+                    self.assertEqual(app.capacity.used, original)
+                    self.assertEqual(b.call("/api/conversations/" + session["id"]), session)
+        b.call("/api/cloud/clear", {})
+        self.assertEqual(app.capacity.used, 0)
+
+    def test_web_capacity_includes_other_pending_preview_during_commit(self):
+        app = self.app()
+        b = Browser(app)
+        b.call()
+        entered, release = Event(), Event()
+
+        def delayed(**kwargs):
+            entered.set()
+            release.wait(3)
+            return {"sources": [{"kind": "web", "turn": 1, "id": "W1_1",
+                                 "label": "条款", "content": "价格"}]}
+
+        with patch("agent.v3.runtime.run_turn", side_effect=delayed):
+            initial = b.grant({**b.draft(), "auto_web": True})
+            reserved = app.capacity.used
+            job = b.call("/api/start", initial)
+            try:
+                self.assertTrue(entered.wait(2))
+                pending = b.grant(b.draft())
+                combined = app.capacity.used
+                with patch("public_trial.service.VISITOR_LIMIT", combined):
+                    release.set()
+                    self.assertEqual(b.wait_for(job, "error")["error_status"], 413)
+            finally:
+                release.set()
+        self.assertEqual(app.capacity.used, combined - reserved)
+        b.call("/api/discard", {"id": pending["id"], "preview_id": pending["preview_id"]})
+        self.assertEqual(app.capacity.used, 0)
 
     def test_both_protocols_run_research_and_review_with_selected_key(self):
         self.mock.stop()

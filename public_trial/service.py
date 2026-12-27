@@ -12,6 +12,7 @@ from .models import MAX_OUTPUT, VisitorModels
 
 MIB = 1024 * 1024
 UPLOAD_LIMIT = 8 * MIB
+VISITOR_LIMIT = 24 * MIB
 NOTICE = ("预览时所选材料已提交试用服务器。对话、附件和个人模型密钥仅保存在试用服务器内存中，"
           "空闲两小时或服务重启后清除。已发给外部服务的内容无法撤回。")
 
@@ -130,6 +131,13 @@ class Visitor(V3Service):
         if self.pending and self.pending[0] not in self.previews.pending:
             self.drop_preview()
 
+    def _reserve(self, size):
+        # Another conversation may have a pending preview while a job commits.
+        pending = self.pending[1] if self.pending else 0
+        if sum(map(sum, self.retained.values())) + pending + size > VISITOR_LIMIT:
+            raise HistoryError(413, "试用材料空间不足，请删除不需要的历史会话。")
+        self.capacity.adjust(size)
+
     def prepare(self, data, size):
         if not self.models.selected:
             raise HistoryError(403, "请先配置个人模型。")
@@ -144,9 +152,7 @@ class Visitor(V3Service):
         self.drop_preview()
         # Include overhead for extracted text and stored results even on small inputs.
         size += 128 * 1024
-        if sum(map(sum, self.retained.values())) + size > 24 * MIB:
-            raise HistoryError(413, "试用材料空间不足，请删除不需要的历史会话。")
-        self.capacity.adjust(size)
+        self._reserve(size)
         try:
             result = super().preview({**data, "demo": False})
         except Exception:
@@ -170,6 +176,18 @@ class Visitor(V3Service):
         self.pending = None
         self.retained.setdefault(sid, []).append(size)
         return {**result, "quota": quota}
+
+    def _commit(self, old, updated):
+        # Control.commit holds the visitor lock. Charge fetched text once, before
+        # history persistence, to the same reservation released by aborted/end.
+        if len(updated["turns"]) > len(old["turns"]):
+            size = sum(len(source["content"].encode("utf-8"))
+                       for source in updated["turns"][-1]["sources"] if source["kind"] == "web")
+            if size:
+                reserved = self.retained[old["id"]]
+                self._reserve(size)
+                reserved[-1] += size
+        return super()._commit(old, updated)
 
     def aborted(self, sid):
         # Only one worker per visitor. Deletion/clear may already have

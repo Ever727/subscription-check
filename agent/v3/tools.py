@@ -94,13 +94,16 @@ class Toolbox:
                 "本地搜索获准原件，含中文短词，返回可回读的 source。每次最多12项。", ["query"],
                 query=ref, turn={"type": "integer", "minimum": 1}, kind=ref,
                 offset={"type": "integer", "minimum": 0}),
-            "read_evidence": _schema("读取本轮目录里的原文。长文第3段用 E1.3。", ["source"], source=ref),
+            "read_evidence": _schema("回读已获准的原文及相邻段，不再联网。如 E1.3 或网页 W1_1.8。", ["source"], source=ref),
             "consult_skill": _schema("读取任务方法或适用条件示例。", ["name"], name=_choices(OPTIONAL)),
         }
         if any(d["kind"] == "image" for d in self.catalog.docs.values()):
             specs["inspect_image"] = _schema("查看获准的处理后图片，按整页编号引用。", ["source"], source=ref)
         if self.access.enabled and (self.access.planning or self.access.terms):
-            specs["read_webpage"] = _schema("按本轮候选或用户提供的 L 编号读取网页正文。", ["link"], link=ref)
+            find = {"type": "array", "items": {"type": "string", "maxLength": 48},
+                    "minItems": 1, "maxItems": 12,
+                    "description": "建议给出原文中可能出现的短词，逐词在已下载全文中定位并读上下文。按重要性排序，最多12个，仅本地查找。"}
+            specs["read_webpage"] = _schema("按本轮候选或用户提供的 L 编号读取网页正文。", ["link"], link=ref, find=find)
         if self.access.enabled and self.access.planning:
             term = {"type": "string", "maxLength": 48}
             # Place the Skill's query guidance next to the argument being filled.
@@ -110,7 +113,7 @@ class Toolbox:
             specs["read_webpages"] = _schema(
                 "一次读取多个互补来源。将选好的 L 编号一起传入，每页分别返回正文或错误。",
                 ["links"], links={"type": "array", "items": ref, "minItems": 2,
-                                  "maxItems": WEB_LIMITS["read"]})
+                                  "maxItems": WEB_LIMITS["read"]}, find=find)
             specs["propose_search"] = _schema(
                 "需查公开信息时提议一次搜索。用户确认后才执行。service 填公开服务名，keywords 填简短公开关键词。"
                 "每次提议单独确认。不得包含私人资料、整句提问或链接。",
@@ -152,13 +155,16 @@ class Toolbox:
             links = args["links"]
             if len(set(links)) != len(links) or not set(links).issubset(self.access.links.values()):
                 raise Denied("请从已有候选中选择不同的 L 编号。", "unknown_link")
-            return [{"link": link, **self._run("read_webpage", {"link": link})} for link in links]
-        self.access.preflight(name, args)
+            return [{"link": link, **self._run("read_webpage", {"link": link, "find": args.get("find", ())})}
+                    for link in links]
         if name == "read_webpage":
-            page = self.access.read(**args)
+            # Never pass local text lookups to the network or permission dialog.
+            self.access.preflight(name, {"link": args["link"]})
+            page = self.access.read(link=args["link"])
             if self.access.auto and not page.get("text") and page.get("links"):
                 return {"links": page["links"], "note": "页面仅提供导航，尚无可引用正文。"}
-            return self.catalog.register(page)
+            return self.catalog.register(page, args.get("find", ()))
+        self.access.preflight(name, args)
         return self.access.search(**args)
 
     def call(self, fn):

@@ -14,7 +14,7 @@ from storage.local import _scope
 from storage.v3 import V3Service
 from tests.test_v3_runtime import Wire, YES, packet, tool, response
 from tests.test_v3_service import ident
-from web_tools import SEARCH_URL, fetch_public_url, page_content, MAX_PAGE_CHARS, WebToolError
+from web_tools import SEARCH_URL, fetch_public_url, page_content, WebToolError
 
 
 REQUEST = "帮我查一下 B 站大会员的取消和退款条件"
@@ -105,12 +105,13 @@ class PreviewBoundaries(unittest.TestCase):
             self.assertEqual(scope["domains"] + scope["topics"], [])
             self.assertEqual(scope["service"], "")
 
-    def test_large_help_page_keeps_a_separate_limit_for_visible_text(self):
+    def test_large_help_page_keeps_visible_text_and_enforces_download_limit(self):
         body = b"<script>" + b"x" * 1_666_827 + b"</script><main>" + b"help " * 3000 + b"</main>"
         with patch("web_tools._request", return_value=(200, {"content-type": "text/html"}, body)):
             fetched = fetch_public_url(PAGE)
             page = page_content(*fetched)
-        self.assertEqual(len(page["text"]), MAX_PAGE_CHARS)
+        self.assertEqual(page["text"], ("help " * 3000).strip())
+        self.assertFalse(page["truncated"])
         self.assertIn("help", page["text"])
         self.assertNotIn("xx", page["text"])
         with patch("web_tools._request", return_value=(200, {}, b"x" * 2_000_001)):
@@ -192,6 +193,57 @@ class ModelResearch(unittest.TestCase):
         self.assertNotIn("会员种类 月卡 年卡", str(review))
         self.assertEqual(result["citations"][0]["kind"], "web")
         self.assertEqual(result["usage"]["web"], {"search": 1, "read": 1, "http": 4})
+
+    def test_middle_exception_can_be_located_read_and_cited_without_refetch(self):
+        exception = "第二期内须另办提前解约，未办理仍需付第三期。"
+        body = "甲" * 19800 + exception + "乙" * 19800 + "最后一行"
+        self.web.read_public_page = self._long_html(body)
+        self.script(tool("read_webpage", link="L1"),
+                    tool("search_memory", kind="web", query="提前解约"),
+                    tool("read_evidence", source="W1_1.12"),
+                    "第二期内要另办提前解约，否则还会收第三期。〔W1_1.12〕", YES)
+        result = self.run_job(self.preview("关续费就够吗？" + PAGE))
+        self.assertNotIn(exception, str(self.wire.calls[1]))
+        self.assertIn("W1_1.12", str(self.wire.calls[2]))
+        self.assertIn(exception, str(packet(self.wire.calls[-1])))
+        self.assertNotIn("最后一行", str(packet(self.wire.calls[-1])))
+        self.assertEqual(self.web.pages, [PAGE])
+        self.assertEqual(result["incomplete_sources"], {"partial": ["W1_1"]})
+        self.assertEqual(result["citations"][0]["start"], 19800)
+        self.assertEqual(self.session["turns"][-1]["sources"][-1]["content"], body)
+
+    def _long_html(self, text):
+        def fetch(url, *, deadline, before_request):
+            self.web.pages.append(url)
+            before_request(url)
+            return page_content(url, "text/html", f"<main>{text}</main>".encode())
+        return fetch
+
+    def test_model_chosen_terms_search_the_whole_page_but_are_not_sent_to_the_site(self):
+        term = "提前解除"
+        text = "甲" * 16198 + term + "补十二元。" + "乙" * 15400
+        self.web.read_public_page = self._long_html(text)
+        self.script(tool("read_webpage", link="L1", find=["试用", "退款", "支付", "扣款", term]),
+                    "解约需要补十二元。〔W1_1.10〕", YES)
+        result = self.run_job(self.preview("要补多少钱？" + PAGE))
+        found = json.loads(self.wire.calls[1]["messages"][-1]["content"])["result"]
+        self.assertEqual([item["id"] for item in found["fragments"]], ["W1_1.8", "W1_1.9", "W1_1.10"])
+        self.assertEqual(found["unread_ranges"], [[1, 7], [11, 18]])
+        self.assertEqual(self.web.pages, [PAGE])
+        self.assertEqual(self.web.queries, [])
+        self.assertEqual(result["citations"][0]["label"], "W1_1.10")
+        self.assertEqual(result["usage"]["web"]["read"], 1)
+
+    def test_partially_seen_web_requires_read_fragment_citations(self):
+        from agent.v3.sources import Catalog
+        from tests.test_v3_runtime import preview
+        catalog = Catalog(preview())
+        catalog.register({"url": PAGE, "original_url": PAGE, "text": "甲" * 27000})
+        refs, bad = catalog.citations("〔W1_1〕〔W1_1.14〕〔W1_1.2〕")
+        self.assertEqual(bad, ["W1_1", "W1_1.14"])
+        self.assertEqual([r["label"] for r in refs], ["W1_1.2"])
+        catalog.read("W1_1.14")
+        self.assertEqual(catalog.citations("〔W1_1.14〕")[1], [])
 
     def test_batch_reads_leave_room_for_correction_and_recheck(self):
         self.web.urls = [PAGE, OTHER]

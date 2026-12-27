@@ -28,6 +28,18 @@ class FullReview(unittest.TestCase):
         self.calls = [packet(c) for c in case.wire.calls]
         return result
 
+    def test_missing_links_flagged_for_review_without_mandating_a_spurious_citation(self):
+        fixed = "The previous balance is unpaid. 〔E1〕"
+        result = self.run_turn("Prior balance outstanding.", "The previous balance is unpaid.",
+                               REVISE, fixed, YES, msg="What does this statement show?")
+        self.assertIn("citation_check", self.calls[1])
+        self.assertNotIn("citation_check", self.calls[3])
+        self.assertEqual(result["answer"], fixed)
+        question = "想核对哪个套餐？"
+        self.assertEqual(self.run_turn("两个套餐", question, YES)["answer"], question)
+        self.assertIn("citation_check", self.calls[1])
+        self.assertEqual(self.calls[1]["citation_issues"], [])
+
     def test_details_are_reviewed_in_full_with_their_proposed_visibility(self):
         terms = "续订可关，关闭前已发出的指令仍执行。会员页点管理。已付一般不退，重复收费可申请。"
         lead = "可关续订，已发出的代扣仍可能扣费。已付一般不退。〔E1〕"

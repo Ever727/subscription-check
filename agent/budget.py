@@ -124,6 +124,12 @@ class Budget:
         if stage in ("agent", "approval"):
             available -= MAX_OUTPUT + estimated_input
             deadline -= DRAFT_SECONDS
+            # A long first request can fit investigation, drafting and review
+            # without two full 16k generation slots. Keep the entire review
+            # reserve and divide only the writer's remaining room. Later calls
+            # are priced again using the actual provider usage and documents.
+            if stage == "agent" and not self.calls and review_messages and available < 128:
+                available = (available + MAX_OUTPUT) // 2
         seconds = deadline - self._clock()
         if seconds <= 0:
             raise BudgetExceeded("剩余时间不足以完成本轮必要步骤。", "deadline")

@@ -143,7 +143,8 @@ class _Turn:
                 "## 条款细节": "只列具体例外或时限，带引用。",
                 "## 操作步骤": "一个适用渠道 → 最短路径，带引用。",
             } if self.language == "zh" else {
-                "lead": "Direct answer first, including key risks such as pending charges and a citation. "
+                "lead": "Direct answer first. Cite the actual visible source ID using 〔…〕 even in English. "
+                        "Include key risks such as pending charges. "
                         "Keep all requested comparisons visible above any optional details.",
                 "optional_details": "For multiple rules only, add specific exceptions and one short path "
                                     "under the headings in the answer language. Avoid repeating facts.",
@@ -254,6 +255,15 @@ class _Turn:
                 cited[role].append(ref["label"])
             review_text = bound.review_text()
             fields = {**bound.review_fields(), "cited_sources": cited}
+            # Report a structural gap. Only the reviewer can tell whether the
+            # answer makes a source-dependent assertion or asks for clarification.
+            if not refs and not bad and any(
+                self.catalog.docs[key]["kind"] != "user" for key in self.catalog.seen
+            ):
+                fields["citation_check"] = (
+                    "有已读材料，但答复没有引用。若对材料下结论，要求修订并链接实际依据；"
+                    "仅澄清或说明缺证无需添加无关引用。"
+                )
             layout = _answer_layout(review_text, refs)
             fields.update(layout)
             mismatch = wrong_language(candidate, self.language)

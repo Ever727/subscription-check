@@ -121,6 +121,18 @@ class BudgetTest(unittest.TestCase):
         self.assertTrue(self.budget.can_finish(PROMPT))
         self.assertFalse(self.budget.can_finish([{"role": "user", "content": "文" * 6200}]))
 
+    def test_long_first_investigation_shares_only_writer_room(self):
+        budget = Budget(clock=lambda: self.now, estimate=lambda *_: 30_000)
+        limits = budget.before("agent", PROMPT, [], review_messages=PROMPT)
+        self.assertEqual(limits["max_tokens"], 7000)
+        budget.record({"usage": {"total_tokens": 37_000}})
+        self.assertFalse(budget.can_investigate(PROMPT, review_messages=PROMPT))
+        self.assertEqual(budget.before("draft", PROMPT, [], review_messages=PROMPT)["max_tokens"], 7000)
+        budget.record({"usage": {"total_tokens": 37_000}})
+        self.assertEqual(budget.before("review", PROMPT, [])["max_tokens"], 16_000)
+        oversized = Budget(clock=lambda: self.now, estimate=lambda *_: 35_000)
+        self.assertFalse(oversized.can_investigate(PROMPT, review_messages=PROMPT))
+
 
 if __name__ == "__main__":
     unittest.main()

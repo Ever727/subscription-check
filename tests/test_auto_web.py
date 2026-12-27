@@ -149,6 +149,21 @@ class ModelResearch(unittest.TestCase):
     def tools(self, index=0):
         return {v["function"]["name"] for v in self.wire.calls[index]["tools"]}
 
+    def test_search_argument_uses_only_the_query_section_from_the_loaded_skill(self):
+        self.script("已有报价足够。", YES)
+        self.run_job(self.preview("我在比较两档家庭套餐。"))
+        fn = next(t["function"] for t in self.wire.calls[0]["tools"]
+                  if t["function"]["name"] == "propose_search")
+        props = fn["parameters"]["properties"]
+        from agent.v3.skills import load_skills
+        method = load_skills()["web_research"]
+        hint = props["keywords"]["description"]
+        self.assertTrue(hint)
+        self.assertIn(hint, method)
+        self.assertNotIn("##", hint)
+        self.assertNotIn("description", props["service"])
+        self.assertFalse(self.web.pages or self.web.queries)
+
     def test_natural_question_exact_approval_model_selects_pages_and_review_has_sources(self):
         self.web.urls = [{"url":PAGE, "label":"促销导航"}, {"url":OTHER, "label":"现行资费"}]
         self.script(tool("propose_search", service="网易云音乐", keywords="会员种类 月卡 年卡"),

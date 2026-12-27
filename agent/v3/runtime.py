@@ -138,13 +138,13 @@ class _Turn:
         packet["request"] = draft["message"]
         if phase not in REVIEW:
             packet["answer_format"] = {
-                "lead": "先直接回答，约 60 字，含仍可能扣费等重要风险和引用。不在这里列举例外。",
+                "lead": "按写作指引直接回答。核心信息、价格对比、风险及引用须在折叠区之前完整可见。",
                 "optional_details": "简单问题、单项追问只写短答。多项规则再按以下标题各补一行，勿重复。",
                 "## 条款细节": "只列具体例外或时限，带引用。",
                 "## 操作步骤": "一个适用渠道 → 最短路径，带引用。",
             } if self.language == "zh" else {
                 "lead": "Direct answer first, including key risks such as pending charges and a citation. "
-                        "Aim for 40 words. Put the list of exceptions in the details.",
+                        "Keep all requested comparisons visible above any optional details.",
                 "optional_details": "For multiple rules only, add specific exceptions and one short path "
                                     "under the headings in the answer language. Avoid repeating facts.",
             }

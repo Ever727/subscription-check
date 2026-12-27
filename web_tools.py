@@ -17,7 +17,7 @@ from urllib.parse import parse_qsl, quote, unquote, urlencode, urljoin, urlsplit
 MAX_BODY_BYTES = 2_000_000
 MAX_PAGE_CHARS = 10_000
 MAX_HTML_DEPTH = 256
-MAX_CANDIDATES = 5
+MAX_CANDIDATES = 8  # Navigation choices only. The separate read/HTTP limits still apply.
 MAX_LINKS = 60
 # Static ranking guidance only. No message, session data or model-generated
 # query fragments are sent in this field.
@@ -270,14 +270,15 @@ def fetch_public_url(url, *, deadline=None, before_request=None):
 
 class _PageText(HTMLParser):
     excluded = {"script", "style", "nav", "header", "footer", "form", "svg", "noscript", "template", "iframe"}
-    blocks = {"p", "div", "section", "article", "main", "li", "tr", "h1", "h2", "h3", "h4", "br"}
+    blocks = {"p", "div", "section", "article", "main", "li", "tr", "dt", "dd", "h1", "h2", "h3", "h4", "br"}
     void = {"area", "base", "br", "col", "embed", "hr", "img", "input", "link", "meta", "param", "source", "track", "wbr"}
 
     def __init__(self):
         super().__init__(convert_charrefs=True)
         self.stack = []
         self.parts = []
-        self.main_parts = []
+        self.content_start = {}
+        self.has_body = False
         self.title_parts = []
         self.anchors = []
         self.anchor = None
@@ -300,6 +301,12 @@ class _PageText(HTMLParser):
                 self.anchor = {"href": attr.get("href", ""), "text": (attr.get("title") or "")[:300], "zone": zone}
         if tag in self.blocks:
             self._add("\n")
+            if tag in ("main", "article") and not any(hidden for _, hidden, _ in self.stack):
+                self.content_start.setdefault(tag, len(self.parts))
+        elif tag in ("th", "td"):
+            # A boundary even on empty cells, so adjacent numbers never join.
+            # Tabs in incoming text have already been normalized to spaces.
+            self._add("\t")
 
     def handle_startendtag(self, tag, attrs):
         self.handle_starttag(tag, attrs)
@@ -324,9 +331,36 @@ class _PageText(HTMLParser):
         if "title" in tags:
             self.title_parts.append(data)
         elif "head" not in tags:
+            if data.strip() and "a" not in tags:
+                self.has_body = True
+            if data == "\n" and tags.intersection(("th", "td")):
+                data = " "
             self.parts.append(data)
-            if tags.intersection(("main", "article")):
-                self.main_parts.append(data)
+
+    @staticmethod
+    def _rows(parts):
+        # Keep visible siblings of <main>, such as comparison tables and lists.
+        rows = []
+        for row in "".join(parts).splitlines():
+            if not row.strip():
+                continue
+            if "\t" in row:
+                cells = row.lstrip(" ").removeprefix("\t").split("\t")
+                row = " | ".join(cell.strip() for cell in cells)
+            rows.append(row.strip())
+        return "\n".join(rows)
+
+    def body(self):
+        text = self._rows(self.parts)
+        if len(text) <= MAX_PAGE_CHARS:
+            return text, False
+        # Large sidebars can push even a short main section out of both windows.
+        start = self.content_start.get("main", self.content_start.get("article"))
+        if start and self._rows(self.parts[:start]):
+            focused = self._rows(self.parts[start:])
+            if focused:
+                text = "[前文已截断]\n" + focused
+        return _html_excerpt(text), True
 
     def handle_data(self, data):
         if self.anchor is not None and not any(hidden for _, _, hidden in self.stack):
@@ -371,6 +405,22 @@ def _page_links(url, anchors):
     return bounded_links(links, MAX_LINKS)
 
 
+def _html_excerpt(text):
+    """Keep complete trailing blocks when a long introduction fills the limit."""
+    if len(text) <= MAX_PAGE_CHARS:
+        return text
+    gap = "\n[中间部分已截断]\n"
+    cut = text.find("\n", len(text) - MAX_PAGE_CHARS // 2)
+    if cut == -1:
+        return text[:MAX_PAGE_CHARS]
+    tail = text[cut + 1:]
+    limit = MAX_PAGE_CHARS - len(gap) - len(tail)
+    if limit <= 0:
+        return text[:MAX_PAGE_CHARS]
+    boundary = text.rfind("\n", 0, limit + 1)
+    return text[:boundary if boundary > 0 else limit] + gap + tail
+
+
 def page_content(url, content_type, body):
     url = public_url(url)
     kind = content_type.split(";", 1)[0].strip().lower()
@@ -379,20 +429,29 @@ def page_content(url, content_type, body):
     source = _decode(content_type, body)
     links = []
     if kind == "text/plain":
-        title, text = urlsplit(url).hostname, source
+        title = urlsplit(url).hostname
+        text = "\n".join(line.strip() for line in source.splitlines() if line.strip())
+        has_body = bool(text)
+        truncated = len(text) > MAX_PAGE_CHARS
     else:
         parser = _PageText()
         parser.feed(source)
+        parser.close()
         links = _page_links(url, parser.anchors)
         title = "".join(parser.title_parts).strip() or urlsplit(url).hostname
-        main = "".join(parser.main_parts)
-        text = main if len(main.strip()) >= 80 else "".join(parser.parts)
-    text = "\n".join(line.strip() for line in text.splitlines() if line.strip())
-    if (len(text) < 40 and not links) or re.search(r"^(?:Access Denied|Just a moment|Checking your browser|Sorry\b)", title, re.I):
+        text, truncated = parser.body()
+        has_body = parser.has_body
+    # Keep the existing minimum for very short status screens, but allow compact
+    # numeric content such as prices. The model must still interpret the figures.
+    if not has_body or len(text) < 6 or (len(text) < 40 and not any(c.isdecimal() for c in text)):
+        text = ""
+    challenge = r"^(?:Access Denied|Just a moment|Checking your browser|Sorry\b)"
+    blocked = len(text) < 40 and re.search(challenge, text, re.I)
+    if (not text and not links) or blocked or re.search(challenge, title, re.I):
         raise WebToolError("页面没有可读取的正文，可能需要登录、验证或浏览器加载。", "empty_document")
     return {"url": url, "title": re.sub(r"\s+", " ", title)[:200],
-            "text": text[:MAX_PAGE_CHARS] if len(text) >= 40 else "",
-            "links": links, "truncated": len(text) > MAX_PAGE_CHARS}
+            "text": text[:MAX_PAGE_CHARS],
+            "links": links, "truncated": truncated}
 
 
 def read_public_page(url, *, deadline=None, before_request=None):

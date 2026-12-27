@@ -135,9 +135,64 @@ class WebToolsTest(unittest.TestCase):
         self.assertNotIn("credentials", page["text"])
         self.assertNotIn("secret", page["text"])
 
-    def test_binary_login_challenge_and_short_pages_are_not_evidence(self):
+    def test_short_public_text_is_preserved_but_a_link_directory_is_not_evidence(self):
+        url = "https://example.org/"
+        text = "月卡 18 元，年卡 168 元"
+        for kind, body in (("text/html", "<main>" + text + "</main>"),
+                           ("text/plain", text), ("text/html", text + '<a href="/info">详情</a>')):
+            with self.subTest(kind=kind, body=body):
+                page = web.page_content(url, kind, body.encode())
+                self.assertIn(text, page["text"])
+                self.assertFalse(page["truncated"])
+        directory = '<a href="/info">More details</a><form>private form text</form>'
+        page = web.page_content(url, "text/html", directory.encode())
+        self.assertEqual(page["text"], "")
+        self.assertEqual(page["links"][0]["url"], url + "info")
+
+    def test_visible_table_and_list_outside_main_preserve_cell_boundaries(self):
+        html = ("<main>" + "服务介绍" * 25 + "</main>"
+                "<section><table><tr><th>方案</th><th>月付</th><th>年付</th></tr>"
+                "<tr><td>基础</td><td><div>18</div></td><td>168</td></tr>"
+                "<tr><td>专业</td><td></td><td>266</td></tr></table>"
+                "<dl><dt>单位</dt><dd>人民币元</dd></dl></section>"
+                "<script>秘密</script><form>秘密</form><nav>秘密</nav><footer>秘密</footer>"
+                "<table hidden><tr><td>秘密</td></tr></table>")
+        page = web.page_content("https://example.org/", "text/html", html.encode())
+        self.assertIn("方案 | 月付 | 年付\n基础 | 18 | 168\n专业 |  | 266", page["text"])
+        self.assertIn("单位\n人民币元", page["text"])
+        self.assertNotIn("秘密", page["text"])
+        self.assertFalse(page["truncated"])
+
+    def test_long_html_discloses_a_gap_and_preserves_the_last_list(self):
+        html = ("<main>" + "<p>Introductory paragraph.</p>" * 600 + "</main>"
+                "<section><ul><li>Monthly 18</li><li>Annual 168</li></ul></section>")
+        page = web.page_content("https://example.org/", "text/html", html.encode())
+        self.assertTrue(page["truncated"])
+        self.assertLessEqual(len(page["text"]), web.MAX_PAGE_CHARS)
+        self.assertIn("Introductory paragraph.\n[中间部分已截断]\nIntroductory paragraph.", page["text"])
+        self.assertTrue(page["text"].endswith("Monthly 18\nAnnual 168"))
+
+    def test_long_lists_cannot_evict_central_main_pricing(self):
+        for tag in ("main", "article"):
+            html = ("<div>sidebar</div>" * 1500 +
+                    f"<{tag}>Monthly 18 and annual 168</{tag}>" +
+                    "<div>related articles</div>" * 1500 + "<p>Last paragraph</p>")
+            page = web.page_content("https://example.org/", "text/html", html.encode())
+            self.assertTrue(page["truncated"])
+            self.assertLessEqual(len(page["text"]), web.MAX_PAGE_CHARS)
+            self.assertIn("Monthly 18 and annual 168", page["text"])
+            self.assertTrue(page["text"].endswith("Last paragraph"))
+
+    def test_short_status_documents_allow_empty_document_fallback(self):
+        for message in ("请登录后查看会员价格", "Sign in to continue", "Loading..."):
+            with self.subTest(message=message), self.assertRaises(web.WebToolError) as error:
+                web.page_content("https://example.org/", "text/html", f"<main>{message}</main>".encode())
+            self.assertEqual(error.exception.code, "empty_document")
+
+    def test_binary_login_challenge_and_status_only_pages_are_not_evidence(self):
         for content_type, body in (("application/pdf", b"%PDF-1.0"), ("text/html", b"<title>Just a moment...</title>" + HTML),
-                                   ("text/plain", b"login")):
+                                   ("text/plain", b"login"), ("text/plain", b"Access denied"),
+                                   ("text/html", b"<main>Checking your browser...</main>")):
             with self.subTest(content_type=content_type), self.assertRaises(web.WebToolError):
                 web.page_content("https://example.org/", content_type, body)
 

@@ -89,7 +89,7 @@ pnpm run test:ui
 pnpm run test:browser
 ```
 
-[DeepSeek 联网实测记录](docs/deepseek-live-check.md)列出样例、失败原因和修复后的单次观测。[双案例验收说明](tests/acceptance/README.md)涵盖离线演练、付费测试与逐轮复核。[测试素材索引](docs/acceptance/README.md)包含订阅条款、合成截图、跨格式附件和记录模板。
+[多档查价与版本核对](docs/price-research.md)记录了官网未列价、不同渠道混用、预算不足和最终仅核实部分报价的真实案例。[DeepSeek 联网实测记录](docs/deepseek-live-check.md)列出样例、失败原因和修复后的单次观测。[双案例验收说明](tests/acceptance/README.md)涵盖离线演练、付费测试与逐轮复核。[测试素材索引](docs/acceptance/README.md)包含订阅条款、合成截图、跨格式附件和记录模板。
 
 ## 开发导航
 

@@ -103,6 +103,10 @@ class Toolbox:
             specs["read_webpage"] = _schema("按本轮候选或用户提供的 L 编号读取网页正文。", ["link"], link=ref)
         if self.access.enabled and self.access.planning:
             term = {"type": "string", "maxLength": 48}
+            # Place the Skill's query guidance next to the argument being filled.
+            # The model selects the source. No query is rewritten here.
+            _, _, guidance = self.skills["web_research"].partition("## 搜索词\n")
+            keywords = {**term, "description": guidance.split("\n## ", 1)[0].strip()}
             specs["read_webpages"] = _schema(
                 "一次读取多个互补来源。将选好的 L 编号一起传入，每页分别返回正文或错误。",
                 ["links"], links={"type": "array", "items": ref, "minItems": 2,
@@ -110,7 +114,7 @@ class Toolbox:
             specs["propose_search"] = _schema(
                 "需查公开信息时提议一次搜索。用户确认后才执行。service 填公开服务名，keywords 填简短公开关键词。"
                 "每次提议单独确认。不得包含私人资料、整句提问或链接。",
-                ["service", "keywords"], service=term, keywords=term)
+                ["service", "keywords"], service=term, keywords=keywords)
         elif self.access.enabled and self.access.terms:
             search = dict(fields={"type": "array", "items": _choices(self.access.terms)},
                           language=_choices(("original", "en")))

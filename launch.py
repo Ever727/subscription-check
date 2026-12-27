@@ -27,8 +27,10 @@ def main():
             check.bind(("127.0.0.1", port))
     except OSError:
         raise SystemExit(f"端口 {port} 已在使用。如果已经启动，请打开 http://127.0.0.1:{port}/；或关闭旧窗口后再启动。")
-    script = root / ("tests/mock_app.py" if args.demo else "app.py")
-    child = subprocess.Popen([sys.executable, "-B", str(script), "--port", str(port)], cwd=root)
+    command = [sys.executable, "-B", str(root / "app.py"), "--port", str(port)]
+    if args.demo:
+        command += ["--demo", "--data-dir", str(root / "private-data" / "demo")]
+    child = subprocess.Popen(command, cwd=root)
     url = f"http://127.0.0.1:{port}/"
     try:
         for _ in range(50):

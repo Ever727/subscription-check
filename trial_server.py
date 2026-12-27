@@ -13,30 +13,35 @@ import time
 from urllib.parse import urlsplit
 
 import app
-from analysis_jobs import AnalysisJobs
-from conversations import ConversationStore, HistoryError, SCHEMA
+from conversations import HistoryError
+from storage.v3 import V3Service
+from storage.v3_store import V3Store, SCHEMA
 from materials import read_attachment
-from model_api import ModelError, connect
+from providers.custom import CustomClient
 from model_profiles import Connection, read_profile
-from sessions import Sessions
 
 NOTICE = "对话和附件仅保留在试用服务器内存中，重启即清除。持同一邀请码可查看历史，请勿转发。可随时删除会话。"
 TYPES = (".txt", ".md")
 FILE_LIMIT = 16 * 1024
 TEXT_LIMIT = 8000
+BODY_LIMIT = 140_000
 COOKIE_TTL = 7200
-LOGIN_ASSETS = {"/": ("trial.html", "text/html; charset=utf-8"),
-                "/trial.js": ("trial.js", "text/javascript; charset=utf-8"),
-                "/styles.css": app.ASSETS["/styles.css"]}
+# These routes are deliberately narrower than the host application. New host
+# features (especially model management) require explicit opt-in for trials.
+GUEST_POSTS = {"/api/new", "/api/task/select", "/api/memory/change", "/api/delete", "/api/end",
+               "/api/preview", "/api/discard", "/api/start", "/api/cancel"}
+GUEST_GETS = {"/api/config", "/api/conversations", "/api/tasks", "/api/memory"}
+LOGIN_ASSETS = {"/trial.html", "/trial.js", "/trial.css", "/styles.css", "/mark.svg"}
 
 
-class MemoryHistory(ConversationStore):
-    """Reuse the normal, transactional history code with one SQLite DB per invite."""
+class MemoryHistory(V3Store):
+    """Use the normal V3 schema in a separate, in-memory SQLite database per code."""
     def __init__(self):
         self.lock = RLock()
         self.db = sqlite3.connect(":memory:", check_same_thread=False)
         self.db.row_factory = sqlite3.Row
         self.db.execute("PRAGMA foreign_keys = ON")
+        self.db.execute("PRAGMA temp_store = MEMORY")
         self.db.executescript(SCHEMA)
 
     @contextmanager
@@ -45,97 +50,112 @@ class MemoryHistory(ConversationStore):
             yield self.db
 
 
-class TrialModel:
-    def __init__(self, client):
-        self.client = client
-        self.calls = 0
-
-    def create(self, **options):
-        if options.get("tools") or self.calls >= 4:
-            raise ModelError("这轮已达到试用限制。", 429)
-        self.calls += 1
-        return self.client.create(**options)
-
-
-class Guest:
+class Guest(V3Service):
     def __init__(self, connection, turns, factory):
-        self.connection = connection
-        self.factory = factory
-        self.sessions = Sessions(MemoryHistory())
-        self.jobs = AnalysisJobs(max_active=1)
+        # No profile store, local conversations or host keys should be read.
+        history = MemoryHistory()
+        super().__init__(None, history=history, key=connection.key, autosave=True,
+                         allow_web=False, allow_models=False,
+                         client_factory=lambda *_: factory(connection))
+        self.ready = True
+        self.jobs.max_active = 1
+        self.profile = connection.profile
         self.remaining = turns
+        self.preview_owner = None
 
     def config(self):
-        profile = self.connection.profile
-        config = app.capabilities()
-        return {**config, "file_types": {k: config["file_types"][k] for k in TYPES},
-                "trial": True, "storage_notice": NOTICE, "remaining_turns": self.remaining,
-                "max_files": 1, "max_file_bytes": FILE_LIMIT, "max_total_bytes": FILE_LIMIT,
-                "max_message_chars": TEXT_LIMIT, "model_configured": True, "default_model_id": profile.id,
-                "models": [{"id": profile.id, "label": profile.label, "model": profile.model,
-                            "ready": True, "read_only": True, "images": False, "pdf": False}]}
+        # Keep this immutable throughout the job. Remaining quota is an HTTP
+        # display property, not part of the model/consent binding.
+        info = super().config()
+        budget = {**info["budget"], "searches": 0, "pages": 0, "http_requests": 0,
+                  "output_tokens": min(self.profile.max_tokens, info["budget"]["output_tokens"])}
+        return {"engine": self.contract, "contract_version": self.contract,
+                "trial": True, "storage_notice": NOTICE, "autosave": True, "allow_web": False,
+                "allow_models": False, "provider": "trial", "provider_label": self.profile.label,
+                "model": self.profile.model, "recipient": self.profile.endpoint, "has_key": True,
+                "demo_only": False, "demo_steps": [], "budget": budget, "skill_version": info["skill_version"],
+                "max_message_chars": TEXT_LIMIT, "file_types": list(TYPES),
+                "max_file_bytes": FILE_LIMIT, "max_files": 1}
 
-    def preview(self, data):
+    def new(self, **options):
+        if options:
+            raise HistoryError(403, "邀请试用仅提供进程内存会话。")
+        with self.lock:
+            self.reap()
+            # Reloading the page may leave an unused draft. Reclaim an
+            # inactive draft before refusing new conversations.
+            if len(self.sessions) >= 40:
+                drafts = [(touched, sid) for sid, (session, touched) in self.sessions.items()
+                          if not session["saved"] and sid != self.preview_owner and not self.jobs.busy(sid)]
+                if not drafts:
+                    raise HistoryError(429, "当前打开的会话过多，请先关闭部分会话。")
+                self._forget(min(drafts)[1])
+            return super().new()
+
+    def _check_quota(self):
+        if self.remaining <= 0:
+            raise HistoryError(429, "本邀请码的试用次数已用完。仍可查看和删除历史。")
+
+    @staticmethod
+    def _validate(data):
         files = data.get("attachments", [])
         if not isinstance(files, list) or len(files) > 1:
             raise ValueError("每次可添加一个 TXT 或 Markdown 文件。")
         for item in files:
-            if not isinstance(item, dict) or not isinstance(item.get("name"), str) or PurePath(item["name"]).suffix.lower() not in TYPES:
+            if (not isinstance(item, dict) or not isinstance(item.get("name"), str)
+                    or PurePath(item["name"]).suffix.lower() not in TYPES):
                 raise ValueError("邀请试用仅支持 TXT 和 Markdown 文件。")
-            read_attachment(item, 1, FILE_LIMIT)
+            _, raw = read_attachment(item, 1, BODY_LIMIT)
+            if len(raw) > FILE_LIMIT:
+                raise ValueError("请将文件缩小至 16 KiB 以内。")
         if not isinstance(data.get("message", ""), str) or len(data.get("message", "")) > TEXT_LIMIT:
             raise ValueError("请将提问缩短至 8000 字以内。")
-        with self.sessions.lock:
-            self.sessions.reap()
-            # A visitor can keep one outstanding preview and a bounded number
-            # of unsent draft conversations without spending a model turn.
-            if data.get("conversation_id") not in self.sessions.sessions and len(self.sessions.sessions) >= 40:
-                raise HistoryError(429, "打开的会话过多，请先结束部分会话。")
-            self.sessions.previews.clear()
-            result = self.sessions.preview(data, self.connection.profile)
-            return {**result, "web_mode": "disabled", "storage_notice": NOTICE}
+        if data.get("demo", False) is not False or data.get("model_id"):
+            raise ValueError("邀请试用只提供指定模型。")
+        scope = data.get("scope", {})
+        if not isinstance(scope, dict) or scope.get("web"):
+            raise HistoryError(403, "邀请试用仅分析提供的文字，不使用网页工具。")
 
-    def post(self, path, data):
-        if path in ("/api/preview", "/api/chat/start"):
-            if data.get("model_id") != self.connection.profile.id:
-                raise ValueError("邀请试用只提供指定模型。")
-            with self.jobs.lock:
-                if self.remaining <= 0:
-                    raise HistoryError(429, "本邀请码的试用次数已用完。仍可查看和删除历史。")
-                if path == "/api/preview":
-                    return self.preview(data)
-                result = app.start_analysis(data, self.connection, self.sessions, self.jobs, allow_web=False,
-                                            client_factory=lambda c: TrialModel(self.factory(c)))
-                self.remaining -= 1
-                return {**result, "remaining_turns": self.remaining}
-        if path == "/api/preview/cancel":
-            return self.sessions.cancel_preview(data.get("preview_id"))
-        if path == "/api/jobs/cancel":
-            return self.jobs.cancel(data.get("job_id"))
-        if path == "/api/confirm" and data.get("confirmed") is True:
-            return self.sessions.review(data)
-        if path == "/api/conversations/end":
-            return self.sessions.end(data)
-        if path == "/api/conversations/delete":
-            return app.delete_conversation(data, sessions=self.sessions, jobs=self.jobs)
-        raise HistoryError(404, "试用入口不提供此操作。")
+    def preview(self, data):
+        with self.lock:
+            self._check_quota()
+            # Keep a single outstanding grant for this invitation across tabs.
+            if self.preview_owner:
+                self.previews.invalidate(self.preview_owner)
+            self._validate(data)
+            preview = super().preview({**data, "demo": False})
+            self.preview_owner = preview["id"]
+            return {**preview, "storage_notice": NOTICE}
+
+    def start(self, data):
+        with self.lock:
+            self._check_quota()
+            job = super().start(data)
+            self.remaining -= 1
+            return {**job, "remaining_turns": self.remaining}
 
 
 class TrialHandler(app.Handler):
-    preview_limit = 140_000
+    def _check_origin(self):
+        origins = self.headers.get_all("Origin", [])
+        valid_origin = not origins and self.command == "GET" or origins == [self.server.origin]
+        if (self.headers.get_all("Host", []) != [self.server.host] or not valid_origin
+                or self.headers.get("Sec-Fetch-Site", "none") not in ("same-origin", "none")):
+            raise HistoryError(403, "请从试用入口访问。")
 
-    def local_origin(self):
-        origin = self.headers.get("Origin")
-        return (self.headers.get("Host") == self.server.host and
-                (origin == self.server.origin or (origin is None and self.command == "GET")))
+    def _body(self):
+        size = self.headers.get("Content-Length", "")
+        if size.isdigit() and len(size) <= 9 and int(size) > BODY_LIMIT:
+            raise HistoryError(413, "提交内容过大，请缩短文字或减少附件。")
+        return super()._body()
 
     def end_headers(self):
         if hasattr(self, "cookie"):
             flags = "; Path=/; HttpOnly; SameSite=Strict"
             if self.server.secure:
                 flags += "; Secure"
-            self.send_header("Set-Cookie", f"{self.server.cookie}={self.cookie}; Max-Age={COOKIE_TTL if self.cookie else 0}{flags}")
-        self.send_header("Referrer-Policy", "no-referrer")
+            age = COOKIE_TTL if self.cookie else 0
+            self.send_header("Set-Cookie", f"{self.server.cookie}={self.cookie}; Max-Age={age}{flags}")
         super().end_headers()
 
     def token(self):
@@ -148,52 +168,43 @@ class TrialHandler(app.Handler):
         return value.value if value else ""
 
     def do_GET(self):
-        if not self.local_origin():
-            self.send_json(403, {"error": "请从试用入口访问。"})
-            return
-        path = self.path.partition("?")[0]
+        path = urlsplit(self.path).path
+        if not path.startswith("/api/") and self.server.guest(self.token()) is None:
+            if path == "/":
+                self.path = "/trial.html"
+            elif path not in LOGIN_ASSETS:
+                self._json(404, {"error": "页面不存在。"})
+                return
+        super().do_GET()
+
+    def _service(self):
         guest = self.server.guest(self.token())
-        if path.startswith("/api/"):
-            if guest is None:
-                self.send_json(401, {"error": "请使用邀请码登录。"})
-            elif path == "/api/config":
-                self.send_json(200, guest.config())
-            elif path.startswith("/api/jobs/"):
-                try:
-                    self.send_json(200, guest.jobs.read(path.removeprefix("/api/jobs/")))
-                except HistoryError as error:
-                    self.send_json(error.status, {"error": str(error)})
-            elif path == app.HISTORY_PATH or path.startswith(app.HISTORY_PATH + "/"):
-                self.get_history(path, guest.sessions)
-            else:
-                self.send_json(404, {"error": "接口不存在。"})
-            return
-        asset = (app.ASSETS if guest else LOGIN_ASSETS).get(path)
-        if not asset:
-            self.send_json(404, {"error": "页面不存在。"})
-            return
-        name, content_type = asset
-        self.send_content(200, content_type, (app.WEB / name).read_bytes())
-
-    def post_handler(self):
-        # Explicitly opt into trial routes only. Never dispatch local profile,
-        # synchronous chat or other host-only endpoints from this server.
-        return self.trial_request
-
-    def trial_request(self, data):
-        token = self.token()
-        if self.path == "/api/login":
-            self.cookie = self.server.login(data.get("code"))
-            return {"ok": True}
-        if self.path == "/api/logout":
-            with self.server.lock:
-                self.server.tokens.pop(token, None)
-            self.cookie = ""
-            return {"ok": True}
-        guest = self.server.guest(token)
         if guest is None:
             raise HistoryError(401, "请使用邀请码登录。")
-        return guest.post(self.path, data)
+        return guest
+
+    def _api(self, path):
+        self._check_origin()
+        if self.command == "POST":
+            if path == "/api/login":
+                self.cookie = self.server.login(self._body().get("code"))
+                return {"ok": True}
+            if path == "/api/logout":
+                self._body()
+                with self.server.lock:
+                    self.server.tokens.pop(self.token(), None)
+                self.cookie = ""
+                return {"ok": True}
+            allowed = path in GUEST_POSTS
+        else:
+            allowed = path in GUEST_GETS or path.startswith(("/api/conversations/", "/api/jobs/"))
+        guest = self._service()
+        if not allowed:
+            raise HistoryError(404, "试用入口不提供此操作。")
+        if path == "/api/config":
+            with guest.lock:
+                return {**guest.config(), "remaining_turns": guest.remaining}
+        return super()._api(path)
 
 
 def validate_origin(value):
@@ -206,7 +217,7 @@ def validate_origin(value):
 
 
 class TrialServer(ThreadingHTTPServer):
-    def __init__(self, port, connection, codes, turns, origin=None, factory=connect):
+    def __init__(self, port, connection, codes, turns, origin=None, factory=CustomClient):
         host = validate_origin(origin) if origin else None
         self.lock = RLock()
         self.guests = {code: Guest(connection, turns, factory) for code in codes}
@@ -234,15 +245,15 @@ class TrialServer(ThreadingHTTPServer):
 
     def service_actions(self):
         for guest in self.guests.values():
-            guest.sessions.reap()
-            guest.jobs.reap()
+            guest.reap()
 
     def server_close(self):
         super().server_close()
         for guest in self.guests.values():
-            history = guest.sessions.history
-            with history.lock:
-                history.db.close()
+            with guest.lock, guest.history.lock:
+                for identifier in list(guest.sessions):
+                    guest._forget(identifier)
+                guest.history.db.close()
 
 
 def main():
@@ -262,8 +273,9 @@ def main():
                             "images": False, "pdf": False, "max_tokens": 6000}, "trial")
     codes = [secrets.token_urlsafe(24) for _ in range(args.invites)]
     with TrialServer(args.port, Connection(profile, key), codes, args.turns, args.origin) as server:
-        app.PRIVATE.mkdir(mode=0o700, exist_ok=True)
-        path = app.PRIVATE / ("invites-" + secrets.token_hex(5) + ".txt")
+        private = app.ROOT / "private-data"
+        private.mkdir(mode=0o700, exist_ok=True)
+        path = private / ("invites-" + secrets.token_hex(5) + ".txt")
         with os.fdopen(os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600), "w", encoding="utf-8") as invitations:
             invitations.write("\n".join(codes) + "\n")
         print(f"试用地址 {server.origin}\n邀请码仅在当前进程有效，保存在 {path}", flush=True)

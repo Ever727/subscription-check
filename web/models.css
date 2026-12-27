@@ -1,0 +1,44 @@
+#chat-model { max-width: min(190px, 27%); min-width: 0; text-overflow: ellipsis; }
+#open-model-settings { margin-right: auto; color: var(--blue); }
+dialog#model-settings { width: min(800px, 95%); }
+#model-settings .settings-head, .model-actions, .model-id-row, .model-flags label {
+  display: flex; align-items: center; gap: 8px;
+}
+#model-settings .settings-head { justify-content: space-between; margin-bottom: 15px; }
+#model-settings :is(h2,h3) { margin: 0; }
+#model-settings .settings-layout { display: grid; grid-template-columns: 185px minmax(0, 1fr); gap: 20px; }
+.settings-sidebar { border-right: 1px solid var(--line); padding-right: 12px; min-width: 0; }
+#saved-models { max-height: 58dvh; overflow: auto; }
+#saved-models button, #add-model {
+  width: 100%; display: block; text-align: left; white-space: normal; overflow-wrap: anywhere;
+}
+#saved-models [aria-pressed=true] { color: #2549cd; background: #e6edff; }
+#saved-models small { color: var(--muted); font-weight: 400; margin: 0; }
+#add-model { margin-bottom: 10px; color: var(--blue); background: var(--soft); }
+#model-fields { padding: 0; margin: 0; border: 0; min-width: 0; font-size: .91rem; }
+.model-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; margin-block: 12px; }
+#model-fields :is(input:not([type=checkbox]),select) {
+  display: block; width: 100%; max-width: none; min-width: 0; padding: 7px 9px; margin-top: 3px;
+  color: var(--ink); font-size: .95rem; border: 1px solid var(--line); border-radius: 8px;
+}
+#model-fields .wide-field { grid-column: 1 / -1; }
+.model-id-row { align-items: flex-end; }
+.model-id-row label { flex: 1; min-width: 0; }
+#key-hint { color: var(--muted); font-size: .84rem; margin: -4px 0 0; }
+.model-advanced summary { color: var(--blue); cursor: pointer; }
+.model-actions { margin-top: 16px; flex-wrap: wrap; }
+#model-settings .secondary { background: var(--soft); }
+#remove-model { color: var(--warn); margin-left: auto; }
+.model-status { font-size: .91rem; }
+.model-status.error { color: var(--warn); }
+.model-status.good { color: #22664d; }
+@media (max-width: 680px) {
+  #model-settings .settings-layout { grid-template-columns: minmax(0, 1fr); gap: 12px; }
+  .settings-sidebar { border: none; padding: 0; }
+  #saved-models { max-height: 122px; }
+  .model-grid { grid-template-columns: minmax(0, 1fr); gap: 8px; }
+}
+@media (max-width: 520px) {
+  .toolbar:has(#chat-model) { flex-wrap: wrap; }
+  #chat-model { order: -1; width: 100%; max-width: 100%; margin-bottom: 3px; }
+}

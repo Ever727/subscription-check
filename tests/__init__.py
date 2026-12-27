@@ -1,1 +1,1 @@
-"""Project tests and explicitly invoked acceptance tools."""
+"""Offline tests for the reusable components."""

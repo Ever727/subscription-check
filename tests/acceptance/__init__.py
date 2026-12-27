@@ -1,1 +1,1 @@
-"""Synthetic batch acceptance harness; never imported by the production app."""
+"""Rehearsal, opt-in live acceptance and offline grading for V3."""

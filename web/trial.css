@@ -1,0 +1,24 @@
+.invite-page { background: var(--soft); padding: 24px 16px; height: auto; min-height: 100dvh; }
+.invite-main {
+  flex: none; width: min(100%, 458px); margin: auto; padding: clamp(22px, 5vw, 38px);
+  border: 1px solid var(--line); border-radius: 22px; background: white; gap: 14px;
+  box-shadow: 0 12px 40px #1e38600a;
+}
+.invite-main .brand { padding: 0; }
+.invite-tag, #trial-quota {
+  font-size: .86rem; font-weight: 500; color: var(--blue); background: #edf2ff;
+  border-radius: 8px; padding: 4px 9px;
+}
+.invite-main h1 { font-size: 1.65rem; margin: 12px 0 0; }
+.invite-main p { color: var(--muted); line-height: 1.7; }
+#invite-form { margin-block: 9px; }
+#invite-form label { font-weight: 600; }
+.invite-field { display: flex; border: 1px solid var(--line); padding: 5px; border-radius: 12px; margin-block: 8px; }
+.invite-field:focus-within { border-color: var(--blue); }
+#invite-code { min-width: 0; flex: 1; border: 0; padding-left: 8px; font-size: 16px; outline: 0; }
+#show-code { color: var(--blue); }
+#invite-error { color: var(--warn); }
+#invite-submit { width: 100%; margin-top: 12px; padding-block: 12px; }
+.invite-details { border-top: 1px solid var(--line); padding-top: 18px; font-size: .88rem; }
+.invite-details h2 { font-size: .96rem; margin-bottom: 5px; }
+.invite-details p + p { margin-top: 7px; }

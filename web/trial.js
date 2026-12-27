@@ -8,6 +8,7 @@ function revealCode(visible) {
   inviteCode.type = visible ? "text" : "password";
   showCode.textContent = visible ? "隐藏" : "显示";
   showCode.setAttribute("aria-pressed", String(visible));
+  showCode.setAttribute("aria-label", visible ? "隐藏邀请码" : "显示邀请码");
 }
 
 function showInviteError(text) {
@@ -40,8 +41,6 @@ inviteForm.addEventListener("submit", async (event) => {
     });
     if (response.ok) {
       inviteCode.value = "";
-      // A previous trial session might have expired while a job was active.
-      try { sessionStorage.removeItem("subscription-active-jobs"); } catch { /* Storage is optional. */ }
       location.replace("/");
       return;
     }

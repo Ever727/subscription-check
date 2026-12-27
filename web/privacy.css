@@ -1,0 +1,21 @@
+.privacy-dialog {
+  box-sizing: border-box;
+  width: min(880px, calc(100vw - 28px));
+  max-height: 90dvh;
+  border: 1px solid #e2e7e2;
+  border-radius: 16px;
+  padding: clamp(14px, 3vw, 22px);
+  font-family: system-ui, "PingFang SC", "Microsoft YaHei", sans-serif;
+  color: #25342e;
+  background: white;
+  overflow-wrap: anywhere;
+}
+.privacy-dialog::backdrop { background: #10251c88; }
+.privacy-dialog h2 { margin-top: 0; }
+.privacy-dialog .hint { color: #56655e; font-size: .875rem; }
+.privacy-dialog .canvas-scroll { max-height: 55dvh; overflow: auto; background: #dfe7e1; }
+.privacy-dialog .redaction-canvas { display: block; width: 100%; height: auto; touch-action: none; cursor: crosshair; }
+.privacy-dialog .dialog-actions { display: flex; flex-wrap: wrap; gap: 8px; justify-content: flex-end; margin-top: 12px; }
+.privacy-dialog button { font: inherit; border: 1px solid #c3d1c9; border-radius: 8px; background: white; color: #175444; padding: 7px 12px; cursor: pointer; }
+.privacy-dialog .primary { background: #175444; color: white; border-color: #175444; }
+.privacy-dialog button:disabled { cursor: default; opacity: .55; }

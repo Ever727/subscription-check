@@ -5,7 +5,7 @@ import math
 import os
 import re
 import tempfile
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, field
 from secrets import token_urlsafe
 from threading import RLock
 from urllib.parse import urlsplit, urlunsplit
@@ -34,6 +34,7 @@ class Profile:
     token_parameter: str = "max_tokens"
     images: bool = True
     pdf: bool = True
+    # Retained with web_model_id so editing a profile preserves earlier preferences.
     web: bool = False
 
     @property
@@ -44,7 +45,7 @@ class Profile:
 @dataclass(frozen=True)
 class Connection:
     profile: Profile
-    key: str
+    key: str = field(repr=False)
 
 
 def api_base(value, protocol):
@@ -196,6 +197,11 @@ class ProfileStore:
             identifier = data.get("id", "")
             if not isinstance(identifier, str) or (identifier and identifier not in profiles):
                 raise ValueError("找不到此自定义模型，请刷新配置列表。")
+            if identifier:
+                # V3 renders PDF pages as images and owns web permissions.
+                # Preserve older settings when editing the remaining fields.
+                old = profiles[identifier]
+                data = {"web": old.web, "pdf": old.pdf, **data}
             profile = read_profile(data, identifier or token_urlsafe(10), require_model=require_model)
             if profile.auth != "key":
                 return Connection(profile, self.key_for(profile))
@@ -248,14 +254,3 @@ class ProfileStore:
                 profile = profiles[identifier]
                 return Connection(profile, self.key_for(profile))
             raise ValueError("请在模型配置里添加并选择要使用的模型。")
-
-    def set_web(self, data):
-        with self.lock:
-            profiles, _ = self.read()
-            identifier = data.get("id", "")
-            if identifier and not any(view["id"] == identifier and view["web"] for view in self.listing()["models"]):
-                raise ValueError("请选择支持网页工具的 Responses 模型。")
-            if not isinstance(identifier, str):
-                raise ValueError("请选择有效的网页工具模型。")
-            self.write(profiles, identifier)
-            return self.listing()

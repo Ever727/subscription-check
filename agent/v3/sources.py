@@ -69,6 +69,17 @@ class Catalog:
                 self.seen[key] = set(list(dict.fromkeys(selected))[:n])
                 text -= min(n * CHUNK, len(doc["content"]))
 
+        # After reserving space for other sources, a selected public page may
+        # still fit in full. Keep its final clauses available on follow-ups.
+        for doc in ordered:
+            key = doc["id"]
+            if doc["kind"] != "web" or key not in self.seen:
+                continue
+            extra = len(doc["content"]) - len(self.seen[key]) * CHUNK
+            if 0 < extra <= text:
+                self.seen[key] = set(range(1, self.parts(doc) + 1))
+                text -= extra
+
     @staticmethod
     def parts(doc):
         if doc["kind"] == "image":

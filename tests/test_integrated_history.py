@@ -81,7 +81,8 @@ class IntegratedHistoryTests(unittest.TestCase):
         s = V3Service(self.root, transport=web)
         config = s.model_action("/api/models/save", {**CHAT, "auth":"none", "api_key":"",
                                                      "base_url":"http://127.0.0.1:11434/v1"})
-        answer = response("可以取消。〔W1_1〕")
+        text = "可以取消。〔W1_1〕\n\n## 条款细节\n\n请核对购买渠道。〔W1_1〕"
+        answer = response(text)
         audit = response({"decision":"approve", "outcome":"answered"})
         with patch("model_api.ModelClient.request", side_effect=[answer, audit, answer, audit]) as client:
             draft = s.preview({**ident(s.new()), "demo":False, "auto_web":True, "message":REQUEST})
@@ -94,6 +95,10 @@ class IntegratedHistoryTests(unittest.TestCase):
             self.assertEqual(web.pages, [PAGE])
             s = V3Service(self.root, prefer_saved=True, transport=web)
             prior = s.read(first["id"])
+            restored = prior["turns"][0]["result"]
+            self.assertEqual(restored["answer"], text)
+            self.assertIs(restored["review"]["fold_details"], True)
+            self.assertNotIn("visible_answer", restored)
             self.assertEqual(s.config()["custom_id"], config["custom_id"])
             draft = s.preview({**ident(prior), "demo":False, "auto_web":True,
                                "message":"不要联网，直接引用上次的依据。", "history_selection":[1],

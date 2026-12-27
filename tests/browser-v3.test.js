@@ -264,6 +264,45 @@ test("V3 答复加粗和列表保留可点击引用，HTML 与链接只显示为
   assert.match(await page.innerText("#detail"),/前3个月每月16元/);
 });
 
+test("V3 先显示短答，条款和操作独立展开，保留依据且不执行标记",async t=>{
+  const {page}=await open(t,375);
+  await page.route("**/api/jobs/*",async route=>{
+    const response=await route.fetch();
+    const data=await response.json();
+    if (data.status==="complete") {
+      const result=data.result.turns.at(-1).result;
+      result.review.fold_details=true;
+      result.answer=[
+        "**3 × 16 = 48 元**，仅为前三个月。〔E1〕",
+        "## 条款细节","- **首期**每月16元〔E1〕","- 标准价待补。",
+        "## 操作步骤","打开 <img src=x> 核对后续价格。"
+      ].join("\n");
+    }
+    await route.fulfill({json:data});
+  });
+  await first(page);
+  const answer=page.locator("#turns .answer"), sections=answer.locator("details");
+  assert.deepEqual(await sections.locator("summary").allTextContents(),["条款细节","操作步骤"]);
+  assert.match(await answer.innerText(),/仅为前三个月/);
+  assert.equal(await answer.locator("details[open]").count(),0);
+  assert.equal(await answer.getByRole("button",{name:"E1"}).count(),1);
+  const terms=sections.first(), steps=sections.last();
+  await terms.locator("summary").press("Enter");
+  assert.ok(await terms.locator("li strong").isVisible());
+  assert.ok(await steps.locator("p").isHidden());
+  await terms.getByRole("button",{name:"E1"}).click();
+  assert.match(await page.innerText("#detail"),/前3个月每月16元/);
+  await page.keyboard.press("Escape");
+  await steps.locator("summary").click();
+  assert.equal(await answer.locator("details[open]").count(),2);
+  assert.match(await steps.innerText(),/<img src=x>/);
+  assert.equal(await steps.locator("img").count(),0);
+  assert.ok(await page.evaluate(()=>document.body.scrollWidth<=innerWidth));
+  await terms.locator("summary").click();
+  assert.ok(await terms.locator("li strong").isHidden());
+  assert.ok(await steps.locator("p").isVisible());
+});
+
 test("V3 旧版摘录仍标识为部分信息，并列出未读材料",async t=>{
   const {page}=await open(t);
   await page.route("**/api/jobs/*",async route=>{

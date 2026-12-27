@@ -28,6 +28,55 @@ class FullReview(unittest.TestCase):
         self.calls = [packet(c) for c in case.wire.calls]
         return result
 
+    def test_details_are_reviewed_in_full_with_their_proposed_visibility(self):
+        terms = "续订可关，关闭前已发出的指令仍执行。会员页点管理。已付一般不退，重复收费可申请。"
+        lead = "可关续订，已发出的代扣仍可能扣费。已付一般不退。〔E1〕"
+        answer = lead + "\r\n\r\n## 条款细节\r\n重复收费可申请。〔E1.1〕\r\n\r\n## 操作步骤\r\n会员页 → 管理。〔E1〕"
+        result = self.run_turn(terms, answer, YES, msg="怎么关闭？能退款吗？")
+        self.assertEqual(len(self.calls), 2)
+        self.assertIn("## 条款细节", self.calls[0]["answer_format"])
+        self.assertNotIn("answer_format", self.calls[1])
+        self.assertEqual(self.calls[1]["candidate"], answer)
+        self.assertEqual(self.calls[1]["visible_answer"], lead)
+        self.assertEqual(self.calls[1]["folded_headings"], ["## 条款细节", "## 操作步骤"])
+        self.assertEqual(result["answer"], answer)
+        self.assertEqual([r["label"] for r in result["citations"]], ["E1", "E1.1"])
+        self.assertIs(result["review"]["fold_details"], True)
+
+    def test_repair_recomputes_visibility_and_keeps_the_new_warning_visible(self):
+        msg = "关闭还扣费吗？"
+        terms = "提前一天关闭可停扣。"
+        initial = "关闭即可。〔E1〕\n## 条款细节\n需要提前一天。〔E1〕"
+        fixed = "要提前一天关闭才能保证停扣。〔E1〕"
+        revision = json.dumps({"decision":"revise", "issues":[{"problem":"时限仅在折叠区内，主答误导。"}]})
+        result = self.run_turn(terms, initial, revision, fixed, YES, msg=msg)
+        self.assertIn("folded_headings", self.calls[1])
+        self.assertNotIn("folded_headings", self.calls[3])
+        self.assertNotIn("visible_answer", self.calls[3])
+        self.assertEqual(result["answer"], fixed)
+        self.assertEqual(result["review"], {"decision": "approve", "revision": 2})
+
+    def test_bad_citation_in_a_collapsed_step_still_requires_repair(self):
+        msg = "How can I cancel?"
+        text = "Cancel on the plans page.〔E1〕\n## Steps\nGo to Plans → Manage.〔E1〕"
+        result = self.run_turn("Plans → Manage.", text.replace("Manage.〔E1〕", "Manage.〔E9〕"), YES, text, YES, msg=msg)
+        self.assertIn("E9", self.calls[1]["citation_issues"])
+        self.assertEqual(self.calls[0]["answer_format"], self.calls[2]["answer_format"])
+        self.assertNotIn("## 条款细节", self.calls[2]["answer_format"])
+        self.assertEqual(self.calls[-1]["folded_headings"], ["## Steps"])
+        self.assertEqual(result["review"], {"decision": "approve", "revision": 2, "fold_details": True})
+        self.assertEqual(result["answer"], text)
+
+    def test_ambiguous_layout_or_evidence_only_in_the_tail_keeps_full_answer(self):
+        for text in ("## 条款细节\n只有细节", "请核对\n## 操作步骤\n  ", "结论\n## 条款细节\n\n## 操作步骤\n路径",
+                     "已扣款通常不退\n## 条款细节\n例外〔E1〕", "答\n## Steps\na\n## Steps\nb",
+                     "答\n## 操作步骤\na\n## Policy details\nb", "答\n## 条款细节\na\n### 其他\nb"):
+            with self.subTest(text=text):
+                result = self.run_turn("例外", text, YES)
+                self.assertNotIn("folded_headings", self.calls[1])
+                self.assertNotIn("fold_details", result["review"])
+                self.assertEqual(result["answer"], text)
+
     def test_wrong_language_is_revised_even_if_first_review_approves(self):
         msg = "Can you confirm the monthly price? Does it include API usage?"
         material = "每月二十美元，不包含接口用量。"

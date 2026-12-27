@@ -1,7 +1,30 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { draftBody, EMPTY_SCOPE } from "../web/ui.js";
-import { currentTurns, locateV3, locations } from "../web/v3.js";
+import { answerSections, currentTurns, locateV3, locations } from "../web/v3.js";
+
+test("V3 仅按审查通过的独立标题分段，正文、空行及原始顺序不变",()=>{
+  const review={decision:"approve",fold_details:true};
+  assert.deepEqual(answerSections({review,answer:"结论〔E1〕\r\n\r\n  ## 操作步骤  \r\n- 取消"}),[
+    {lines:["结论〔E1〕",""]},{title:"操作步骤",lines:["- 取消"]},
+  ]);
+  assert.deepEqual(answerSections({review:{...review,scope:"full"},answer:"No refund\n## Steps\nCancel\n## Policy details\nExceptions"}),[
+    {lines:["No refund"]},{title:"Steps",lines:["Cancel"]},{title:"Policy details",lines:["Exceptions"]},
+  ]);
+});
+
+test("V3 旧答复、未授权折叠、缺正文、意外标题或分段不明确时保留全文",()=>{
+  const approved={decision:"approve",fold_details:true};
+  const answer="结论\n## 条款细节\n例外";
+  const full=answer=>[{lines:answer.split("\n")}];
+  for (const review of [undefined,{decision:"approve"},{...approved,fold_details:"true"},
+    {...approved,decision:"revise"},{...approved,scope:"excerpt"}])
+    assert.deepEqual(answerSections({answer,review}),full(answer));
+  for (const text of ["## 条款细节\n例外","短答","结论提到 ## 条款细节","问题\n## 操作步骤\n \n## 条款细节\n例外",
+    answer+"\n## 操作步骤\n ",answer+"\n## 条款细节\n其他",answer+"\n## Steps\n取消",
+    answer+"\n### 重要提示\n限时",answer+"\n## 操作步骤 附注\n取消"])
+    assert.deepEqual(answerSections({answer:text,review:approved}),full(text));
+});
 
 const doc={id:"E1",kind:"text",label:"条款",content:"💡首月27元，续费27元",version:1,turn:1};
 const edit={id:"C1",action:"correct",source_id:"E1",old:"27",new:"29",offset:3,task_id:"a",turn:1,active:true};

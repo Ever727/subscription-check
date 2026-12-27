@@ -1,5 +1,6 @@
 """V3: an isolated reviewer, a single bounded revision and no business calculator."""
 import json
+import re
 from time import monotonic
 
 from agent.budget import Budget, BudgetExceeded
@@ -16,6 +17,7 @@ from .tools import Toolbox, decode
 STAGES = {"agent": "结合本轮原件调查", "draft": "整理已有依据", "review": "独立核对原问与证据",
           "repair": "按核验意见集中修订", "recheck": "重新核验修改后的答复"}
 REVIEW = {"review", "recheck"}
+DETAILS = ({"## 条款细节", "## 操作步骤"}, {"## Policy details", "## Steps"})
 
 
 class _Stop(Exception):
@@ -25,6 +27,34 @@ class _Stop(Exception):
 
 def _json(obj):
     return json.dumps(obj, ensure_ascii=False, allow_nan=False, separators=(",", ":"))
+
+
+def _answer_layout(text, refs):
+    """Describe the proposed default view without changing the reviewed text."""
+    if "##" not in text:
+        return {}
+    headings = []
+    lines = re.split(r"\r\n?|\n", text)
+    has_body = False
+    for index, line in enumerate(lines):
+        line = line.strip()
+        if not line:
+            continue
+        if not line.startswith("#"):
+            has_body = True
+            continue
+        if not has_body or line in headings or len(headings) >= 2:
+            return {}
+        if not headings:
+            lead = "\n".join(lines[:index]).strip()
+        headings.append(line)
+        has_body = False
+    if not headings or not has_body or not any(set(headings) <= titles for titles in DETAILS):
+        return {}
+    # If the answer cites evidence, keep a verified citation in the visible part.
+    if refs and not any("〔" + ref["label"] + "〕" in lead for ref in refs):
+        return {}
+    return {"folded_headings": headings, "visible_answer": lead}
 
 
 def _decision(text):
@@ -81,7 +111,7 @@ class _Turn:
 
     def messages(self, phase, **extra):
         draft = self.draft
-        packet = {"phase": phase, "request": draft["message"], "mode": draft["mode"],
+        packet = {"phase": phase, "mode": draft["mode"],
                   "turn": draft["number"], "scope": draft["scope"],
                   "documents": self.catalog.view(), "memory": draft["memory"], **extra}
         if self.language:
@@ -95,6 +125,21 @@ class _Turn:
             packet["public_fields"] = self.tools.access.terms
             if phase == "agent" and self.initial_web:
                 packet["initial_web"] = self.initial_web
+        # Keep the actual question after lengthy pages and earlier requests.
+        # The layout is a writing target, never a truncation or release limit.
+        packet["request"] = draft["message"]
+        if phase not in REVIEW:
+            packet["answer_format"] = {
+                "lead": "先直接回答，约 60 字，含仍可能扣费等重要风险和引用。不在这里列举例外。",
+                "optional_details": "简单问题、单项追问只写短答。多项规则再按以下标题各补一行，勿重复。",
+                "## 条款细节": "只列具体例外或时限，带引用。",
+                "## 操作步骤": "一个适用渠道 → 最短路径，带引用。",
+            } if self.language == "zh" else {
+                "lead": "Direct answer first, including key risks such as pending charges and a citation. "
+                        "Aim for 40 words. Put the list of exceptions in the details.",
+                "optional_details": "For multiple rules only, add specific exceptions and one short path "
+                                    "under the headings in the answer language. Avoid repeating facts.",
+            }
         text = _json(packet)
         images = self.catalog.images()
         body = [{"type": "text", "text": text}, *images] if images else text
@@ -198,6 +243,8 @@ class _Turn:
                 cited[role].append(ref["label"])
             review_text = bound.review_text()
             fields = {**bound.review_fields(), "cited_sources": cited}
+            layout = _answer_layout(review_text, refs)
+            fields.update(layout)
             mismatch = wrong_language(candidate, self.language)
             if mismatch:
                 fields["language_issue"] = self.language
@@ -207,6 +254,8 @@ class _Turn:
             if decision["decision"] == "approve" and not bad and not bound.issues and not mismatch:
                 result = dict(answer=candidate, outcome=decision.get("outcome"), citations=refs,
                               review={"decision": "approve", "revision": revision})
+                if layout:
+                    result["review"]["fold_details"] = True
                 if bound.entries:
                     result["calculations"] = bound.calculations()
                 if isinstance(decision.get("memory"), dict):

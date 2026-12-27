@@ -6,7 +6,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2] / "skills" / "v3"
 BASE = ("task_understanding", "evidence_analysis", "response_composition")
 OPTIONAL = ("cost_analysis", "subscription_exit", "web_research")
-REVIEW = ("response_review", "evidence_analysis", "memory_management")
+REVIEW = ("evidence_analysis", "memory_management", "response_review")
 NAMES = tuple(dict.fromkeys(BASE + OPTIONAL + REVIEW))
 
 

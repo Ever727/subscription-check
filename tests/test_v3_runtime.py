@@ -316,6 +316,23 @@ class TurnTests(unittest.TestCase):
         self.assertNotIn("test4", str(r))
         self.assertEqual(r["citations"][0]["kind"], "image")
 
+    def test_authorized_web_tail_uses_only_remaining_direct_space(self):
+        tail = "取消前已发出的指令仍有效。"
+        page = doc("W1_1", "甲" * 7000 + tail, "web")
+        question = doc("U2", "现在关闭能拦下这次扣款吗？", "user", 2)
+        d = preview(number=2, message=question["content"], documents=[question, page])
+        answer = "不保证拦截，已发出的指令仍有效。〔W1_1.4〕"
+        self.assertEqual(preview_access(d)["partial"], [])
+        result = self.execute(answer, YES, draft=d)
+        self.assertEqual(result["answer"], answer)
+        for body in self.wire.calls:
+            self.assertIn(tail, packet(body)["documents"][1]["text"])
+        self.assertEqual(result["usage"]["web"]["http"], 0)
+        d["documents"].append(doc("E1", "乙" * 4500, turn=2))
+        self.assertEqual(preview_access(d)["partial"], ["W1_1"])
+        self.execute("还需核对。", YES, draft=d)
+        self.assertNotIn(tail, str(packet(self.wire.calls[0])))
+
     def test_long_mixed_history_keeps_room_for_search_and_read(self):
         question = "回看最早一轮的目标和期满规则。"
         tail = "期满后还能查看三天。"

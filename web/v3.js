@@ -212,19 +212,57 @@ export function locateV3(ref,turn,session) {
   return item;
 }
 
-// Keep the reviewed answer unchanged. Only known references become buttons;
-// HTML and link syntax remain plain text, including inside emphasis.
+const headings = new Map([
+  ["## 条款细节","zh"], ["## 操作步骤","zh"],
+  ["## Policy details","en"], ["## Steps","en"],
+]);
+
+// Never infer a safe stopping point from length, keywords or old saved answers.
+export function answerSections({answer,review}) {
+  const lines=answer.split(/\r\n?|\n/u);
+  const full=[{lines}];
+  if (review?.decision!=="approve" || review.fold_details!==true ||
+      (review.scope!==undefined && review.scope!=="full")) return full;
+
+  let current={lines:[]}, language;
+  const sections=[current];
+  for (const line of lines) {
+    const heading=line.trim();
+    if (!heading.startsWith("#")) {
+      current.lines.push(line);
+      continue;
+    }
+    const lang=headings.get(heading), title=heading.slice(3);
+    if (!lang || (language && language!==lang) || sections.some(s=>s.title===title)) return full;
+    language=lang;
+    current={title,lines:[]};
+    sections.push(current);
+  }
+  return sections.every(s=>s.lines.some(line=>line.trim())) ? sections : full;
+}
+
 function renderAnswer(turn,session) {
   const answer=el("div","","answer");
   const refs=new Map((turn.result.citations || []).map(ref=>["〔"+ref.label+"〕",ref]));
+  for (const {title,lines} of answerSections(turn.result)) {
+    const section=title ? group(title) : answer;
+    if (title) answer.append(section);
+    renderLines(section,lines,refs,turn,session);
+  }
+  return answer;
+}
+
+// Only known references become buttons. HTML and link syntax remain plain
+// text, including inside emphasis and disclosures.
+function renderLines(section,lines,refs,turn,session) {
   let block;
-  for (const line of turn.result.answer.split(/\r\n?|\n/u)) {
+  for (const line of lines) {
     if (!line.trim()) { block=null; continue; }
     const bullet=line.match(/^\s*[-+*•]\s+(?=\S)/u);
     const tag=bullet ? "ul" : "p";
     if (block?.localName!==tag) {
       block=el(tag);
-      answer.append(block);
+      section.append(block);
     }
     const row=bullet ? el("li") : block;
     if (bullet) block.append(row);
@@ -245,7 +283,6 @@ function renderAnswer(turn,session) {
       }
     }
   }
-  return answer;
 }
 
 const outcomes={answered:"已审查",partial:"已审查 · 部分信息",clarification:"已审查 · 需要补充",unavailable:"本轮未完成"};

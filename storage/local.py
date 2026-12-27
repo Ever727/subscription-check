@@ -14,7 +14,8 @@ SESSION_TTL = 60 * 60
 MAX_SESSION_BYTES = 50 * 1024 * 1024
 BUDGET = {"calls": budget.MAX_CALLS, "output_tokens": budget.MAX_OUTPUT,
           "request_seconds": budget.REQUEST_SECONDS, "total_tokens": budget.MAX_TOKENS,
-          "seconds": budget.MAX_SECONDS, "searches": 2, "pages": 4, "http_requests": 12}
+          "seconds": budget.MAX_SECONDS, "searches": budget.WEB_LIMITS["search"],
+          "pages": budget.WEB_LIMITS["read"], "http_requests": budget.WEB_LIMITS["http"]}
 
 
 def _boolean(data, key, default=False):

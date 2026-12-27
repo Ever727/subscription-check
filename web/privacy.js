@@ -185,7 +185,7 @@ export function previewDialog(p, saved, signal) {
   const dialog = $("preview");
   setupDialog(dialog, "本轮发送预览");
   const body = el("div","","dialog-body");
-  const web = p.scope.web && !p.demo;
+  const web = !p.demo && (p.scope.web || p.scope.auto);
   const h = text => el("h3",text);
   const note = text => el("p",text,"note");
   if (p.demo) {
@@ -206,20 +206,22 @@ export function previewDialog(p, saved, signal) {
     "已确认本次页面晚于所选历史中的状态记录。" : "尚未确认状态记录的先后顺序。"));
   if (scopeLabel(p.scope)) body.append(note("订阅范围 · " + scopeLabel(p.scope)));
   previewMaterials(body,p);
-  if (web) {
+  if (web && p.scope.auto) {
+    body.append(h("按需联网"),
+      note("发送后，模型会判断是否需要补查。每次搜索前都会展示完整搜索词，经你确认后才发给搜索服务。拒绝或超时后，模型会用已有材料继续分析。"),
+      note(p.search_recipient));
+    if (p.scope.seed_links?.length) {
+      body.append(note("模型可以申请读取以下链接，首次访问每个域名前会请你确认。"));
+      for (const url of p.scope.seed_links) body.append(el("p",url,"copy"));
+    }
+  } else if (web) {
     body.append(h("发给搜索服务"), note(p.search_recipient),
       el("p",[p.scope.service,p.scope.region,p.scope.channel,p.scope.plan,...p.scope.topics].filter(Boolean).join(" · "),"copy"),
       note("允许用以上公开字段的组合或对应英文查询。搜索服务不会收到聊天内容和附件。新增主题需再次确认。"),
       h("读取公开网页"));
-    if (p.scope.domains.length || !p.scope.auto) body.append(el("p",p.scope.domains.join("、") || "尚未授权域名"));
+    body.append(el("p",p.scope.domains.join("、") || "尚未授权域名"));
     for (const url of p.scope.seed_links || []) body.append(el("p",url,"copy"));
-    if (p.scope.auto) {
-      body.append(note((p.scope.seed_links?.length ? "先读取以上链接，必要时补充搜索。" : "确认后自动搜索并读取相关页面。") +
-        "本轮可访问所列域名和搜索结果中的网站，网页正文交给 " + p.model + " 核对。其他域名需另行确认。"),
-        note("若搜索结果页无法直接读取，可向 Exa 请求它返回的同一公开网址的正文副本。不会转交你粘贴的链接路径。"));
-    } else {
-      body.append(note("可读取这些域名的公开页面，正文交给 " + p.model + " 核对。新域名需另行确认。"));
-    }
+    body.append(note("可读取这些域名的公开页面，正文交给 " + p.model + " 核对。新域名需另行确认。"));
   } else body.append(note("不调用外部搜索服务，也不访问公开网站。"));
   body.append(h(p.storage_notice ? "试用会话" : "本机存储"),
     note(p.storage_notice || (saved || p.autosave

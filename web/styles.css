@@ -125,7 +125,9 @@ details[open] summary { margin-bottom: 7px; }
 .gap { margin: 10px 0; background: #fff8e8; padding: 10px 14px; border-radius: 9px; }
 .pulse { width: 10px; height: 10px; border-radius: 50%; background: var(--blue); margin-right: 6px; box-shadow: 0 0 0 4px var(--hover); }
 #events { padding-left: 25px; font-size: .88rem; color: var(--muted); }
-#approval:not(:empty) { padding: 12px 18px; background: var(--soft); border-radius: 14px; }
+#approval:not(:empty) { padding: 12px 18px; background: var(--soft); border-radius: 14px; overflow-wrap: anywhere; }
+#approval .copy { background: white; margin: 9px 0; font-weight: 550; }
+#approval .actions { margin-top: 12px; }
 dialog:not(.privacy-dialog) { width: min(510px,95%); max-height: 89dvh; overflow-wrap: anywhere; border: 0; border-radius: 20px; color: var(--ink); padding: 25px; box-shadow: 0 24px 80px #142c6533; }
 dialog::backdrop, #screen { background: #0d1b3d52; }
 dialog#preview, dialog#detail, dialog.pages { width: min(760px,95%); }

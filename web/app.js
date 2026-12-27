@@ -11,8 +11,9 @@ const form = $("composer");
 const field = name => form.elements.namedItem(name);
 let config, cloud, session, job = null, busy = false, demo = true;
 let drafts = [], urls = [], scope = {...EMPTY_SCOPE}, generation = new AbortController();
-let idleTimer, autoWeb = true;
+let idleTimer, autoWeb = true, materialsOnly = false;
 const canSearch = () => !demo && !config?.trial && config?.allow_web !== false;
+const autoSearch = () => canSearch() && autoWeb && !materialsOnly && !scope.web;
 const onServer = () => config?.trial || config?.public_trial;
 const hasInput = () => !!($("message").value.trim() || drafts.length);
 const autoSaved = () => session?.saved || config?.autosave && !session?.temporary;
@@ -105,8 +106,8 @@ function controls() {
   $("helper").textContent = old ? "旧版记录只供查阅，请新建会话继续。" : job ? "" : hint;
   $("message").placeholder = hasTurns ? "继续追问，或补充新的材料…" : "输入你的问题，或粘贴一段订阅条款…";
   $("same").hidden = $("later").hidden = $("mode").value !== "after";
-  $("scope").setAttribute("aria-pressed",String(scope.web));
-  $("scope").replaceChildren(icon("globe"),scope.web ? "可联网" : canSearch() && autoWeb ? "自动联网" : "范围");
+  $("scope").setAttribute("aria-pressed",String(scope.web || autoSearch()));
+  $("scope").replaceChildren(icon("globe"),scope.web ? "可联网" : autoSearch() ? "按需联网" : "范围");
   $("scope-summary").textContent = [scopeLabel(scope),...(scope.web ? scope.topics : [])].filter(Boolean).join(" · ");
   $("scope-summary").hidden = demo || !$("scope-summary").textContent;
   guestControls(config);
@@ -235,7 +236,7 @@ async function listSessions() {
     $("sessions").append(b);
   }
 }
-function clearDraft() { form.reset(); files([]); }
+function clearDraft() { form.reset(); files([]); materialsOnly = false; }
 function reset() {
   generation.abort(); generation = new AbortController();
   clearTimeout(idleTimer);
@@ -274,10 +275,6 @@ function display(next, preserve=false) {
   // Read the beginning of a long reply, without jumping past its first claim.
   if (latest) feed.scrollTop += latest.getBoundingClientRect().top - feed.getBoundingClientRect().top - 12;
 }
-function restoredScope(source) {
-  if (cloud && source.profile_id !== config.custom_id) return {...EMPTY_SCOPE};
-  return withoutWeb(source.scope);
-}
 function openSession(id,temporary=false) {
   menu(false);
   return locked(async()=>{
@@ -300,7 +297,6 @@ function openSession(id,temporary=false) {
       const last=next.turns.findLast(t=>t.task_id===next.active_task);
       if (last) {
         demo = !onServer() && (last.demo || config.demo_only || !config.has_key);
-        scope = demo ? {...EMPTY_SCOPE} : restoredScope(last);
       }
     }
     display(next); await listSessions();
@@ -320,7 +316,7 @@ $("task-picker").onclick = ()=>locked(async()=>{
   clearDraft();
   const task=taskOf(next);
   if (task.demo!==undefined) demo = !onServer() && (task.demo || config.demo_only || !config.has_key);
-  scope = restoredScope(task);
+  scope = {...EMPTY_SCOPE};
   display(next);
 });
 $("memory").onclick = ()=>locked(async()=>{
@@ -412,6 +408,12 @@ setup.onsubmit = async e=>{
 };
 
 const scopeForm = $("scope-form");
+function syncScopeOptions() {
+  const manual = scopeForm.elements.web.checked;
+  $("web-options").hidden = !manual;
+  scopeForm.elements.auto.disabled = manual || !canSearch();
+  $("auto-option").hidden = $("auto-help").hidden = scopeForm.elements.auto.disabled;
+}
 $("scope").onclick = ()=>{
   for (const [key,value] of Object.entries(scope)) {
     const input = scopeForm.elements.namedItem(key);
@@ -420,23 +422,20 @@ $("scope").onclick = ()=>{
     else input.value = Array.isArray(value) ? value.join("，") : value;
   }
   status("",scopeForm.querySelector(".notice"));
-  scopeForm.elements.auto.checked = autoWeb;
-  scopeForm.elements.auto.disabled = scope.web || !canSearch();
-  $("auto-option").hidden = $("auto-help").hidden = $("manual-option").hidden = !canSearch();
+  scopeForm.elements.auto.checked = autoWeb && !materialsOnly;
+  $("manual-option").hidden = !canSearch();
   scopeForm.elements.web.disabled = !canSearch();
   $("scope-demo").hidden = !demo;
-  $("web-options").hidden = !scope.web;
+  syncScopeOptions();
   $("scope-box").showModal();
 };
-scopeForm.elements.web.onchange = ()=>{
-  $("web-options").hidden = !scopeForm.elements.web.checked;
-  scopeForm.elements.auto.disabled = scopeForm.elements.web.checked || !canSearch();
-};
+scopeForm.elements.web.onchange = syncScopeOptions;
 scopeForm.onsubmit = e=>{
   e.preventDefault();
   try {
     scope = scopeFrom(new FormData(scopeForm),!canSearch());
-    if (canSearch()) autoWeb = scopeForm.elements.auto.checked;
+    if (scope.web || scopeForm.elements.auto.checked) materialsOnly = false;
+    if (canSearch() && !scope.web && !materialsOnly) autoWeb = scopeForm.elements.auto.checked;
     renderSelection(true);
     $("scope-box").close(); controls();
   } catch(error) { status(error.message,scopeForm.querySelector(".notice")); }
@@ -460,15 +459,19 @@ function showProgress(jobId,data) {
       if (job === jobId && holder.dataset.pending === req.id) { delete holder.dataset.pending; report(e); }
     }
   };
-  const domain = req.kind === "domain";
+  const domain = req.kind === "domain", research = req.kind === "research";
+  const title = domain ? "允许读取这个网站？" : research ? "允许模型搜索这些内容？" : "允许新增这次搜索？";
   const buttons = el("div","","actions");
   buttons.append(action("拒绝并继续",()=>approve(false)),action(domain?"允许该域名":"允许本次查询",()=>approve(true),"solid"));
-  holder.replaceChildren(el("h3",domain?"允许读取新的公开网站？":"允许新增这次搜索？"),
-    el("p",req.reason), el("p",req.value,"copy"),el("small",domain ? "本轮可继续读取此域名的公开页面，相关正文交给 " + (config.provider_label || "DeepSeek") + " 核对。" :
-      "将以上公开查询发送给 " + jobSearch),buttons);
+  holder.replaceChildren(el("h3",title),el("p",req.reason),el("p",req.value,"copy"),
+    el("small",domain ? "本轮可继续读取此域名的公开页面，相关正文交给 " + jobModel + " 核对。" :
+      "将以上搜索词发送给 " + jobSearch));
+  if (research) holder.append(el("p","允许后可读取搜索结果中的网站，相关正文交给 " + jobModel +
+    " 核对。若页面无法直接读取，可向 Exa 获取该结果页的正文副本。其他域名需另行确认。","note"));
+  holder.append(buttons);
   $("feed").scrollTop = $("feed").scrollHeight;
 }
-let jobSearch = "";
+let jobSearch = "", jobModel = "";
 async function poll(jobId) {
   while (job === jobId) {
     let data;
@@ -491,7 +494,9 @@ async function poll(jobId) {
       $("pending-text").textContent = "";
       if (data.status === "complete") {
         clearDraft();
-        scope = withoutWeb(data.result.turns.at(-1)?.scope || scope);
+        // Historical scope travels through selected turns only. Never copy
+        // it into a new request as if the visitor had typed these fields.
+        scope = {...EMPTY_SCOPE};
         display(data.result);
         if (session.saved) await listSessions().catch(report);
       } else {
@@ -517,7 +522,7 @@ form.onsubmit = e=>{
   locked(async()=>{
     cloud?.validateFiles(drafts);
     const body = draftBody(session,data,scope,demo,drafts.length > 0);
-    body.auto_web = canSearch() && autoWeb && !scope.web;
+    body.auto_web = autoSearch();
     const signal = generation.signal;
     body.attachments = await Promise.all(drafts.map(encode));
     signal.throwIfAborted();
@@ -551,6 +556,7 @@ form.onsubmit = e=>{
       signal.throwIfAborted();
       if (choice === "expired") throw Error("预览已过期，请重新核对后发送。");
       if (choice === "narrow") {
+        materialsOnly = true;
         body.auto_web = false;
         body.scope = scope = withoutWeb(scope);
         continue;
@@ -560,6 +566,7 @@ form.onsubmit = e=>{
       signal.throwIfAborted();
       job = started.job_id;
       jobSearch = p.search_recipient;
+      jobModel = p.model;
       clearTimeout(idleTimer);
       $("pending-text").textContent = p.message;
       $("stage").textContent = "已提交本轮分析";

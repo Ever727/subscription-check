@@ -182,7 +182,7 @@ class V3Service(ModelManager, LocalSessions):
                      "materials": [{k: v for k, v in item.items() if k != "content"} for item in materials],
                      "review_model": model, "review_recipient": recipient,
                      "fast_review": not demo and bool(config.get("fast_review")),
-                     "search_recipient": SEARCH_URL if scope["web"] else "",
+                     "search_recipient": SEARCH_URL if scope["web"] or scope.get("auto") else "",
                      "skill_version": config["skill_version"], "budget": config["budget"]}
             if (not demo and self.custom_id and not config.get("images") and
                     any(d.get("kind") == "image" for d in draft["documents"])):
@@ -217,7 +217,7 @@ class V3Service(ModelManager, LocalSessions):
 
                 def approve(request):
                     guard()
-                    if not draft["scope"]["web"] or draft["demo"]:
+                    if not draft["search_recipient"] or draft["demo"] or not self.allow_web:
                         return False
                     remaining = max(0, started + draft["budget"]["seconds"] - self.clock()
                                     - DRAFT_SECONDS - REQUEST_SECONDS)

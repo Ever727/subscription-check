@@ -74,24 +74,27 @@ class IntegratedHistoryTests(unittest.TestCase):
         self.assertEqual(V3Service(self.root).read(result["id"]), result)
 
     def test_custom_model_and_web_evidence_survive_a_restart_together(self):
-        from tests.test_auto_web import PublicWeb, REQUEST, PAGE
+        from tests.test_auto_web import PublicWeb, REQUEST, PAGE, send_approved
         from tests.test_custom_models import CHAT
+        from tests.test_v3_runtime import Wire, YES, tool
 
         web = PublicWeb()
         s = V3Service(self.root, transport=web)
         config = s.model_action("/api/models/save", {**CHAT, "auth":"none", "api_key":"",
                                                      "base_url":"http://127.0.0.1:11434/v1"})
         text = "可以取消。〔W1_1〕\n\n## 条款细节\n\n请核对购买渠道。〔W1_1〕"
-        answer = response(text)
-        audit = response({"decision":"approve", "outcome":"answered"})
-        with patch("model_api.ModelClient.request", side_effect=[answer, audit, answer, audit]) as client:
+        wire = Wire([tool("propose_search", service="B 站大会员", keywords="退款 取消"),
+                     tool("read_webpage", link="L1"), text, YES, text, YES])
+        with patch("model_api.ModelClient.request", side_effect=wire) as client:
             draft = s.preview({**ident(s.new()), "demo":False, "auto_web":True, "message":REQUEST})
             self.assertEqual(draft["profile_id"], config["custom_id"])
             self.assertTrue(draft["scope"]["auto"])
+            self.assertFalse(draft["scope"]["web"])
             client.assert_not_called()
             self.assertEqual(web.queries + web.pages, [])
-            first = send(s, draft)
+            first = send_approved(s, draft)
             self.assertTrue(first["saved"])
+            self.assertEqual(web.queries, ["B 站大会员 退款 取消"])
             self.assertEqual(web.pages, [PAGE])
             s = V3Service(self.root, prefer_saved=True, transport=web)
             prior = s.read(first["id"])
@@ -105,7 +108,7 @@ class IntegratedHistoryTests(unittest.TestCase):
                                "scope":{"service":"B 站大会员"}})
             self.assertFalse(draft["scope"]["web"])
             second = send(s, draft)
-            self.assertEqual(client.call_count, 4)
+            self.assertEqual(client.call_count, 6)
         self.assertEqual(len(web.queries), 1)
         self.assertEqual(web.pages, [PAGE])
         self.assertEqual(second["turns"][1]["result"]["citations"][0]["label"], "W1_1")

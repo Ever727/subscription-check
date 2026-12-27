@@ -62,7 +62,7 @@ def manifest(provider, nonce=None):
     adapter = PROVIDERS[provider][0]
     code = [ROOT / p for p in ("analysis_jobs.py", "materials.py", "previews.py", "web_tools.py",
                                 "conversations.py", "model_api.py", "model_profiles.py", "model_manager.py",
-                                "agent/budget.py", "agent/auto_web.py", "web_scope.py", "providers/custom.py",
+                                "agent/budget.py", "agent/auto_web.py", "providers/custom.py",
                                 "agent/permissions.py", "storage/local.py", "storage/v3.py", "storage/v3_store.py",
                                 "providers/deepseek.py", "providers/paratera.py", "tests/acceptance/v3.py")]
     code.extend((ROOT / "agent/v3").glob("*.py"))

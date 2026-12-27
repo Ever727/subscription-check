@@ -12,9 +12,11 @@ from unittest.mock import patch
 from agent.v3.demo import DemoClient
 from model_api import PROBE_IMAGE
 from public_trial.server import IDLE, MAX_REQUEST, PublicApp, origin_for
-from tests.test_auto_web import PAGE, REQUEST, PublicWeb
+from tests.test_auto_web import NATURAL, PAGE, REQUEST, PublicWeb
+from tests.test_custom_models import completed
 from tests.test_public_models import HOSTED, PERSONAL, SAVE
-from tests.test_v3_service import fixture, ident, response
+from tests.test_v3_runtime import Wire, YES, packet, tool
+from tests.test_v3_service import fixture, ident
 
 DOMAIN = "trial.example.org"
 ORIGIN = "https://" + DOMAIN
@@ -49,16 +51,19 @@ class Browser:
         preview = self.call("/api/preview", data)
         return {**ident(preview), "preview_id": preview["preview_id"], "consent": True}
 
-    def finish(self, job):
+    def wait_for(self, job, status):
         deadline = monotonic() + 3
         while monotonic() < deadline:
             state = self.call("/api/jobs/" + job["job_id"])
-            if state["status"] == "complete":
-                return state["result"]
+            if state["status"] == status:
+                return state
             if state["status"] != "running":
                 raise AssertionError(state)
             sleep(.01)
         raise AssertionError("job timeout")
+
+    def finish(self, job):
+        return self.wait_for(job, "complete")["result"]
 
 
 class PublicServiceTests(unittest.TestCase):
@@ -187,7 +192,8 @@ class PublicServiceTests(unittest.TestCase):
         data = {**b.draft(), "message": REQUEST, "auto_web": True,
                 "attachments": [{"name": "page.png", "data": PROBE_IMAGE}]}
         p = b.call("/api/preview", data)
-        self.assertTrue(p["scope"]["web"] and p["search_recipient"])
+        self.assertTrue(p["scope"]["auto"] and p["search_recipient"])
+        self.assertFalse(p["scope"]["web"])
         self.assertIn("image", [doc["kind"] for doc in p["documents"]])
         b.call("/api/discard", {"id": data["id"], "preview_id": p["preview_id"]})
         self.assertEqual(b.app.capacity.used, 0)
@@ -199,6 +205,7 @@ class PublicServiceTests(unittest.TestCase):
         self.assertFalse(other.call()["allow_web"])
         p = other.call("/api/preview", {**other.draft(), "auto_web": True, "message": REQUEST})
         self.assertFalse(p["scope"]["web"])
+        self.assertFalse(p["scope"].get("auto") or p["search_recipient"])
 
     def test_both_protocols_run_research_and_review_with_selected_key(self):
         self.mock.stop()
@@ -209,25 +216,44 @@ class PublicServiceTests(unittest.TestCase):
                 app.transport = web
                 b = Browser(app)
                 config = b.call()
-                replies = ["可以取消。〔W1_1〕", '{"decision":"approve"}']
+                calls = [tool("propose_search", service="B 站大会员", keywords="退款 取消"),
+                         tool("read_webpage", link="L1")]
+                replies = ["可以取消。〔W1_1〕", YES]
                 if mode == "personal":
                     config = b.call(SAVE, PERSONAL)
-                    wire = [{"status": "completed", "usage": {"total_tokens": 180}, "output": [
-                        {"type": "message", "content": [{"type": "output_text", "text": text}]}]}
-                        for text in replies]
+                    wire = [completed({"type": "function_call", "call_id": f"call{i}",
+                                       **call["tool_calls"][0]["function"]}) for i, call in enumerate(calls)]
+                    wire.extend(completed({"type": "message", "content": [{"type": "output_text", "text": text}]})
+                                for text in replies)
                 else:
-                    wire = list(map(response, replies))
+                    chat = Wire(calls + replies)
+
+                    def wire(client, url, body, *, timeout):
+                        return chat(url, body, timeout=timeout)
+
                 with patch("model_api.ModelClient.request", autospec=True, side_effect=wire) as send:
                     grant = b.grant({**ident(b.call("/api/new", {})), "message": REQUEST + "，我的订单号是987654321",
                                      "auto_web": True})
                     self.assertFalse(web.queries or web.pages or send.called)
-                    session = b.finish(b.call("/api/start", grant))
+                    job = b.call("/api/start", grant)
+                    approval = b.wait_for(job, "approval")["approval"]
+                    self.assertEqual(approval["kind"], "research")
+                    self.assertEqual(approval["value"], "B 站大会员 退款 取消")
+                    self.assertEqual(send.call_count, 1)
+                    decision = {"job_id": job["job_id"], "approval_id": approval["id"], "allow": True}
+                    outsider = Browser(app)
+                    outsider.call()
+                    outsider.call("/api/approve", decision, 409)
+                    self.assertFalse(web.queries or web.pages)
+                    b.call("/api/approve", decision)
+                    session = b.finish(job)
                 self.assertEqual(web.queries, ["B 站大会员 退款 取消"])
                 self.assertEqual(web.pages, [PAGE])
                 result = session["turns"][0]["result"]
                 self.assertEqual(result["review"]["decision"], "approve")
                 self.assertEqual(result["citations"][0]["kind"], "web")
-                self.assertEqual(send.call_count, 2)
+                self.assertEqual(send.call_count, 4)
+                self.assertNotIn("tools", send.call_args_list[-1].args[2])
                 for call in send.call_args_list:
                     client, url, body = call.args
                     self.assertEqual(client.key, PERSONAL["api_key"] if mode == "personal"
@@ -235,6 +261,28 @@ class PublicServiceTests(unittest.TestCase):
                     self.assertEqual(url, config["recipient"])
                     self.assertLessEqual(body.get("max_tokens", body.get("max_output_tokens")), 6000)
                     self.assertNotIn(client.key, str(body))
+
+    def test_declining_a_model_proposal_prevents_traffic_and_approval_replay(self):
+        self.mock.stop()
+        app = self.app()
+        app.transport = PublicWeb()
+        b = Browser(app)
+        b.call()
+        grant = b.grant({**ident(b.call("/api/new", {})), "message": NATURAL, "auto_web": True})
+        wire = Wire([tool("propose_search", service="网易云音乐", keywords="会员 月费 年费"),
+                     "未联网查询。请提供会员价格页以比较月费和年费。", YES])
+        with patch("model_api.ModelClient.request", side_effect=wire):
+            job = b.call("/api/start", grant)
+            proposal = b.wait_for(job, "approval")["approval"]
+            self.assertEqual(proposal["value"], "网易云音乐 会员 月费 年费")
+            decision = {"job_id": job["job_id"], "approval_id": proposal["id"]}
+            b.call("/api/approve", {**decision, "allow": False})
+            b.call("/api/approve", {**decision, "allow": True}, 409)
+            result = b.finish(job)["turns"][0]["result"]
+        self.assertEqual(result["review"]["decision"], "approve")
+        self.assertEqual(result["usage"]["web"], {"search": 0, "read": 0, "http": 0})
+        self.assertEqual(packet(wire.calls[-1])["web_activity"]["denied"], ["approval_refused"])
+        self.assertEqual(app.transport.queries + app.transport.pages, [])
 
     def test_only_personal_requires_setup_and_railway_ip_limit(self):
         app = self.app({}, RAILWAY_ENVIRONMENT_ID="cloud", PUBLIC_IP_DAILY=1)

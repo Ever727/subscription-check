@@ -257,6 +257,52 @@ test("模拟联网预览、收窄、追加授权与停止，全程零外发",asy
   assert.equal(requests.filter(r=>r.path==="/api/start").length,1);
 });
 
+test("自然提问由模型申请搜索，在窄屏逐次核对查询词并允许或拒绝",async t=>{
+  const question="帮我看看网易云音乐有有哪些会员，订阅一个月和一年都要多少钱，哪个更划算";
+  const proposals=["网易云音乐 会员 月费 年费","网易云音乐 会员 年付 优惠条件"];
+  const decisions=[];
+  const {page,requests}=await newPage(t,(path,data)=>{
+    if(path==="/api/config") return mockConfig;
+    if(path==="/api/preview") return {...mockPreview(data),scope:{...data.scope,auto:data.auto_web}};
+    if(path==="/api/start") return {job_id:"research"};
+    if(path==="/api/jobs/research") {
+      const turn=decisions.length;
+      if(turn===proposals.length) return {status:"cancelled",events:[],message:"模拟审批结束"};
+      return {status:"approval",events:[],message:"等待确认",
+        approval:{id:"proposal-"+turn,kind:"research",value:proposals[turn],reason:"请核对搜索词。"}};
+    }
+    if(path==="/api/approve") {decisions.push(data);return {ok:true};}
+  });
+  await page.setViewportSize({width:350,height:690});
+  await page.click("#engine");await page.check('[value="live"]');await page.click("#settings-box .solid");
+  await page.fill("#message",question);
+  await page.click("#send");
+  await page.locator("#preview[open]").waitFor();
+  const body=requests.find(r=>r.path==="/api/preview").data;
+  assert.equal(body.message,question);
+  assert.equal(body.auto_web,true);
+  assert.deepEqual(body.scope.topics,[]);
+  assert.equal(body.scope.web,false);
+  assert.equal(requests.some(r=>r.path==="/api/start"),false);
+  assert.match(await page.innerText("#preview"),/经你确认后才发给搜索服务/);
+  await approve(page);
+  const pane=page.locator("#approval");
+  for(const [i,query] of proposals.entries()){
+    await pane.getByText(query,{exact:true}).waitFor();
+    assert.equal(decisions.length,i);
+    assert.equal(await pane.locator(".copy").textContent(),query);
+    assert.match(await pane.innerText(),/search\.invalid/);
+    assert.match(await pane.innerText(),/Exa 获取该结果页的正文副本/);
+    assert.ok(await pane.evaluate(p=>p.scrollWidth<=p.clientWidth));
+    await pane.getByText(i===0?"允许本次查询":"拒绝并继续").click();
+  }
+  await page.locator("#error").waitFor();
+  assert.deepEqual(decisions,[
+    {job_id:"research",approval_id:"proposal-0",allow:true},
+    {job_id:"research",approval_id:"proposal-1",allow:false}
+  ]);
+});
+
 test("上一条审批的迟到响应不能清空同一任务的新审批",async t=>{
   let second=false, released=false, done=false;
   const {promise,resolve}=Promise.withResolvers();

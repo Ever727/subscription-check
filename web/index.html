@@ -42,7 +42,7 @@
             <div class="spacer"></div><button id="stop" data-icon="stop">停止</button>
           </div>
           <ol id="events"></ol>
-          <div id="approval"></div>
+          <div id="approval" aria-live="polite"></div>
         </div>
       </div>
       <div id="welcome" class="measure">
@@ -114,15 +114,15 @@
   <dialog id="scope-box" aria-labelledby="scope-title">
     <form id="scope-form">
       <h2 id="scope-title">订阅与查询范围</h2>
-      <p class="note">填写公开信息即可。更换服务、地区、渠道或套餐会隔离之前的材料。</p>
+      <p class="note">以下信息仅用于本轮，可留空。更换服务、地区、渠道或套餐会隔离之前的材料。</p>
       <div class="pair">
         <label>服务<input name="service" maxlength="48" placeholder="例如 Spotify"></label>
         <label>地区<input name="region" maxlength="48" placeholder="例如 香港"></label>
         <label>购买渠道<input name="channel" maxlength="48" placeholder="例如 官网"></label>
         <label>套餐<input name="plan" maxlength="48" placeholder="例如 Premium"></label>
       </div>
-      <label class="tick" id="auto-option"><input name="auto" type="checkbox" checked>粘贴公开链接或明确要求查找时自动联网</label>
-      <p class="note" id="auto-help">发送前可检查联网范围，也可以在预览中选择「仅分析所选材料」。</p>
+      <label class="tick" id="auto-option"><input name="auto" type="checkbox" checked>由模型判断是否需要联网</label>
+      <p class="note" id="auto-help">开启后，模型会先请你确认搜索词或要访问的网站。也可以在预览中选择「仅分析所选材料」。</p>
       <label class="tick" id="manual-option"><input name="web" type="checkbox">手动指定本轮查询范围</label>
       <div id="web-options" hidden>
         <label>公开主题<input name="topics" placeholder="取消，试用，歌单"></label>

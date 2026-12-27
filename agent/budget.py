@@ -9,6 +9,7 @@ import time
 
 
 MAX_CALLS = 6
+WEB_LIMITS = {"search": 2, "read": 4, "http": 12}
 MAX_SECONDS = 240
 MAX_TOKENS = 120_000
 MAX_OUTPUT = 16_000
@@ -62,6 +63,12 @@ class Budget:
     def investigation_remaining(self):
         """Time for a tool or approval, after the current model call has settled."""
         return self.assess("approval")["timeout"]
+
+    def tool_rounds(self):
+        """Call-count ceilings. Time and token limits are evaluated before each request."""
+        remaining = MAX_CALLS - self.calls
+        return {"max_tool_rounds": max(0, remaining - 2),  # draft and review
+                "rounds_with_revision": max(0, remaining - 4)}  # also repair and recheck
 
     def _plan(self, stage, messages, tools, *, review_messages=None):
         # A browser decision costs time but no model call. A local repair has

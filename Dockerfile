@@ -13,7 +13,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 PYTHONUNBUFFERED=1 TRIAL_CONTAINER=1 \
 COPY requirements-public.txt ./
 RUN pip install --no-cache-dir --only-binary=:all: -r requirements-public.txt
 COPY --from=assets /pdfjs-dist /app/node_modules/pdfjs-dist
-COPY app.py analysis_jobs.py conversations.py materials.py model_api.py model_manager.py model_profiles.py previews.py trial_server.py web_scope.py web_tools.py ./
+COPY app.py analysis_jobs.py conversations.py materials.py model_api.py model_manager.py model_profiles.py previews.py trial_server.py web_tools.py ./
 COPY agent/*.py ./agent/
 COPY agent/v3/*.py ./agent/v3/
 COPY providers/*.py ./providers/

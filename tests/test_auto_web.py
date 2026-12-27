@@ -1,6 +1,8 @@
-"""Public query planning, scoped transport and reviewed answers. No external traffic."""
+"""Offline tests of model-directed research and explicit, single-use approvals."""
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
+import time
 import unittest
 from unittest.mock import patch
 
@@ -10,12 +12,13 @@ from agent.permissions import Access, Denied
 from providers.deepseek import DeepSeek, create_connection
 from storage.local import _scope
 from storage.v3 import V3Service
-from tests.test_v3_runtime import Wire, YES, packet, tool
-from tests.test_v3_service import ident, send
+from tests.test_v3_runtime import Wire, YES, packet, tool, response
+from tests.test_v3_service import ident
 from web_tools import SEARCH_URL, fetch_public_url, page_content, MAX_PAGE_CHARS, WebToolError
 
 
 REQUEST = "帮我查一下 B 站大会员的取消和退款条件"
+NATURAL = "帮我看看网易云音乐有有哪些会员，订阅一个月和一年都要多少钱，哪个更划算"
 PAGE = "https://help.example.org/vip"
 TERMS = "https://help.example.org/terms"
 OTHER = "https://other.example.org/refund"
@@ -25,145 +28,20 @@ def plan(text, scope=None, **opts):
     return prepare_scope({"auto_web": True}, _scope(scope or {}), text, **opts)
 
 
-class Planning(unittest.TestCase):
-    def test_explicit_targets_only_and_public_fields(self):
-        scope = plan(REQUEST + "。我的订单编号是123456，备注是私密信息。")
-        self.assertTrue(scope["auto"])
-        self.assertEqual(scope["service"], "B 站大会员")
-        self.assertCountEqual(scope["topics"], ["取消", "退款"])
-        self.assertNotIn("私密", str(scope))
-        self.assertNotIn("123456", str(scope))
-        for message, service, channel, region in (
-            ("帮我查示例音乐在 App Store 怎么取消。我的账号备注是保密的。", "示例音乐", "App Store", ""),
-            ("请帮我联网查询 ChatGPT Plus 的订阅价格", "ChatGPT Plus", "", ""),
-            ("please search for Spotify subscription pricing", "Spotify", "", ""),
-            ("look up the refund policy for Example Music", "Example Music", "", ""),
-            ("请联网查怎么取消 B站大会员", "B站大会员", "", ""),
-            ("帮我查美国区 Netflix 的取消条件", "Netflix", "", "美国"),
-        ):
-            with self.subTest(message=message):
-                proposal = plan(message)
-                self.assertEqual((proposal["service"], proposal["channel"], proposal["region"]),
-                                 (service, channel, region))
-
-    def test_search_requests_isolate_service_from_billing_questions(self):
-        for message, service, topics in (
-            ("请联网帮我查一下 B 站大会员可以退款吗？", "B 站大会员", ["退款"]),
-            ("B站大会员怎么取消自动续费？请帮我查一下。", "B站大会员", ["取消", "自动续费"]),
-            ("帮我查一下 ChatGPT Plus 的付款周期、订阅价格和取消政策", "ChatGPT Plus", ["计费", "价格", "取消"]),
-            ("帮我查 ChatGPT Plus 每个月多少钱？", "ChatGPT Plus", ["价格"]),
-            ("能不能联网查一下开通“ChatGPT Plus”需要多少钱？", "ChatGPT Plus", ["价格"]),
-            ("现在 ChatGPT Plus 多少钱，帮我查一下。", "ChatGPT Plus", ["价格"]),
-            ("我想知道 ChatGPT Plus 月费，请帮我查一下。", "ChatGPT Plus", ["价格"]),
-            ("ChatGPT Plus官网订阅每月价格是多少？请联网搜索。", "ChatGPT Plus", ["价格"]),
-            ("Can you search the web for Example Music monthly pricing?", "Example Music", ["价格"]),
-            ("Please look up the price of Example Music.", "Example Music", ["价格"]),
-            ("How much does Example Music cost? Please check online.", "Example Music", ["价格"]),
-            ("How much is Example Music per month? Please look it up.", "Example Music", ["价格"]),
-        ):
-            with self.subTest(message=message):
-                proposal = plan(message)
-                self.assertTrue(proposal["web"])
-                self.assertEqual(proposal["service"], service)
-                self.assertCountEqual(proposal["topics"], topics)
-
-    def test_region_and_channel_are_separate_from_model_or_plan_name(self):
-        for message, channel in (
-            ("查一下 ChatGPT Plus 美国官网每个月多少钱？", "官网"),
-            ("Can you look up the monthly price of ChatGPT Plus in the US?", ""),
-            ("Search online for the annual price of ChatGPT Plus in the United States.", ""),
-            ("Please look up the US price of ChatGPT Plus on the official website.", "官网"),
-        ):
-            with self.subTest(message=message):
-                proposal = plan(message)
-                self.assertTrue(proposal["web"])
-                self.assertEqual((proposal["service"], proposal["region"], proposal["channel"]),
-                                 ("ChatGPT Plus", "美国", channel))
-                self.assertEqual(proposal["topics"], ["价格"])
-
-    def test_trailing_instruction_requires_a_single_public_question_and_no_opt_out(self):
-        for message in (
-            "ChatGPT Plus 多少钱？", "请帮我算一下总价，帮我查一下。",
-            "示例：B站大会员怎么退款？请联网搜索。",
-            "订单123456怎么退款？请联网搜索。",
-            "我朋友小林想了解 B 站大会员的价格，帮我查一下。",
-            "ChatGPT Plus 多少钱？请联网搜索。\n不要联网。",
-            "ChatGPT Plus 多少钱？\n请联网搜索。",
-            "What is the price of my plan? Please search online.",
-            "What does Music cost? Please check online.\nDo not look up anything.",
-        ):
-            with self.subTest(message=message):
-                self.assertFalse(plan(message)["web"])
-
-    def test_url_first_and_short_question_only_narrows_public_topics(self):
-        for question, topics in (
-            ("请看这个页面，说明 Plus 每月多少钱，API 费用是否包含在内，能不能一次买一年？", ["价格"]),
-            ("每月多少钱", ["价格"]),
-            ("How much does Example Plus cost on the US App Store?", ["价格"]),
-            ("请问该会员如何取消，是否可以退款？", ["退款", "取消"]),
-        ):
-            with self.subTest(question=question):
-                proposal = plan(PAGE + "\n" + question)
-                self.assertEqual(proposal["service"], "help.example.org")
-                self.assertEqual((proposal["region"], proposal["channel"]), ("", ""))
-                self.assertCountEqual(proposal["topics"], topics)
-                self.assertEqual(proposal["seed_links"], [PAGE])
-        for other in ("这是一个网页？", "条款价格为 10 元", "第一段\n请问如何退款？", "我的订单123456价格是多少？",
-                      "材料" * 100 + "如何退款？", "查一下这个链接 " + OTHER):
-            with self.subTest(other=other):
-                self.assertEqual(plan(PAGE + "\n" + other)["topics"], plan(PAGE)["topics"])
-        self.assertFalse(plan(PAGE + "\n只看已有材料，不联网查价格。")["web"])
-
-    def test_opt_out_always_wins_and_manual_domains_do_not_expand(self):
-        manual = {"web": True, "service": "示例服务", "domains": ["help.example.org"]}
-        for text in ("不要联网", "请勿联网", "不用去网上查", "不需要上网", "不要再去搜索", "仅根据提供的材料", "只看附件",
-                     "全部依据我贴的内容", "不要浏览", "不能联网", "不可以联网", "don't browse", "do not search",
-                     "please don't look it up", "no searching"):
-            for scope in (None, manual):
-                with self.subTest(text=text):
-                    self.assertFalse(plan(REQUEST + "，" + text + "\n" + PAGE, scope)["web"])
-        self.assertFalse(plan(REQUEST, demo=True)["web"])
-        self.assertFalse(plan(REQUEST, allow_web=False)["web"])
-        self.assertFalse(prepare_scope({"auto_web": False}, _scope({}), PAGE)["web"])
-        self.assertFalse(prepare_scope({}, _scope({"auto": True, "seed_links": [PAGE]}), PAGE)["web"])
-        limited = plan(PAGE + "\n" + OTHER, manual)
-        self.assertNotIn("auto", limited)
-        self.assertEqual(limited["seed_links"], [PAGE])
-        self.assertEqual(limited["domains"], manual["domains"])
-
-    def test_private_or_unrelated_content_is_not_a_search_request(self):
-        for text in ("本月花了10元，帮我算一下", "帮我查看附件里的订阅条款", "查账单里的费用", "下面是示例：帮我查 B站大会员的取消条件",
-                     "帮我查订单123456的退款条件", "帮我查账号private-account-note的退款条件",
-                     "帮我查这个会员的退款条件", "可以帮我联网查一下吗？", "帮我查 alice@example.org 的订阅政策",
-                     "https://localhost/private", "http://127.0.0.1", "https://help.example.org/profile/123",
-                     "https://alice:pass@example.org/", "https://help.example.org/orders/1"):
-            with self.subTest(text=text):
-                self.assertFalse(plan(text)["web"])
-
-    def test_large_help_page_keeps_a_separate_limit_for_visible_text(self):
-        body = b"<script>" + b"x" * 1_666_827 + b"</script><main>" + b"help " * 3000 + b"</main>"
-        with patch("web_tools._request", return_value=(200, {"content-type": "text/html"}, body)):
-            fetched = fetch_public_url(PAGE)
-            page = page_content(*fetched)
-        self.assertEqual(len(page["text"]), MAX_PAGE_CHARS)
-        self.assertIn("help", page["text"])
-        self.assertNotIn("xx", page["text"])
-        with patch("web_tools._request", return_value=(200, {}, b"x" * 2_000_001)):
-            with self.assertRaises(WebToolError):
-                fetch_public_url(PAGE)
-
-    def test_redacted_urls_and_no_reuse_of_private_or_stale_fields(self):
-        full = PAGE + "?plan=pro&tracking=secret#etc"
-        scope = plan("查一下这个链接 " + full + "\n" + full)
-        self.assertEqual(scope["seed_links"], [PAGE + "?plan=pro"])
-        self.assertEqual(scope["domains"], ["help.example.org"])
-        self.assertEqual(scope["service"], "help.example.org")
-        stale = {"service": "Spotify", "plan": "不外发", "region": "美国", "channel": "App Store"}
-        self.assertEqual(plan(REQUEST, stale), plan(REQUEST))
-        matched = plan("帮我查 spotify 的价格", stale)
-        self.assertEqual(matched["service"], "Spotify")
-        self.assertEqual(matched["region"], "美国")
-        self.assertEqual(matched["plan"], "")
+def send_approved(service, preview, *, decide=lambda request: True):
+    job = service.start({**ident(preview), "preview_id": preview["preview_id"], "consent": True})["job_id"]
+    deadline = time.monotonic() + 4
+    while time.monotonic() < deadline:
+        data = service.jobs.read(job)
+        if data["status"] == "approval":
+            request = data["approval"]
+            service.jobs.decide(job, request["id"], decide(request))
+        elif data["status"] == "complete":
+            return data["result"]
+        elif data["status"] != "running":
+            raise AssertionError(data.get("message"))
+        time.sleep(.003)
+    raise AssertionError("job timeout")
 
 
 class PublicWeb:
@@ -186,78 +64,264 @@ class PublicWeb:
                 "links": self.links if url == PAGE else []}
 
 
-class AutomaticResearch(unittest.TestCase):
+class PreviewBoundaries(unittest.TestCase):
+    def test_no_intent_is_guessed_from_question_language_or_keywords(self):
+        # The preview records a capability choice. No externally granted fields.
+        questions = (NATURAL, REQUEST, "Hi", "ChatGPT Plus 多少钱？", "只按账单算一算",
+                     "What is the annual cost?", "帮我查看附件里的订阅条款",
+                     "请联网查美国区 Example 在 App Store 的付款周期和取消条件。")
+        for text in questions:
+            with self.subTest(text=text):
+                self.assertEqual(plan(text), {**_scope({}), "auto": True, "seed_links": []})
+
+    def test_user_switches_and_restricted_modes_cannot_be_overridden(self):
+        inputs = {"auto_web": True, "auto": True, "seed_links": [PAGE]}
+        forged = _scope(inputs)
+        for kwargs in ({"demo": True}, {"allow_web": False}):
+            self.assertEqual(prepare_scope(inputs, forged, REQUEST + PAGE, **kwargs), _scope({}))
+        for data in ({"auto_web": False}, {}, {"auto_web": 1}):
+            self.assertEqual(prepare_scope(data, forged, REQUEST + PAGE), _scope({}))
+
+    def test_manual_domains_cannot_expand_from_message(self):
+        manual = {"service": "Example", "web": True, "topics": ["价格"], "domains": ["help.example.org"]}
+        limited = plan(PAGE + "\n" + OTHER + " 搜所有服务", manual)
+        self.assertNotIn("auto", limited)
+        self.assertEqual(limited["seed_links"], [PAGE])
+        self.assertEqual(limited["domains"], manual["domains"])
+        self.assertEqual(limited["topics"], ["价格"])
+
+    def test_private_links_and_forged_permissions_are_not_exposed(self):
+        for text in ("https://localhost/private", "http://127.0.0.1",
+                     "https://help.example.org/profile/123", "https://alice:pass@example.org/",
+                     "https://help.example.org/orders/1", "https://www.example.org/checkout",
+                     "https://www.example.org/help?product=sk-testsecret"):
+            with self.subTest(text=text):
+                self.assertEqual(plan(text)["seed_links"], [])
+        with patch("socket.getaddrinfo", side_effect=AssertionError):
+            full = PAGE + "?plan=pro&tracking=secret#etc"
+            scope = plan("查一下这个链接 " + full + "\n" + full,
+                         {"auto": True, "topics": ["不应外发"], "seed_links": [OTHER]})
+            self.assertEqual(scope["seed_links"], [PAGE + "?plan=pro"])
+            self.assertEqual(scope["domains"] + scope["topics"], [])
+            self.assertEqual(scope["service"], "")
+
+    def test_large_help_page_keeps_a_separate_limit_for_visible_text(self):
+        body = b"<script>" + b"x" * 1_666_827 + b"</script><main>" + b"help " * 3000 + b"</main>"
+        with patch("web_tools._request", return_value=(200, {"content-type": "text/html"}, body)):
+            fetched = fetch_public_url(PAGE)
+            page = page_content(*fetched)
+        self.assertEqual(len(page["text"]), MAX_PAGE_CHARS)
+        self.assertIn("help", page["text"])
+        self.assertNotIn("xx", page["text"])
+        with patch("web_tools._request", return_value=(200, {}, b"x" * 2_000_001)):
+            with self.assertRaises(WebToolError):
+                fetch_public_url(PAGE)
+
+
+
+class ModelResearch(unittest.TestCase):
     def setUp(self):
         root = TemporaryDirectory()
         self.addCleanup(root.cleanup)
         self.web = PublicWeb()
-        self.wire = Wire(["可以取消。〔W1_1〕", YES])
+        self.wire = Wire([])
         client = DeepSeek(create_connection("fixture"), transport=self.wire)
         self.service = V3Service(Path(root.name), key="fixture",
                                  client_factory=lambda *_: client, transport=self.web)
         self.session = self.service.new()
+        self.prompts = []
+
+    def script(self, *steps):
+        self.wire.replies.extend(steps)
+        self.wire.usage.extend([500] * len(steps))
 
     def preview(self, message=REQUEST, **changes):
         return self.service.preview({**ident(self.session), "demo": False, "message": message,
                                      "auto_web": True, **changes})
 
-    def test_no_request_until_send_and_same_evidence_for_isolated_review(self):
-        draft = self.preview(REQUEST + "，我的订单号是987654321")
+    def run_job(self, draft, allow=True):
+        def decide(item):
+            self.prompts.append(item)
+            return allow
+        self.session = send_approved(self.service, draft, decide=decide)
+        return self.session["turns"][-1]["result"]
+
+    def tools(self, index=0):
+        return {v["function"]["name"] for v in self.wire.calls[index]["tools"]}
+
+    def test_natural_question_exact_approval_model_selects_pages_and_review_has_sources(self):
+        self.web.urls = [{"url":PAGE, "label":"促销导航"}, {"url":OTHER, "label":"现行资费"}]
+        self.script(tool("propose_search", service="网易云音乐", keywords="会员种类 月卡 年卡"),
+                    tool("read_webpage", link="L2"), "可以取消。〔W1_1〕", YES)
+        p = self.preview(NATURAL + "。我的订单号是987654321。")
         self.assertEqual(self.web.queries + self.web.pages + self.wire.calls, [])
-        self.session = send(self.service, draft)
-        self.assertEqual(self.web.queries, ["B 站大会员 退款 取消"])
-        self.assertEqual(self.web.pages, [PAGE])
-        first, review = map(packet, self.wire.calls)
-        self.assertEqual(first["documents"], review["documents"])
-        self.assertNotIn("initial_web", review)
-        self.assertEqual(first["initial_web"]["read"][0]["source"], "W1_1")
-        result = self.session["turns"][-1]["result"]
+        self.assertEqual(p["search_recipient"], SEARCH_URL)
+        result = self.run_job(p)
+        self.assertIn("propose_search", self.tools())
+        self.assertNotIn("search_web", self.tools())
+        self.assertNotIn("initial_web", packet(self.wire.calls[0]))
+        self.assertEqual([p["kind"] for p in self.prompts], ["research"])
+        self.assertEqual([p["value"] for p in self.prompts], self.web.queries)
+        self.assertEqual(self.web.queries, ["网易云音乐 会员种类 月卡 年卡"])
+        self.assertEqual(self.web.pages, [OTHER])
+        observation = json.loads(self.wire.calls[1]["messages"][-1]["content"])
+        self.assertEqual(observation["web_remaining"], {"search": 1, "read": 4, "http": 9,
+                                                       "max_tool_rounds": 3, "rounds_with_revision": 1})
+        choices = observation["result"]["candidates"]
+        self.assertEqual(choices[1]["label"], "现行资费")
+        review = packet(self.wire.calls[-1])
+        self.assertNotIn("促销导航", str(review))
+        self.assertEqual(review["web_activity"]["pages_with_text"], 1)
+        self.assertEqual(review["documents"][-1]["url"], OTHER)
+        self.assertNotIn("tool_calls", str(self.wire.calls[-1]["messages"]))
+        self.assertNotIn("会员种类 月卡 年卡", str(review))
         self.assertEqual(result["citations"][0]["kind"], "web")
         self.assertEqual(result["usage"]["web"], {"search": 1, "read": 1, "http": 4})
-        same = self.preview("再帮我查 B站大会员 的价格", scope={"service": "B 站大会员"}, history_selection=[1])
-        self.assertEqual(same["history_selection"], [1])
-        other = self.preview("帮我查 Spotify 的订阅价格", history_selection=[1])
-        self.assertEqual((other["mode"], other["history_selection"]), ("switch", []))
-        self.assertEqual([d["id"] for d in other["documents"]], ["U2"])
 
-    def test_english_search_uses_approved_aliases_and_keeps_original_service(self):
-        self.wire.replies[0] = "Cancellation is possible.〔W1_1〕"
-        turn = send(self.service, self.preview("Can you look up the monthly price of Example Plus in the US?"))
-        self.assertEqual(self.web.queries, ["Example Plus United States price"])
-        self.assertEqual(packet(self.wire.calls[0])["answer_language"], "en")
-        self.assertEqual(turn["turns"][0]["result"]["review"]["decision"], "approve")
+    def test_batch_reads_leave_room_for_correction_and_recheck(self):
+        self.web.urls = [PAGE, OTHER]
+        self.script(tool("propose_search", service="示例服务", keywords="取消 退款"),
+                    tool("read_webpages", links=["L1", "L2"]),
+                    "取消后能退款。〔W1_1〕", '{"decision":"revise","issues":[{"problem":"未证实退款"}]}',
+                    "可以取消，尚无法核实退款。〔W1_1〕〔W1_2〕", YES)
+        result = self.run_job(self.preview("示例服务取消后能退款吗？"))
+        state = json.loads(self.wire.calls[2]["messages"][-1]["content"])["web_remaining"]
+        self.assertEqual((state["rounds_with_revision"], state["read"]), (0, 2))
+        self.assertEqual((result["usage"]["calls"], result["review"]["revision"]), (6, 2))
+        self.assertEqual(result["review"]["decision"], "approve")
+        self.assertEqual(self.web.pages, [PAGE, OTHER])
 
-    def test_pasted_seed_discloses_only_clean_path_and_can_follow_buried_terms(self):
+    def test_batch_checks_each_permission_and_cannot_guess_future_links(self):
+        self.script(tool("read_webpages", links=["L1", "L3"]),
+                    tool("read_webpages", links=["L1", "L2"]), "没有读取页面。", YES)
+        result = self.run_job(self.preview(PAGE + "\n" + OTHER), allow=False)
+        self.assertEqual([r["value"] for r in self.prompts], [PAGE])
+        self.assertEqual(self.web.pages, [])
+        self.assertEqual(result["tool_errors"][0]["code"], "unknown_link")
+        self.assertEqual(result["usage"]["web"]["http"], 0)
+
+    def test_one_bad_page_preserves_the_other_evidence(self):
+        self.web.urls = [PAGE, OTHER]
+        read = self.web.read_public_page
+        def fetch(url, **options):
+            if url == OTHER:
+                raise WebToolError("unavailable", "empty_document")
+            return read(url, **options)
+        self.web.read_public_page = fetch
+        self.script(tool("propose_search", service="示例服务", keywords="取消 退款"),
+                    tool("read_webpages", links=["L2", "L1"]), "可以取消。〔W1_1〕", YES)
+        result = self.run_job(self.preview("示例服务能取消吗？"))
+        pages = json.loads(self.wire.calls[2]["messages"][-1]["content"])["result"]
+        self.assertEqual([p["ok"] for p in pages], [False, True])
+        self.assertEqual(result["usage"]["web"]["read"], 2)
+        self.assertEqual(result["citations"][0]["label"], "W1_1")
+
+    def test_long_investigation_never_releases_a_failed_draft(self):
+        self.script(tool("propose_search", service="示例服务", keywords="取消 退款"),
+                    tool("read_webpage", link="L1"), tool("read_webpage", link="L2"),
+                    "一定可以退款。〔W1_1〕", '{"decision":"revise","issues":[{"problem":"未证实退款"}]}')
+        result = self.run_job(self.preview("示例服务取消后能退款吗？"))
+        self.assertEqual(result["outcome"], "unavailable")
+        self.assertIn("修订和复审", result["answer"])
+        self.assertNotIn("一定可以退款", result["answer"])
+
+    def test_no_forced_research_even_for_explicit_keywords_or_link(self):
+        self.script("只根据材料，现有信息不足。", YES)
+        p = self.preview("请勿联网。以下是示例：帮我查一下价格。\n" + PAGE)
+        result = self.run_job(p)
+        self.assertEqual(self.prompts + self.web.queries + self.web.pages, [])
+        self.assertEqual(result["usage"]["calls"], 2)
+        self.assertTrue(packet(self.wire.calls[0])["provided_links"])
+        self.assertEqual(result["usage"]["web"]["http"], 0)
+
+    def test_pasted_link_needs_domain_consent_then_model_can_follow_terms(self):
         self.web.links[:0] = [{"url": f"{PAGE}/{n}", "label": "其他"} for n in range(35)]
-        self.wire.replies.insert(0, tool("read_webpage", link="L2"))
-        self.wire.usage.append(500)
-        self.wire.replies[1] = "会员期内可取消。〔W1_2〕"
-        draft = self.preview(PAGE + "?token=secret#tracking")
-        self.assertEqual(draft["scope"]["seed_links"], [PAGE])
-        result = send(self.service, draft)["turns"][0]["result"]
+        self.script(tool("read_webpage", link="L1"), tool("read_webpage", link="L26"),
+                    "会员期内可取消。〔W1_2〕", YES)
+        p = self.preview(PAGE + "?token=secret#tracking")
+        self.assertEqual(p["scope"]["seed_links"], [PAGE])
+        result = self.run_job(p)
         self.assertEqual(self.web.queries, [])
+        self.assertEqual([(r["kind"], r["value"]) for r in self.prompts], [("domain", PAGE)])
         self.assertEqual(self.web.pages, [PAGE, TERMS])
-        entry = packet(self.wire.calls[0])["initial_web"]["read"][0]["links"][0]
-        self.assertEqual(entry, {"link": "L2", "url": TERMS, "label": "会员条款"})
+        self.assertEqual(packet(self.wire.calls[0])["provided_links"], [{"link": "L1", "url": PAGE}])
+        data = json.loads(self.wire.calls[1]["messages"][-1]["content"])
+        self.assertEqual(data["result"]["links"][-1], {"link": "L26", "url": TERMS, "label": "会员条款"})
         self.assertEqual(result["citations"][0]["label"], "W1_2")
 
-    def test_model_can_refine_but_cannot_exceed_shared_search_budget(self):
-        self.wire.replies[:0] = [tool("search_web", fields=["topic1"]), tool("search_web", fields=[])]
-        self.wire.usage.extend([500, 500])
-        result = send(self.service, self.preview())["turns"][0]["result"]
-        self.assertEqual(self.web.queries, ["B 站大会员 退款 取消", "B 站大会员 退款"])
-        self.assertEqual(result["usage"]["web"], {"search": 2, "read": 1, "http": 7})
-        self.assertEqual(result["tool_errors"][0]["code"], "budget_exhausted")
+    def test_no_search_or_third_party_if_approval_refused_even_in_parallel_batch(self):
+        self.script(response(("propose_search", {"service":"Example", "keywords":"annual price"}),
+                             ("propose_search", {"service":"Example", "keywords":"monthly price"}),
+                             ("read_webpage", {"link":"L1"})), "没有可核实的依据。", YES)
+        result = self.run_job(self.preview(NATURAL + " " + PAGE), allow=False)
+        self.assertEqual(len(self.prompts), 1)
+        self.assertFalse(self.web.queries or self.web.pages)
+        self.assertEqual(result["usage"]["web"]["http"], 0)
+        self.assertEqual(packet(self.wire.calls[-1])["web_activity"]["denied"], ["approval_refused"])
 
-    def test_region_filter_and_extra_domain_refusal_are_sticky(self):
+    def test_proposal_timeout_or_no_handler_never_grants_authority(self):
+        for decide in (None, lambda _: None):
+            access = Access(plan(NATURAL), lambda: None, decide, Budget(), self.web)
+            for terms in ("会员 年费", "年付订阅"):
+                with self.assertRaises(Denied):
+                    access.propose_search("音乐", terms)
+            self.assertEqual(access.counts["http"], 0)
+            self.assertFalse(access.domains or access.terms or self.web.queries)
+
+    def test_screen_credentials_before_any_prompt_and_reject_arbitrary_urls(self):
+        self.script(response(
+            ("propose_search", {"service":"Example", "keywords":"订单123456"}),
+            ("propose_search", {"service":"Example", "keywords":"sk-" + "fake" * 5}),
+            ("propose_search", {"service":"Example", "keywords":"138 0000 0000"}),
+            ("propose_search", {"service":"Example", "keywords":"alice@example.org"}),
+            ("propose_search", {"service":"Example", "keywords":"价格", "url":OTHER}),
+            ("read_webpage", {"link":OTHER}),
+            ("search_web", {"fields":["service"]})), "无法取得资料。", YES)
+        result = self.run_job(self.preview())
+        self.assertEqual(len(result["tool_errors"]), 7)
+        self.assertFalse(self.prompts or self.web.queries or self.web.pages)
+
+    def test_model_can_refine_but_cannot_exceed_shared_search_budget(self):
+        self.script(response(*[("propose_search", {"service":"Example", "keywords":words})
+                               for words in ("plans", "plans", "yearly price", "third")]),
+                    "Insufficient evidence.", YES)
+        result = self.run_job(self.preview("Is there an annual membership for Example?"))
+        self.assertEqual(self.web.queries, ["Example plans", "Example yearly price"])
+        self.assertEqual([p["value"] for p in self.prompts], self.web.queries)
+        self.assertEqual(result["usage"]["web"], {"search": 2, "read": 0, "http": 6})
+        self.assertEqual([e["code"] for e in result["tool_errors"]], ["repeated_query", "budget_exhausted"])
+        self.assertEqual(packet(self.wire.calls[0])["answer_language"], "en")
+
+    def test_no_tool_authority_when_materials_only(self):
+        self.script(tool("propose_search", service="Example", keywords="subscription"),
+                    "请提供对应条款。", YES)
+        p = self.preview(REQUEST + " " + PAGE, auto_web=False)
+        self.assertEqual(p["search_recipient"], "")
+        result = self.run_job(p)
+        self.assertEqual(result["tool_errors"][0]["code"], "tool_unavailable")
+        self.assertFalse(self.prompts or self.web.queries or self.web.pages)
+        self.assertFalse(self.tools() & {"propose_search", "read_webpage", "read_webpages",
+                                         "search_web", "request_search"})
+
+    def test_manual_domain_allowlist_does_not_enable_open_proposals(self):
+        manual = {"web":True, "service":"Example", "topics":["退款"], "domains":["help.example.org"]}
+        self.script(tool("propose_search", service="Other", keywords="信息"), tool("read_webpage", link="L1"),
+                    "可以取消。〔W1_1〕", YES)
+        self.run_job(self.preview(PAGE + "\n" + OTHER, scope=manual))
+        self.assertEqual(self.web.pages, [PAGE])
+        self.assertFalse(self.prompts or self.web.queries)
+        self.assertIn("search_web", self.tools())
+        self.assertNotIn("propose_search", self.tools())
+
+    def test_region_applicability_is_decided_by_model_and_domain_refusal_is_sticky(self):
         self.web.urls = ["https://example.org/us/refund", PAGE]
         self.web.links = [{"url": OTHER, "label": "详情"}]
         prompts = []
-        access = Access(plan("帮我查香港示例服务的退款条件"), lambda: None, prompts.append,
-                        Budget(), self.web)
+        scope = {"web": True, "auto": True, "service": "示例服务", "region": "香港", "topics": ["退款"]}
+        access = Access(scope, lambda: None, prompts.append, Budget(), self.web)
         candidates = access.search(["topic1"])["candidates"]
-        self.assertEqual([c["url"] for c in candidates], [PAGE])
-        link = access.read("L1")["links"][0]["link"]
+        self.assertEqual([c["url"] for c in candidates], self.web.urls)
+        link = access.read("L2")["links"][0]["link"]
         with self.assertRaises(Denied):
             access.read(link)
         self.web.urls = [OTHER]
@@ -266,28 +330,3 @@ class AutomaticResearch(unittest.TestCase):
             access.read(link)
         self.assertEqual(len(prompts), 1)
         self.assertEqual(self.web.pages, [PAGE])
-
-    def test_offline_follow_up_can_cite_prior_webpage_without_more_traffic(self):
-        self.session = send(self.service, self.preview())
-        self.wire.replies.extend(["可以取消。〔W1_1〕", YES])
-        self.wire.usage.extend([500, 500])
-        old_scope = self.session["turns"][-1]["scope"]
-        draft = self.preview("请勿联网。仅根据上次材料，怎样取消？", history_selection=[1],
-                             scope={k: old_scope[k] for k in ("service", "region", "channel", "plan")})
-        self.assertFalse(draft["scope"]["web"])
-        self.assertEqual([d["id"] for d in draft["documents"] if d["kind"] == "web"], ["W1_1"])
-        answer = send(self.service, draft)["turns"][-1]["result"]
-        self.assertEqual(answer["citations"][0]["label"], "W1_1")
-        self.assertEqual(answer["usage"]["web"], {"search": 0, "read": 0, "http": 0})
-        self.assertEqual(len(self.web.queries), 1)
-        self.assertEqual(self.web.pages, [PAGE])
-        self.assertFalse({"read_webpage", "search_web", "request_search"} &
-                         {t["function"]["name"] for t in self.wire.calls[2]["tools"]})
-
-    def test_narrow_preview_removes_all_network_tools(self):
-        self.assertTrue(self.preview()["scope"]["web"])
-        draft = self.preview(auto_web=False)
-        self.wire.replies[0] = "未提供可供核实的条款。"
-        send(self.service, draft)
-        self.assertEqual(self.web.queries + self.web.pages, [])
-        self.assertNotIn("search_web", [t["function"]["name"] for t in self.wire.calls[0]["tools"]])

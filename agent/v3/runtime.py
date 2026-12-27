@@ -3,7 +3,7 @@ import json
 import re
 from time import monotonic
 
-from agent.budget import Budget, BudgetExceeded
+from agent.budget import Budget, BudgetExceeded, WEB_LIMITS
 from analysis_jobs import Cancelled
 from model_api import ModelError
 from providers.deepseek import CompletionError
@@ -103,8 +103,8 @@ class _Turn:
         if "skill_version" in draft and draft["skill_version"] != skill_version(self.skills):
             raise Cancelled()
         self.tools = Toolbox(self.catalog, draft, self.skills, guard, approve, self.budget, transport)
+        self.tools.access.progress = progress
         self.history = []
-        self.initial_web = {}
         self.revision = 0
         self.phase = "agent"
         self.diagnostics = []
@@ -121,10 +121,18 @@ class _Turn:
         for field in ("same_subscription", "later_observation"):
             if field in draft:
                 packet[field] = draft[field]
-        if self.tools.access.enabled:
-            packet["public_fields"] = self.tools.access.terms
-            if phase == "agent" and self.initial_web:
-                packet["initial_web"] = self.initial_web
+        access = self.tools.access
+        if access.enabled:
+            if phase == "agent":
+                if access.terms:
+                    packet["public_fields"] = access.terms
+                if access.seeds:
+                    packet["provided_links"] = access.seeds
+            else:
+                # A plan, a search result and a successfully read document are
+                # different. The reviewer gets only the ledger and actual sources.
+                packet["web_activity"] = {**access.counts, "pages_with_text": len(self.catalog.web),
+                                          "denied": sorted(set(access.denied.values()))}
         # Keep the actual question after lengthy pages and earlier requests.
         # The layout is a writing target, never a truncation or release limit.
         packet["request"] = draft["message"]
@@ -196,6 +204,10 @@ class _Turn:
                              if k in msg} | {"role": "assistant"})
         for call in msg["tool_calls"]:
             result = self.tools.call(call["function"])
+            if self.tools.access.enabled and call is msg["tool_calls"][-1]:
+                # Report available resources, never prescribe which source to use.
+                result["web_remaining"] = {k: n - self.tools.access.counts[k] for k, n in WEB_LIMITS.items()}
+                result["web_remaining"].update(self.budget.tool_rounds())
             self.history.append({"role": "tool", "tool_call_id": call["id"], "content": _json(result)})
         if self.tools.new_images:
             parts = self.catalog.images(sorted(self.tools.new_images))
@@ -203,7 +215,6 @@ class _Turn:
             self.tools.new_images.clear()
 
     def compose(self):
-        self.initial_web = self.tools.initial_web(self.progress)
         self.history = self.messages("agent")
         definitions = self.tools.definitions()
         while True:
@@ -293,6 +304,8 @@ class _Turn:
         except (_Stop, BudgetExceeded) as exc:
             code = exc.code if isinstance(exc, _Stop) else exc.reason
             reason = exc.text if isinstance(exc, _Stop) else "本轮已到预算或时限，未能完成核验。"
+            if code == "call_limit" and self.phase == "repair":
+                reason = "初稿需要修改，剩余调用次数不足以同时完成修订和复审，未展示未经核实的结论。"
             if code not in self.diagnostics:
                 self.diagnostics.append(code)
             result = {"answer": STAGES[self.phase] + "时未完成。" + reason + "请查看本轮材料后决定是否再试。",

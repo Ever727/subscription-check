@@ -21,10 +21,8 @@ MAX_CANDIDATES = 5
 MAX_LINKS = 60
 # Static ranking guidance only. No message, session data or model-generated
 # query fragments are sent in this field.
-SEARCH_OBJECTIVE = ("优先与查询中的产品、地区和购买渠道一致的官方价格页、帮助中心、订阅服务协议和续费条款。"
-                    "排除过期促销、第三方攻略、登录或结算页面和后台接口。")
-TERMS_LINK = re.compile(r"terms|billing|refund|cancel|renew|subscription|pric(?:e|ing)|agreement|protocol|"
-                        r"退订|取消|续费|退款|服务协议|条款|会员|价格|订阅|说明", re.I)
+SEARCH_OBJECTIVE = ("优先返回能直接回答本次查询的最新公开原始资料，兼顾不同来源。"
+                    "优先匹配产品、地区和购买渠道，排除登录或结算页面和后台接口。")
 MAX_REDIRECTS = 3
 REQUEST_TIMEOUT = 10
 TOTAL_TIMEOUT = 60
@@ -97,6 +95,29 @@ def _target(url):
 def public_url(url):
     """Validate and normalize a single URL. DNS checks happen only on fetch."""
     return _target(url)[0]
+
+
+def submitted_links(message):
+    """Parse URL tokens from this turn only. A candidate is not permission to fetch."""
+    links = []
+    for match in re.finditer(r"""(?:https?://|www\.)[^\s<>"'，。；！？、）】」》]+""", message, re.I):
+        raw = match.group().rstrip(".,;:!?)\\]}")
+        try:
+            url = public_url("https://" + raw if raw.lower().startswith("www.") else raw)
+        except ValueError:
+            continue
+        target = urlsplit(url)
+        if (re.search(r"/(?:orders?|profile|settings|billing/history|account|users?|private|invite|invoices?|receipts?)(?:/|$)"
+                      r"|@|密码|订单|密钥|sk-[\w-]{8}", unquote(target.path), re.I)
+                or re.search(r"账号|订单|身份|密码|邮箱|手机|账户|密钥|验证码|备注|电话|姓名|地址|银行卡|隐私|个人|收货|账单|"
+                             r"password|account|token|order|secret|email|phone|user|api.?key|sk-|[a-z0-9_-]{24,}|\d{6,}",
+                             unquote(target.query), re.I)):
+            continue
+        if url not in links:
+            links.append(url)
+            if len(links) == 3:
+                break
+    return links
 
 
 def _resolve(host, port, timeout):
@@ -326,6 +347,13 @@ def _decode(content_type, body):
         return body.decode("utf-8", errors="replace")
 
 
+def bounded_links(links, limit):
+    """Sample across the document, keeping both ends without ranking by vocabulary."""
+    if len(links) <= limit:
+        return links
+    return [links[i * (len(links) - 1) // (limit - 1)] for i in range(limit)]
+
+
 def _page_links(url, anchors):
     """Keep terms discoverable even when a footer follows a long list of navigation links."""
     seen = {url}
@@ -340,9 +368,7 @@ def _page_links(url, anchors):
         if candidate not in seen:
             seen.add(candidate)
             links.append({"url": candidate, "label": label.strip(), "zone": zone})
-    if len(links) > MAX_LINKS:
-        links.sort(key=lambda r: not TERMS_LINK.search(unquote(r["url"]) + " " + r["label"]))
-    return links[:MAX_LINKS]
+    return bounded_links(links, MAX_LINKS)
 
 
 def page_content(url, content_type, body):
@@ -460,7 +486,7 @@ def read_search_copy(url, *, deadline, before_request):
 
 
 def search_public_web(*, approved_query, deadline=None, before_request=None):
-    """Send one caller-approved search string to Exa and return only candidate URLs.
+    """Send one approved query and retain only candidate URLs and navigation titles.
 
     The caller must obtain approval for this exact string before invoking this
     transport. No conversation, credentials or attachments are accepted.
@@ -473,7 +499,7 @@ def search_public_web(*, approved_query, deadline=None, before_request=None):
     }, deadline, before_request)
     if result.get("isError"):
         raise WebToolError("公开搜索暂不可用或达到服务限额，可直接粘贴官网链接。", "search_error")
-    links = []
+    links, seen = [], set()
     content = result.get("content", [])
     if not isinstance(content, list):
         raise WebToolError("公开搜索服务没有返回可读取的结果。")
@@ -481,13 +507,18 @@ def search_public_web(*, approved_query, deadline=None, before_request=None):
         if not isinstance(part, dict) or part.get("type") != "text" or not isinstance(part.get("text"), str):
             continue
         # Use result URL fields only, not arbitrary links embedded in highlights.
-        for match in re.finditer(r"(?:\A|^Title:[^\r\n]*\r?\n)URL:[ \t]*(https?://[^\s]+)[ \t]*\r?$", part["text"], re.M):
+        lines = part["text"].splitlines()
+        for i, line in enumerate(lines):
+            if not line.startswith("URL:") or (i and not lines[i-1].startswith("Title:")):
+                continue
             try:
-                candidate = public_url(match[1])
+                candidate = public_url(line[4:].strip())
             except WebToolError:
                 continue
-            if candidate not in links:
-                links.append(candidate)
+            if candidate not in seen:
+                seen.add(candidate)
+                title = lines[i-1][6:].strip()[:120] if i else ""
+                links.append({"url": candidate, "label": title})
             if len(links) >= MAX_CANDIDATES:
                 return links
     return links

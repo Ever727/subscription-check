@@ -105,7 +105,7 @@ test("公开试用免登录，托管额度、访客历史、反馈、联网预�
   await page.fill("#message","帮我查一下 B 站大会员的取消和退款条件");
   await page.click("#send");
   await page.locator("#preview[open]").waitFor();
-  assert.match(await page.innerText("#preview"),/发给搜索服务/);
+  assert.match(await page.innerText("#preview"),/每次搜索前都会展示完整搜索词/);
   assert.equal(posted("preview")[0].auto_web,true);
   await page.locator("#preview").getByText("返回修改").click();
   await page.locator("#send:enabled").waitFor();
@@ -129,6 +129,11 @@ test("公开试用免登录，托管额度、访客历史、反馈、联网预�
   assert.equal(posted("start").length,1);
   assert.match(await page.innerText("#cloud-quota"),/剩余 0 轮/);
   assert.doesNotMatch(page.url(),/chat=/);
+  assert.ok(await page.isHidden("#scope-summary"));
+  await page.click("#scope");
+  assert.equal(await page.inputValue("#scope-form [name=service]"),"");
+  assert.equal(await page.inputValue("#scope-form [name=region]"),"");
+  await page.keyboard.press("Escape");
   await page.fill("#message","继续核对");
   assert.ok(await page.isDisabled("#send"));
 

@@ -49,10 +49,10 @@ class Control:
                 self.guard()
                 decision = self.job.pop("decision", None)
                 self.job["status"] = "running"
-                self.jobs.record(self.job, "approval", {
-                    True: "已批准新增范围。", False: "已拒绝新增范围，继续使用原有资料。",
-                    None: "审批已超时，未执行新增请求。",
-                }[decision])
+                messages = ({True: "已同意追加修订和复审。", False: "已停止本轮，未追加调用。"}
+                            if request.get("kind") == "revision" else
+                            {True: "已批准新增范围。", False: "已拒绝新增范围，继续使用原有资料。"})
+                self.jobs.record(self.job, "approval", messages.get(decision, "审批已超时，未执行新增请求。"))
                 return decision
             finally:
                 self.job.pop("approval", None)

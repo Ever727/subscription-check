@@ -459,15 +459,21 @@ function showProgress(jobId,data) {
       if (job === jobId && holder.dataset.pending === req.id) { delete holder.dataset.pending; report(e); }
     }
   };
-  const domain = req.kind === "domain", research = req.kind === "research";
-  const title = domain ? "允许读取这个网站？" : research ? "允许模型搜索这些内容？" : "允许新增这次搜索？";
   const buttons = el("div","","actions");
-  buttons.append(action("拒绝并继续",()=>approve(false)),action(domain?"允许该域名":"允许本次查询",()=>approve(true),"solid"));
-  holder.replaceChildren(el("h3",title),el("p",req.reason),el("p",req.value,"copy"),
-    el("small",domain ? "本轮可继续读取此域名的公开页面，相关正文交给 " + jobModel + " 核对。" :
-      "将以上搜索词发送给 " + jobSearch));
-  if (research) holder.append(el("p","允许后可读取搜索结果中的网站，相关正文交给 " + jobModel +
-    " 核对。若页面无法直接读取，可向 Exa 获取该结果页的正文副本。其他域名需另行确认。","note"));
+  if (req.kind === "revision") {
+    buttons.append(action("停止本轮",()=>approve(false)),action("允许修订和复审",()=>approve(true),"solid"));
+    holder.replaceChildren(el("h3","允许追加模型请求？"),el("p",req.reason),el("p",req.value,"copy"),
+      el("small","仅用本轮已选模型 " + jobModel + " 修订和复审，不再联网。追加请求可能产生额外费用。"));
+  } else {
+    const domain = req.kind === "domain", research = req.kind === "research";
+    const title = domain ? "允许读取这个网站？" : research ? "允许模型搜索这些内容？" : "允许新增这次搜索？";
+    buttons.append(action("拒绝并继续",()=>approve(false)),action(domain?"允许该域名":"允许本次查询",()=>approve(true),"solid"));
+    holder.replaceChildren(el("h3",title),el("p",req.reason),el("p",req.value,"copy"),
+      el("small",domain ? "本轮可继续读取此域名的公开页面，相关正文交给 " + jobModel + " 核对。" :
+        "将以上搜索词发送给 " + jobSearch));
+    if (research) holder.append(el("p","允许后可读取搜索结果中的网站，相关正文交给 " + jobModel +
+      " 核对。若页面无法直接读取，可向 Exa 获取该结果页的正文副本。其他域名需另行确认。","note"));
+  }
   holder.append(buttons);
   $("feed").scrollTop = $("feed").scrollHeight;
 }

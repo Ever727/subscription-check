@@ -3,7 +3,7 @@ import json
 import re
 from time import monotonic
 
-from agent.budget import Budget, BudgetExceeded, WEB_LIMITS
+from agent.budget import Budget, BudgetExceeded, REVISION_CALLS, WEB_LIMITS
 from analysis_jobs import Cancelled
 from model_api import ModelError
 from providers.deepseek import CompletionError
@@ -295,8 +295,30 @@ class _Turn:
             # revision call. The final packet is priced again with the new text.
             reserve = self.messages("recheck", candidate=review_text, citation_issues=[],
                                     **fields, **context)
+            access = self.tools.access
+            if (access.planning and callable(access.approve) and not access.denied
+                    and (access.counts["search"] or access.counts["read"])
+                    and self.draft.get("budget", {}).get("revision_extension") == REVISION_CALLS):
+                self.budget.request_revision(msg, reserve, self.confirm_revision)
             bound = render(self.request("repair", msg, reserve=reserve)["content"])
             context["change"] = _changed_lines(review_text, bound.review_text())
+
+    def confirm_revision(self, missing):
+        self.phase = "repair"
+        self.guard()
+        try:
+            decision = self.tools.access.approve({
+                "kind": "revision",
+                "reason": "初稿尚未通过独立核验，剩余请求次数不够完成修订和复审。",
+                "value": f"本轮已调用 {self.budget.calls} 次。需在原上限外追加 {missing} 次，"
+                         f"本轮合计最多 {self.budget.calls + REVISION_CALLS} 次。"})
+        except TimeoutError:
+            decision = None
+        self.guard()
+        if decision is not True:
+            raise _Stop("revision_timeout" if decision is None else "revision_declined",
+                        "未获追加授权，已停止调用，未展示待修订的初稿。")
+        return True
 
     def execute(self):
         try:

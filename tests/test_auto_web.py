@@ -142,7 +142,7 @@ class ModelResearch(unittest.TestCase):
     def run_job(self, draft, allow=True):
         def decide(item):
             self.prompts.append(item)
-            return allow
+            return allow(item) if callable(allow) else allow
         self.session = send_approved(self.service, draft, decide=decide)
         return self.session["turns"][-1]["result"]
 
@@ -220,10 +220,30 @@ class ModelResearch(unittest.TestCase):
         self.script(tool("propose_search", service="示例服务", keywords="取消 退款"),
                     tool("read_webpage", link="L1"), tool("read_webpage", link="L2"),
                     "一定可以退款。〔W1_1〕", '{"decision":"revise","issues":[{"problem":"未证实退款"}]}')
-        result = self.run_job(self.preview("示例服务取消后能退款吗？"))
+        result = self.run_job(self.preview("示例服务取消后能退款吗？"), allow=lambda p: p["kind"] != "revision")
         self.assertEqual(result["outcome"], "unavailable")
-        self.assertIn("修订和复审", result["answer"])
+        self.assertEqual(result["usage"]["calls"], 5)
+        self.assertEqual([p["kind"] for p in self.prompts], ["research", "revision"])
+        self.assertIn("追加 1 次", self.prompts[-1]["value"])
+        self.assertIn("revision_declined", result["diagnostics"])
         self.assertNotIn("一定可以退款", result["answer"])
+
+    def test_deep_investigation_requires_separate_approval_for_two_extra_calls(self):
+        self.script(tool("propose_search", service="示例服务", keywords="取消"),
+                    tool("read_webpage", link="L1"),
+                    tool("propose_search", service="示例服务", keywords="退款"),
+                    tool("read_webpage", link="L2"),
+                    "一定可以退款。〔W1_1〕", '{"decision":"revise","issues":[{"problem":"未证实退款"}]}',
+                    "可以取消，尚无法核实退款。〔W1_1〕", YES)
+        p = self.preview("示例服务取消后能退款吗？")
+        self.assertEqual((p["budget"]["calls"], p["budget"]["revision_extension"]), (6, 2))
+        result = self.run_job(p)
+        self.assertEqual([p["kind"] for p in self.prompts], ["research", "research", "revision"])
+        self.assertIn("追加 2 次", self.prompts[-1]["value"])
+        self.assertEqual(result["usage"]["calls"], 8)
+        self.assertEqual(result["review"]["decision"], "approve")
+        self.assertEqual([packet(b)["phase"] for b in self.wire.calls[6:]], ["repair", "recheck"])
+        self.assertFalse(any(b.get("tools") for b in self.wire.calls[6:]))
 
     def test_no_forced_research_even_for_explicit_keywords_or_link(self):
         self.script("只根据材料，现有信息不足。", YES)

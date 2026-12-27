@@ -229,9 +229,11 @@ export function previewDialog(p, saved, signal) {
       : "临时会话，空闲 60 分钟清除，累计材料上限 50 MiB。")));
   const b = p.budget;
   body.append(h(p.demo ? "模拟用量 · 不产生费用" : "用量限制 · 可能产生服务商费用"),
-    note("本轮最多 " + b.calls + " 次模型请求，每次输出最多 " + b.output_tokens +
+    note((b.revision_extension > 0 ? "本轮默认最多 " : "本轮最多 ") + b.calls + " 次模型请求，每次输出最多 " + b.output_tokens +
     " tokens、超时 " + b.request_seconds + " 秒。累计用量达到 " + b.total_tokens +
     " tokens 或用量缺失即停止后续请求。本轮限时 " + b.seconds + " 秒，不自动重试。"));
+  if (b.revision_extension > 0) body.append(note("只有需要修订且剩余次数不足时，才会另行询问是否追加最多 " +
+    b.revision_extension + " 次模型请求，仅用于修订和复审。未经你同意不会追加。"));
   if (web) body.append(note("最多搜索 " + b.searches + " 次、读取 " + b.pages + " 个页面，网络请求共 " + b.http_requests + " 次。"));
   const label = el("label","","tick"), consent = el("input");
   consent.type = "checkbox";

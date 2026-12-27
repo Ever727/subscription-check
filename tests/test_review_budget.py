@@ -51,6 +51,23 @@ class BudgetPaths(unittest.TestCase):
                              "call_limit")
         self.assertEqual(self.spend("review")["max_tokens"], 16000)
 
+    def test_extension_requires_one_affirmative_decision_and_preserves_time_limit(self):
+        for _ in range(4):
+            self.spend("agent")
+        self.spend("review")
+        ask = Mock(return_value=None)
+        self.budget.request_revision(PROMPT, PACKET, ask)
+        self.budget.request_revision(PROMPT, PACKET, ask)
+        ask.assert_called_once_with(1)
+        self.assertFalse(self.budget.assess("repair", PROMPT, review_messages=PACKET)["allowed"])
+        self.budget = Budget(clock=lambda: self.now)
+        for _ in range(4):
+            self.spend("agent")
+        self.spend("review")
+        self.now = 156
+        self.budget.request_revision(PROMPT, PACKET, ask)
+        self.assertEqual(ask.call_count, 1)
+
     def test_repair_and_recheck_never_open_tools_or_another_repair(self):
         self.assertEqual(self.budget.assess("repair", PROMPT, review_messages=PACKET)["reason"], "stage_order")
         self.spend("review")

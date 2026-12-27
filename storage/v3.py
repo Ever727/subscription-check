@@ -6,7 +6,7 @@ from uuid import uuid4
 
 from agent.auto_web import prepare_scope, isolate_auto_history
 from model_manager import ModelManager
-from agent.budget import DRAFT_SECONDS, REQUEST_SECONDS
+from agent.budget import DRAFT_SECONDS, REQUEST_SECONDS, REVISION_CALLS
 from agent.v3 import memory
 from agent.v3.demo import DemoClient, STEPS
 from agent.v3.skills import skill_version
@@ -184,6 +184,9 @@ class V3Service(ModelManager, LocalSessions):
                      "fast_review": not demo and bool(config.get("fast_review")),
                      "search_recipient": SEARCH_URL if scope["web"] or scope.get("auto") else "",
                      "skill_version": config["skill_version"], "budget": config["budget"]}
+            if scope.get("auto") and config.get("cloud_model", {}).get("mode") != "hosted":
+                # Only the person supplying the key can opt into extra requests.
+                draft["budget"] = {**draft["budget"], "revision_extension": REVISION_CALLS}
             if (not demo and self.custom_id and not config.get("images") and
                     any(d.get("kind") == "image" for d in draft["documents"])):
                 raise ValueError("当前模型未启用图片输入，请切换模型或取消选中图片。")

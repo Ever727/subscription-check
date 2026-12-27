@@ -303,6 +303,40 @@ test("自然提问由模型申请搜索，在窄屏逐次核对查询词并允�
   ]);
 });
 
+test("修订和复审需单独授权，只展示本轮模型、追加次数和费用提醒",async t=>{
+  let answered=false;
+  const {page,requests}=await newPage(t,(path,data)=>{
+    if(path==="/api/config") return mockConfig;
+    if(path==="/api/preview") {
+      const p=mockPreview(data);
+      p.budget.revision_extension=2;
+      return p;
+    }
+    if(path==="/api/start") return {job_id:"editing"};
+    if(path==="/api/jobs/editing") return answered ?
+      {status:"cancelled",events:[],message:"模拟审批结束"} :
+      {status:"approval",events:[],message:"等待确认",approval:{id:"extra",kind:"revision",
+        reason:"剩余次数不足。",value:"本轮最多追加 2 次请求"}};
+    if(path==="/api/approve") {answered=true;return {ok:true};}
+  });
+  await page.click("#engine");await page.check('[value="live"]');await page.click("#settings-box .solid");
+  await page.fill("#message","核对年费");
+  await page.click("#send");
+  await page.locator("#preview[open]").waitFor();
+  assert.match(await page.innerText("#preview"),/默认最多 6 次模型请求.*另行询问是否追加最多 2 次模型请求.*未经你同意不会追加/s);
+  await approve(page);
+  const pane=page.locator("#approval");
+  await pane.getByText("停止本轮",{exact:true}).waitFor();
+  assert.match(await pane.innerText(),/剩余次数不足.*本轮最多追加 2 次请求.*Fake.*不再联网.*额外费用/s);
+  assert.doesNotMatch(await pane.innerText(),/搜索|search\.invalid|Exa/);
+  assert.equal(answered,false);
+  await pane.getByText("允许修订和复审",{exact:true}).click();
+  await page.locator("#error").waitFor();
+  assert.deepEqual(requests.filter(r=>r.path==="/api/approve").map(r=>r.data),[
+    {job_id:"editing",approval_id:"extra",allow:true}
+  ]);
+});
+
 test("上一条审批的迟到响应不能清空同一任务的新审批",async t=>{
   let second=false, released=false, done=false;
   const {promise,resolve}=Promise.withResolvers();

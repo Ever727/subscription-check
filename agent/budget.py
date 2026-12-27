@@ -9,6 +9,7 @@ import time
 
 
 MAX_CALLS = 6
+REVISION_CALLS = 2  # One repair and its independent recheck, never more investigation.
 WEB_LIMITS = {"search": 2, "read": 4, "http": 12}
 MAX_SECONDS = 240
 MAX_TOKENS = 120_000
@@ -56,6 +57,7 @@ class Budget:
         self._missing = False
         self._pending = False
         self._stages = []
+        self._revision_extension = None
 
     def remaining(self):
         return max(0.0, MAX_SECONDS - (self._clock() - self._started))
@@ -68,9 +70,22 @@ class Budget:
         """Call-count ceilings. Time and token limits are evaluated before each request."""
         remaining = MAX_CALLS - self.calls
         return {"max_tool_rounds": max(0, remaining - 2),  # draft and review
-                "rounds_with_revision": max(0, remaining - 4)}  # also repair and recheck
+                "rounds_with_revision": max(0, remaining - 2 - REVISION_CALLS)}
 
-    def _plan(self, stage, messages, tools, *, review_messages=None):
+    def request_revision(self, messages, review_messages, approve):
+        """Ask once, only for the missing slots, after checking the other limits."""
+        missing = self.calls + REVISION_CALLS - MAX_CALLS
+        if not 0 < missing <= REVISION_CALLS or self._revision_extension is not None:
+            return
+        try:
+            self._plan("repair", messages, [], review_messages=review_messages, extra=missing)
+        except BudgetExceeded:
+            return  # An extension would not solve the time, usage or stage constraint.
+        self._revision_extension = 0
+        if approve(missing) is True:
+            self._revision_extension = missing
+
+    def _plan(self, stage, messages, tools, *, review_messages=None, extra=0):
         # A browser decision costs time but no model call. A local repair has
         # one successor (recheck) and must never reopen investigation.
         calls_needed = {"agent": 3, "approval": 2, "draft": 2, "repair": 2, "review": 1, "recheck": 1}
@@ -80,7 +95,8 @@ class Budget:
             raise BudgetExceeded("上次用量未返回，停止新增请求。", "usage_missing")
         if self.total_tokens >= MAX_TOKENS:
             raise BudgetExceeded("本轮累计用量已达停止阈值。", "token_limit")
-        if self.calls + calls_needed[stage] > MAX_CALLS:
+        allowance = (extra or self._revision_extension or 0) if stage in ("repair", "recheck") else 0
+        if self.calls + calls_needed[stage] > MAX_CALLS + allowance:
             raise BudgetExceeded("本轮没有可用于该步骤的模型请求名额。", "call_limit")
         previous = self._stages[-1]["stage"] if self._stages else None
         if (previous == "recheck" or previous == "repair" and stage != "recheck"

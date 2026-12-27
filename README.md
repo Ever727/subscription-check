@@ -9,7 +9,8 @@
 ## 快速开始
 
 - **本机试用**可双击 `启动订阅有数.command` 或 `启动订阅有数.bat`，Linux 使用 `sh start.sh`。也可运行 `python3 -B launch.py`。[启动与使用说明](docs/quickstart.md)包含模型设置、联网预览与会话管理。
-- **邀请试用**由组织者单独运行 [trial_server.py](docs/invitation-trial.md)。每个邀请码拥有独立的内存历史和额度，试用服务重启后清除。仅支持文字、TXT 和 Markdown，使用指定模型，关闭网页检索和个人模型管理。没有公开部署。
+- **公开试用**可按 [Railway 部署指南](docs/public-trial.md) 单独上线。项目组在服务端设置 `SUBSCRIPTION_TRIAL_API_KEY` 后，访客就能免注册提问，也可切换到自己的模型。支持自动联网、图片与文档、发送预览、追问和自愿反馈。试用记录只在服务器内存中保留，空闲 2 小时或服务重启后清除。
+- **邀请试用**由组织者单独运行 [trial_server.py](docs/invitation-trial.md)。每个邀请码拥有独立的内存历史和额度，试用服务重启后清除。仅支持文字、TXT 和 Markdown，使用指定模型，关闭网页检索和个人模型管理。
 - [中期演示和课程摘要](https://cloud.tsinghua.edu.cn/f/b7b6375b50c6411c9ce8/)记录了较早版本。[项目状态](docs/project-status.md)区分了当前验证和历史评测。
 
 ## 本机演练
@@ -41,7 +42,7 @@ python -B app.py --demo
 
 自定义 Chat Completions 配置中，使用并行科技 DeepSeek V4 且推理强度为「低」时，「复核推理」默认自动关闭复核请求的深度思考，减少长时间等待。主答仍使用所选参数，审查仍核对整稿与证据。可在「生成参数与能力」中选择「跟随主答」。其他服务保持原有请求参数。
 
-### 从材料到回答
+### 本机版从材料到回答
 
 1. **提交材料。** 可粘贴文字，上传 TXT、Markdown、DOCX 或截图。DOCX 提取正文。图片与 PDF 选页在浏览器手动遮盖，再导出为新的 PNG。发送前检查处理后的内容及所有可见个人信息。
 2. **选择范围。** 不同订阅可分开建任务。同一任务需沿用早期条款时，勾选对应历史轮次。更新识别结果请用“记忆与更正”。核对操作后截图时，确认是否属于同一订阅及页面先后。
@@ -63,7 +64,7 @@ pnpm install --frozen-lockfile --ignore-scripts --no-optional
 
 打包时运行 `python3 -B tools/build_trial.py`。程序按清单将运行代码、提示词、本地启动器和 PDF.js 资源写入 `myworkspace/releases/subscription-check-trial.zip`，同时生成校验文件。包内不含邀请服务、个人配置、密钥或历史。
 
-### 会话与历史
+### 本机会话与历史
 
 普通新会话在第一轮分析完成后自动写入 SQLite，此后逐轮保存。空白会话和预览不写入历史。刷新或重启可恢复，默认建议携带同一任务和模型下最近两轮符合条件的材料，预览时可以检查和调整。V3 之前的历史与新记录共用数据库，旧记录保留为只读，可以查看或删除。旧记录不会自动带进新任务。
 
@@ -73,7 +74,7 @@ pnpm install --frozen-lockfile --ignore-scripts --no-optional
 
 ## 本地验证
 
-下面的 Python 命令不调用真实模型。双案例验收脚本默认使用并行科技的适配器。
+下面的 Python 命令不调用真实模型。双案例验收脚本默认使用并行科技的适配器。要一并测试公开版的 Waitress 启动流程，请先在虚拟环境运行 `python -m pip install -r requirements-public.txt`。
 
 ```powershell
 python -B -m unittest discover -s tests
@@ -96,6 +97,7 @@ pnpm run test:browser
 | --- | --- |
 | 设计与验收 | [智能体架构](docs/agent-v3-architecture.md) · [接口、存储与验收矩阵](docs/agent-v3-contracts.md) · [V3.4 评测记录](docs/agent-v3.4-plan.md) |
 | 交互和授权 | [本机 HTTP 服务](app.py) · [界面](web/) · [附件](materials.py) · [预览](previews.py) · [异步作业](analysis_jobs.py) |
+| 公开试用 | [访客隔离](public_trial/server.py) · [模型选择](public_trial/models.py) · [额度与反馈](public_trial/usage.py) · [部署与验收](docs/public-trial.md) |
 | 模型和计算 | [主循环](agent/v3/runtime.py) · [角色规范](skills/v3/) · [算术](agent/v3/arithmetic.py) · [算式展开](agent/v3/calculations.py) |
 | 原件和记忆 | [来源目录](agent/v3/sources.py) · [记忆](agent/v3/memory.py) · [会话](storage/v3.py) · [存储](storage/v3_store.py) |
 | 外部请求 | [模型适配器](providers/) · [预算](agent/budget.py) · [联网授权](agent/permissions.py) · [网页读取](web_tools.py) |

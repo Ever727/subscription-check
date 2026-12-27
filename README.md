@@ -74,6 +74,8 @@ pnpm install --frozen-lockfile --ignore-scripts --no-optional
 
 ## 本地验证
 
+查看[订阅决策评测](docs/decision-evaluation.md)，了解跨期费用、优惠比较、取消退款和授权边界的测试结果、错误样例与复验方法。
+
 下面的 Python 命令不调用真实模型。双案例验收脚本默认使用并行科技的适配器。要一并测试公开版的 Waitress 启动流程，请先在虚拟环境运行 `python -m pip install -r requirements-public.txt`。
 
 ```powershell

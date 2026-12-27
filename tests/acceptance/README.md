@@ -1,5 +1,7 @@
 # 订阅有数受控案例验收
 
+[24 道决策题的实验记录](../../docs/decision-evaluation.md)包含合成题、分组结果、匿名评分、未通过的原答与修订后的单独复验，以及四项授权边界检查。使用 `python3.12 -B -m tests.acceptance.decisions` 可只列题，不外发材料。
+
 ## V3 双案例验收
 
 在仓库根目录运行。`python -B -m tests.acceptance` 与 `python -B -m tests.acceptance.v3` 共用同一入口。验收脚本默认选并行科技，应用默认选 DeepSeek 直连。每组单独建临时会话，第二轮授权回读第一轮。费用组先问八个月费用，再补标准价。截图组先看开启页面，再确认属于同一次操作且第二张图较晚，核对关闭、权益和余款。图片为 [01](../../docs/acceptance/images/01-active.png) 和 [02](../../docs/acceptance/images/02-closed.png) 两张公开模拟页，账号为合成文字。两组均关闭搜索和网页读取。

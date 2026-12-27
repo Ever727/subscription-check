@@ -28,7 +28,11 @@ def main():
         # Chunked requests can cross the limit by one read before Waitress
         # rejects them. Keep even this last read below its disk spill threshold.
         read_size = 8192
-        serve(app, host=host, port=port, threads=6, connection_limit=16, channel_timeout=45,
+        # Railway's proxy keeps multiple connections open for static assets.
+        # Leave room for API calls and reclaim idle sockets independently of
+        # browser session expiry and the number of active model workers.
+        serve(app, host=host, port=port, threads=6, connection_limit=32,
+              channel_timeout=15, cleanup_interval=3,
               max_request_body_size=MAX_REQUEST + 1, max_request_header_size=32768,
               recv_bytes=read_size, inbuf_overflow=MAX_REQUEST + read_size + 1,
               outbuf_overflow=64 * 1024 * 1024,

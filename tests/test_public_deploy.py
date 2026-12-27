@@ -1,4 +1,5 @@
 """Exercise the production WSGI server with a temporary database and fake credentials."""
+from contextlib import ExitStack
 from http.client import HTTPConnection
 from http.cookies import SimpleCookie
 from importlib.util import find_spec
@@ -74,6 +75,18 @@ main()
 
                 self.assertTrue(fetch("/healthz", host="healthcheck.railway.app")["ok"])
                 self.assertFalse(cookies)
+                # Simulate two browsers fetching assets behind a keep-alive
+                # proxy. A new request must still have a free connection.
+                with ExitStack() as stack:
+                    for index in range(19):
+                        peer = HTTPConnection("127.0.0.1", port, timeout=3)
+                        stack.callback(peer.close)
+                        peer.request("GET", "/mark.svg" if index < 18 else "/api/config",
+                                     headers={"Host": DOMAIN})
+                        reply = peer.getresponse()
+                        self.assertEqual(reply.status, 200)
+                        reply.read()
+                        self.assertFalse(reply.will_close)
                 fetch("/api/config", host="elsewhere.example.org", status=403)
                 for asset in ("/", "/app.js", "/public.js", "/mark.svg", "/trial.css"):
                     self.assertTrue(fetch(asset))

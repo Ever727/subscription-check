@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 import unittest
 
 from agent.v3.skills import instructions, load_skills
+from agent.v3.language import reply_language, wrong_language
 from storage.v3 import V3Service
 from tests.acceptance import v3_grading as grading
 from tests import test_v3_runtime as harness
@@ -27,6 +28,32 @@ class FullReview(unittest.TestCase):
         self.calls = [packet(c) for c in case.wire.calls]
         return result
 
+    def test_wrong_language_is_revised_even_if_first_review_approves(self):
+        msg = "Can you confirm the monthly price? Does it include API usage?"
+        material = "每月二十美元，不包含接口用量。"
+        wrong = material + "〔E1〕"
+        fixed = "It costs USD 20 per month. API usage is billed separately.〔E1〕"
+        result = self.run_turn(material, wrong, YES, fixed, YES, msg=msg)
+        self.assertEqual(result["answer"], fixed)
+        self.assertEqual(result["review"]["revision"], 2)
+        self.assertIn("language_mismatch", result["diagnostics"])
+        self.assertTrue(all(p.get("answer_language") == "en" for p in self.calls))
+        self.assertEqual(self.calls[1]["language_issue"], "en")
+        self.assertNotIn("language_issue", self.calls[-1])
+        failed = self.run_turn(material, wrong, YES, wrong, YES, msg=msg)
+        self.assertEqual(failed["outcome"], "unavailable")
+        self.assertNotIn(wrong, failed["answer"])
+
+    def test_language_hint_uses_request_over_material_and_preserves_explicit_choices(self):
+        self.assertEqual(reply_language("How much does this cost?\n会员原价每月二十元。"), "en")
+        self.assertEqual(reply_language("请用英文回答，续费要多少钱？"), "en")
+        self.assertEqual(reply_language("How much is Plus? Please answer in Chinese."), "zh")
+        self.assertEqual(reply_language("https://example.org/price\n请问每月多少钱？"), "zh")
+        for msg in ("https://example.org/price", "Please reply in French.", "翻译下面这段话", "料金はいくらですか？"):
+            self.assertEqual(reply_language(msg), "")
+        self.assertFalse(wrong_language("USD 20〔W1_1〕", "zh"))
+        self.assertFalse(wrong_language("B 站 costs USD 2 per month.〔W1_1〕", "en"))
+
     def test_consequential_fees_and_timing_are_in_the_actual_review_and_recheck(self):
         skills = load_skills()
         for enabled in (True, False):
@@ -41,6 +68,22 @@ class FullReview(unittest.TestCase):
                         self.assertIn(tag, prompt)
                 else:
                     self.assertIn(skills["response_composition"], prompt)
+
+    def test_language_and_price_guidance_reaches_writer_and_reviewer(self):
+        skills = load_skills()
+        for web in (False, True):
+            for phase in ("agent", "draft", "repair", "review", "recheck"):
+                with self.subTest(web=web, phase=phase):
+                    prompt = instructions(skills, phase, web)
+                    self.assertNotIn("用简明中文", prompt)
+                    self.assertIn("本轮提问语言", prompt)
+                    self.assertIn("金额、币种和计费周期", prompt)
+                    self.assertIn("缺价", prompt)
+                    if phase in ("review", "recheck"):
+                        self.assertIn("不能用条款原文或链接代替报价", prompt)
+                    else:
+                        self.assertIn("问价时首句", prompt)
+                        self.assertIn("原文留在引用中", prompt)
 
     def test_condition_and_scope_instructions_reach_every_stage(self):
         skills = load_skills()

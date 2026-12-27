@@ -16,10 +16,6 @@ ALIASES = {"香港": "Hong Kong", "中国香港": "Hong Kong", "美国": "United
            "官网": "official", "付款渠道": "payment provider", "最低期限": "minimum term"}
 
 
-_TERMS = re.compile(r"terms|billing|refund|cancel|renew|subscription|pric(?:e|ing)|agreement|"
-                    r"退订|取消|续费|退款|服务协议|条款|会员|价格|订阅|说明", re.I)
-
-
 class Denied(ValueError):
     """A local explanation and stable diagnostic. Never include raw input."""
     def __init__(self, message, code="scope"):
@@ -52,6 +48,9 @@ class Access:
         self.emit = lambda event, **fields: None
         self.links = {}
         self.seen = set()
+        # Only exact URLs that this search service itself returned are eligible.
+        self.search_urls = set()
+        self.copy_attempted = False
         self.auto = self.enabled and scope.get("auto") is True
         self.seeds = []
         self.filters = {"channel": scope.get("channel"),
@@ -248,10 +247,13 @@ class Access:
         if self.auto:
             # Consent covers only hosts returned by the approved search tool,
             # never a new host from a redirect or an anchor in an article.
+            pasted = {seed["url"] for seed in self.seeds}
             for entry in candidates:
                 host = urlsplit(entry["url"]).hostname
                 if ("domain", host) not in self.denied:
                     self.domains.add(host)
+                    if entry["url"] not in pasted:
+                        self.search_urls.add(entry["url"])
         return {"candidates": candidates, "note": "搜索线索，需读取适用正文。"}
 
     def read(self, link):
@@ -266,10 +268,31 @@ class Access:
         self.seen.add(url)
         if self.controlled:
             self.emit("transport", target=url)
+        hops = []
+
+        def page_request(hop):
+            hops.append(hop)
+            return self._before(hop, search=False)
+
         try:
-            page = self.transport.read_public_page(
-                url, deadline=deadline,
-                before_request=lambda hop: self._before(hop, search=False))
+            try:
+                page = self.transport.read_public_page(url, deadline=deadline, before_request=page_request)
+            except web_tools.WebToolError as error:
+                # No extra recipient for pasted URLs, anchors, manual scopes,
+                # private addresses or redirects. The copy consumes three HTTP
+                # slots (MCP setup + call) under this same logical page read.
+                copy = getattr(self.transport, "read_search_copy", None)
+                if (not self.auto or self.copy_attempted or url not in self.search_urls
+                        or hops != [url] or not callable(copy)
+                        or error.code not in {"connect_failed", "http_412", "empty_document"}
+                        or self.counts["http"] + 3 > 12):
+                    raise
+                self.guard()
+                self._limits(None, 3)
+                self.copy_attempted = True
+                page = copy(url, deadline=deadline, before_request=lambda hop: self._before(hop, search=True))
+                if page.get("url") != url or page.get("retrieval") != "exa":
+                    raise web_tools.WebToolError("公开网页来源无法核对。", "copy_unavailable")
         except OSError as error:
             raise web_tools.WebToolError("网页请求未完成。") from error
         self.guard()
@@ -281,7 +304,7 @@ class Access:
             if reason:
                 raise Denied("此页面的地区或支付渠道不符。", reason)
             # Surface terms buried in footers before filling the link limit with navigation.
-            rows = sorted(rows, key=lambda row: not _TERMS.search(row["url"] + " " + row.get("label", "")))
+            rows = sorted(rows, key=lambda row: not web_tools.TERMS_LINK.search(row["url"] + " " + row.get("label", "")))
         # Number only the links returned in the observation, never a hidden tail.
         page["links"] = self._links((row["url"] for row in rows), limit=25)
         if self.auto:

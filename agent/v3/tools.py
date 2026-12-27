@@ -1,11 +1,13 @@
 """Model tools for an authorized turn. All effects are read-only."""
 import json
+import re
 from urllib.parse import urlsplit
 
 import web_tools
 from agent.permissions import Access, Denied
 from .arithmetic import MAX_LENGTH
 from .calculations import evaluate
+from .language import reply_language
 from .skills import OPTIONAL
 
 
@@ -65,6 +67,18 @@ def _errors(args, spec):
     if args.keys() - spec["properties"].keys():
         invalid.append("unknown_field")
     return invalid
+
+
+def _reading_priority(entry):
+    """Prefer help articles and agreements, without assuming they are official."""
+    parsed = urlsplit(entry["url"])
+    path = parsed.path.lower()
+    if re.search(r"/(?:activity[-/]|promo(?:tion)?/|blog/|opus/|forums?/|community/)", path):
+        return 3
+    if re.search(r"\b(?:help|support|legal|docs)\.", parsed.hostname or "") or re.search(
+            r"/(?:help|support|articles|legal|polic(?:y|ies))/|(?:protocol|agreement|terms)(?:\W|$)", path):
+        return 0
+    return 1 if web_tools.TERMS_LINK.search(path) else 2
 
 
 class Toolbox:
@@ -163,14 +177,16 @@ class Toolbox:
             progress("searching", "正在用已确认的公开字段搜索")
             fields = list(self.access.terms)
             log["searched_fields"] = fields
-            response = self.call({"name": "search_web", "arguments": json.dumps({"fields": fields})})
+            language = "en" if reply_language(self.task["request"]) == "en" else "original"
+            response = self.call({"name": "search_web", "arguments": json.dumps(
+                {"fields": fields, "language": language})})
             candidates = response.get("result", {}).get("candidates", [])
             log["candidates"] = hints(candidates)
             if not candidates:
                 log["search_error"] = response.get("code", "no_candidates")
             # Leave room to drill into linked terms or issue a more focused search.
             attempts = 0
-            for entry in candidates:
+            for entry in sorted(candidates, key=_reading_priority):
                 if entry["url"] in self.access.seen or urlsplit(entry["url"]).hostname not in self.access.domains:
                     continue
                 attempts += 1
@@ -202,7 +218,17 @@ class Toolbox:
             return {"ok": True, "result": data}
         except Denied as error:
             return self._failure(error.code, str(error))
-        except (web_tools.WebToolError, OSError):
+        except web_tools.WebToolError as error:
+            hints = {"http_412": "页面拒绝了直接读取。",
+                     "http_error": "该页面返回 HTTP 错误。",
+                     "connect_failed": "未能连接网页。",
+                     "empty_document": "网页没有可用正文。",
+                     "search_error": "搜索服务不可用或达到限额。",
+                     "copy_unavailable": "未取得与网页匹配的正文。"}
+            if error.code in hints:
+                return self._failure(error.code, hints[error.code] + "请选用其他来源或说明证据缺口。")
+            return self._failure("web_incomplete", "网页请求未完成，请用现有资料。")
+        except OSError:
             return self._failure("web_incomplete", "网页请求未完成，请用现有资料。")
         except ValueError as error:
             code = str(error)

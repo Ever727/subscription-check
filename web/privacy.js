@@ -116,6 +116,7 @@ export function showMaterial(item) {
   const block = el("section", "", "material");
   block.append(el("strong",item.label + (item.page ? " · PDF 第 " + item.page + " 页" : "")));
   if (item.url) block.append(el("small",item.url));
+  if (item.retrieval === "exa") block.append(el("small","来源为 Exa 提供的网页副本，可能与实时页面有差异。"));
   if (item.retrieved_at) block.append(el("small","取得于 " + item.retrieved_at));
   if (item.truncated) block.append(el("small","只读取了部分页面。"));
   if (item.kind === "image" && item.content.startsWith("data:image/png;base64,")) {
@@ -193,6 +194,7 @@ export function previewDialog(p, saved, signal) {
   } else {
     body.append(h("主模型 · "+p.model),note(p.recipient),
       h("审查模型 · "+p.review_model),note(p.review_recipient));
+    if (p.fast_review) body.append(note("独立复核整稿时关闭深度思考，主答仍按已选推理强度运行。"));
   }
   for (const text of p.notices || []) body.append(el("p",text,"gap"));
   body.append(h("本轮材料 · " + MODES[p.mode]));
@@ -210,7 +212,8 @@ export function previewDialog(p, saved, signal) {
     for (const url of p.scope.seed_links || []) body.append(el("p",url,"copy"));
     if (p.scope.auto) {
       body.append(note((p.scope.seed_links?.length ? "先读取以上链接，必要时补充搜索。" : "确认后自动搜索并读取相关页面。") +
-        "本轮可访问所列域名和搜索结果中的网站，网页正文交给 " + p.model + " 核对。其他域名需另行确认。"));
+        "本轮可访问所列域名和搜索结果中的网站，网页正文交给 " + p.model + " 核对。其他域名需另行确认。"),
+        note("若搜索结果页无法直接读取，可向 Exa 请求它返回的同一公开网址的正文副本。不会转交你粘贴的链接路径。"));
     } else {
       body.append(note("可读取这些域名的公开页面，正文交给 " + p.model + " 核对。新域名需另行确认。"));
     }

@@ -19,6 +19,12 @@ MAX_PAGE_CHARS = 10_000
 MAX_HTML_DEPTH = 256
 MAX_CANDIDATES = 5
 MAX_LINKS = 60
+# Static ranking guidance only. No message, session data or model-generated
+# query fragments are sent in this field.
+SEARCH_OBJECTIVE = ("优先与查询中的产品、地区和购买渠道一致的官方价格页、帮助中心、订阅服务协议和续费条款。"
+                    "排除过期促销、第三方攻略、登录或结算页面和后台接口。")
+TERMS_LINK = re.compile(r"terms|billing|refund|cancel|renew|subscription|pric(?:e|ing)|agreement|protocol|"
+                        r"退订|取消|续费|退款|服务协议|条款|会员|价格|订阅|说明", re.I)
 MAX_REDIRECTS = 3
 REQUEST_TIMEOUT = 10
 TOTAL_TIMEOUT = 60
@@ -26,7 +32,7 @@ SEARCH_URL = "https://mcp.exa.ai/mcp"
 PUBLIC_DOMAIN = re.compile(r"(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z][a-z0-9-]{1,62}$")
 PRIVATE_SUFFIXES = (".localhost", ".local", ".internal", ".test", ".invalid", ".onion", ".localdomain", ".home.arpa")
 PUBLIC_QUERY_KEYS = {"plan", "product", "sku", "tier", "locale", "region", "lang"}
-ACCOUNT_ACTION = re.compile(r"/(?:sign-?in|sign-?out|log-?in|log-?out|checkout|account/manage)(?:/|$)", re.I)
+ACCOUNT_ACTION = re.compile(r"/(?:sign-?in|sign-?out|log-?in|log-?out|checkout|account/manage|backend-anon|backend-api)(?:/|$)", re.I)
 DNS_SLOTS = threading.BoundedSemaphore(4)
 # Explicit exclusions also cover older Python ipaddress classifications. Being
 # conservative about special-purpose anycast/translation space is intentional.
@@ -145,7 +151,7 @@ def _request(target, deadline, *, method="GET", body=None, headers=None, allowed
         except (OSError, WebToolError):
             candidate.close()
     if sock is None:
-        raise WebToolError("暂时无法连接公开网页。")
+        raise WebToolError("暂时无法连接公开网页。", "connect_failed")
     connection = None
     watchdog = None
     try:
@@ -179,7 +185,8 @@ def _request(target, deadline, *, method="GET", body=None, headers=None, allowed
         if response.status in (301, 302, 303, 307, 308):
             return response.status, headers, b""
         if response.status not in allowed_statuses:
-            raise WebToolError("网页暂时无法读取（HTTP " + str(response.status) + "）。")
+            code = "http_412" if response.status == 412 else "http_error"
+            raise WebToolError("网页暂时无法读取（HTTP " + str(response.status) + "）。", code)
         if headers.get("content-encoding", "identity").lower() not in ("identity", ""):
             raise WebToolError("网页返回了暂不支持的压缩内容。")
         length = headers.get("content-length", "")
@@ -320,7 +327,7 @@ def _decode(content_type, body):
 
 
 def _page_links(url, anchors):
-    """Return untrusted navigation hints in document order without following them."""
+    """Keep terms discoverable even when a footer follows a long list of navigation links."""
     seen = {url}
     links = []
     for href, label, zone in anchors:
@@ -333,9 +340,9 @@ def _page_links(url, anchors):
         if candidate not in seen:
             seen.add(candidate)
             links.append({"url": candidate, "label": label.strip(), "zone": zone})
-            if len(links) >= MAX_LINKS:
-                break
-    return links
+    if len(links) > MAX_LINKS:
+        links.sort(key=lambda r: not TERMS_LINK.search(unquote(r["url"]) + " " + r["label"]))
+    return links[:MAX_LINKS]
 
 
 def page_content(url, content_type, body):
@@ -411,15 +418,7 @@ def _mcp_call(method, params, identifier, deadline, session="", *, exchange=None
     return ({} if identifier is None else _rpc_result(response_headers.get("content-type", ""), body, identifier)), session_id
 
 
-def search_public_web(*, approved_query, deadline=None, before_request=None):
-    """Send one caller-approved search string to Exa and return only candidate URLs.
-
-    The caller must obtain approval for this exact string before invoking this
-    transport. No conversation, credentials or attachments are accepted.
-    """
-    if (not isinstance(approved_query, str) or not approved_query.strip()
-            or len(approved_query) > 180 or not approved_query.isprintable()):
-        raise WebToolError("公开查询词格式有误。")
+def _exa_tool(name, arguments, deadline, before_request):
     deadline = min(deadline if deadline is not None else float("inf"), time.monotonic() + TOTAL_TIMEOUT)
     def call(*args):
         _remaining(deadline)
@@ -431,12 +430,49 @@ def search_public_web(*, approved_query, deadline=None, before_request=None):
         "clientInfo": {"name": "subscription-check", "version": "0.1"},
     }, 1, deadline)
     call("notifications/initialized", {}, None, deadline, session)
-    result, _ = call("tools/call", {
-        "name": "web_search_exa",
-        "arguments": {"query": approved_query, "numResults": MAX_CANDIDATES},
-    }, 2, deadline, session)
+    result, _ = call("tools/call", {"name": name, "arguments": arguments}, 2, deadline, session)
+    return result
+
+
+def read_search_copy(url, *, deadline, before_request):
+    """Read a single indexed document. The caller must verify search-result provenance."""
+    url = public_url(url)
+    result = _exa_tool("web_fetch_exa", {"urls": [url], "maxCharacters": MAX_PAGE_CHARS},
+                       deadline, before_request)
+    parts = result.get("content")
+    error = WebToolError("搜索服务未提供与该链接匹配的公开正文。", "copy_unavailable")
+    if (result.get("isError") or not isinstance(parts, list) or len(parts) != 1
+            or not isinstance(parts[0], dict) or parts[0].get("type") != "text"
+            or not isinstance(parts[0].get("text"), str)):
+        raise error
+    # web_fetch_exa without a query returns page text. Do not accept search
+    # highlights, a mismatched URL, a multi-page response, or instructions as metadata.
+    raw = parts[0]["text"].replace("\r\n", "\n").strip()
+    header, sep, body = raw.partition("\n\n")
+    match = re.fullmatch(r"# ([^\n]+)\nURL: (https?://\S+)(?:\nPublished: [^\n]+)?", header)
+    if (not sep or not match or match[2] != url or len(body.strip()) < 40
+            or body.lstrip().startswith(("Highlights:", "Summary:")) or "\nURL: http" in body
+            or re.search(r"^(?:Access Denied|Just a moment|Checking your browser|Sorry\b)", match[1], re.I)):
+        raise error
+    return {"url": url, "title": match[1].strip()[:200], "text": body[:MAX_PAGE_CHARS],
+            "retrieval": "exa", "links": [], "truncated": len(body) >= MAX_PAGE_CHARS
+            or bool(re.search(r"(?i)\b(?:truncated|more characters|next offset)\b.{0,120}$", body))}
+
+
+def search_public_web(*, approved_query, deadline=None, before_request=None):
+    """Send one caller-approved search string to Exa and return only candidate URLs.
+
+    The caller must obtain approval for this exact string before invoking this
+    transport. No conversation, credentials or attachments are accepted.
+    """
+    if (not isinstance(approved_query, str) or not approved_query.strip()
+            or len(approved_query) > 180 or not approved_query.isprintable()):
+        raise WebToolError("公开查询词格式有误。")
+    result = _exa_tool("web_search_exa", {
+        "query": approved_query, "numResults": MAX_CANDIDATES, "objective": SEARCH_OBJECTIVE,
+    }, deadline, before_request)
     if result.get("isError"):
-        raise WebToolError("公开搜索暂不可用或达到服务限额，可直接粘贴官网链接。")
+        raise WebToolError("公开搜索暂不可用或达到服务限额，可直接粘贴官网链接。", "search_error")
     links = []
     content = result.get("content", [])
     if not isinstance(content, list):
@@ -445,7 +481,7 @@ def search_public_web(*, approved_query, deadline=None, before_request=None):
         if not isinstance(part, dict) or part.get("type") != "text" or not isinstance(part.get("text"), str):
             continue
         # Use result URL fields only, not arbitrary links embedded in highlights.
-        for match in re.finditer(r"^URL:\s*(https?://[^\s]+)\s*$", part["text"], re.M):
+        for match in re.finditer(r"(?:\A|^Title:[^\r\n]*\r?\n)URL:[ \t]*(https?://[^\s]+)[ \t]*\r?$", part["text"], re.M):
             try:
                 candidate = public_url(match[1])
             except WebToolError:

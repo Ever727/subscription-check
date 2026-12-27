@@ -11,7 +11,7 @@ app.py analysis_jobs.py conversations.py launch.py materials.py model_api.py
 model_manager.py model_profiles.py previews.py web_scope.py web_tools.py
 agent/__init__.py agent/auto_web.py agent/budget.py agent/permissions.py
 agent/v3/__init__.py agent/v3/arithmetic.py agent/v3/calculations.py agent/v3/demo.py
-agent/v3/memory.py agent/v3/notes.py agent/v3/runtime.py agent/v3/skills.py
+agent/v3/language.py agent/v3/memory.py agent/v3/notes.py agent/v3/runtime.py agent/v3/skills.py
 agent/v3/sources.py agent/v3/tools.py
 providers/__init__.py providers/custom.py providers/deepseek.py providers/paratera.py
 storage/__init__.py storage/history.py storage/local.py storage/v3.py storage/v3_store.py

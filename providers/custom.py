@@ -1,6 +1,15 @@
 """Use saved compatible profiles with V3's read-only tools and full review."""
 
 from .deepseek import TurnClient, CompletionError
+from .paratera import BASE_URL as PARATERA_URL
+
+
+def uses_fast_review(profile):
+    # This gateway accepts DeepSeek's native thinking switch. Do not send it
+    # to generic compatible endpoints or override higher effort requested by users.
+    return (profile.protocol == "chat" and profile.base_url == PARATERA_URL
+            and profile.model.casefold().startswith("deepseek-v4")
+            and profile.reasoning == "low" and profile.review_reasoning == "auto")
 
 
 def _review_format(profile):
@@ -45,7 +54,9 @@ class CustomClient(TurnClient):
         if self.profile.protocol == "chat":
             body.update(messages=messages)
             body[self.profile.token_parameter] = limit
-            if self.profile.reasoning:
+            if json_mode and uses_fast_review(self.profile):
+                body["thinking"] = {"type": "disabled"}
+            elif self.profile.reasoning:
                 body["reasoning_effort"] = self.profile.reasoning
             if tools:
                 body.update(tools=tools, tool_choice="auto")

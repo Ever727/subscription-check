@@ -107,6 +107,8 @@ footer .icon { width: 15px; height: 15px; }
 .answer-title img { width: 25px; }
 .badge { font-weight: 500; color: #3c58b5; background: #eff3ff; padding: 2px 7px; border-radius: 6px; font-size: .78rem; }
 .answer { font-size: 1.05rem; line-height: 1.85; white-space: pre-wrap; margin-bottom: 12px; }
+.answer > ul { margin: 0; padding-inline-start: 1.4em; }
+.answer > * + * { margin-block-start: .65em; }
 .meta { display: block; margin: 10px 0 0; }
 details { margin-block: 9px; border: 1px solid var(--line); border-radius: 12px; padding: 10px 14px; }
 summary { cursor: pointer; font-size: .93rem; font-weight: 550; color: #3b4d6e; }

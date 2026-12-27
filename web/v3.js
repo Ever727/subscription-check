@@ -212,6 +212,42 @@ export function locateV3(ref,turn,session) {
   return item;
 }
 
+// Keep the reviewed answer unchanged. Only known references become buttons;
+// HTML and link syntax remain plain text, including inside emphasis.
+function renderAnswer(turn,session) {
+  const answer=el("div","","answer");
+  const refs=new Map((turn.result.citations || []).map(ref=>["〔"+ref.label+"〕",ref]));
+  let block;
+  for (const line of turn.result.answer.split(/\r\n?|\n/u)) {
+    if (!line.trim()) { block=null; continue; }
+    const bullet=line.match(/^\s*[-+*•]\s+(?=\S)/u);
+    const tag=bullet ? "ul" : "p";
+    if (block?.localName!==tag) {
+      block=el(tag);
+      answer.append(block);
+    }
+    const row=bullet ? el("li") : block;
+    if (bullet) block.append(row);
+    else if (row.hasChildNodes()) row.append("\n");
+    const content=bullet ? line.slice(bullet[0].length) : line;
+    for (const [i,part] of content.split(/(\*\*.*?\*\*)/u).entries()) {
+      if (!part) continue;
+      const bold=i%2===1 && part.slice(2,-2).trim();
+      const parent=bold ? el("strong") : row;
+      if (bold) row.append(parent);
+      for (const text of (bold ? part.slice(2,-2) : part).split(/(〔[^〔〕\n]+〕)/u)) {
+        const ref=refs.get(text);
+        if (!ref) { parent.append(text); continue; }
+        const source=locateV3(ref,turn,session);
+        const copy=source?.retrieval==="exa";
+        const b=action(ref.label+(copy?" · 网页副本":""),()=>openSource(source),"cite");
+        b.title="核对第 "+ref.turn+" 轮依据"; parent.append(b);
+      }
+    }
+  }
+  return answer;
+}
+
 const outcomes={answered:"已审查",partial:"已审查 · 部分信息",clarification:"已审查 · 需要补充",unavailable:"本轮未完成"};
 export function renderV3(session,trial=false) {
   const fragment=document.createDocumentFragment();
@@ -229,14 +265,7 @@ export function renderV3(session,trial=false) {
       el("span",approved ? outcomes[r.outcome] || "已审查" : outcomes.unavailable,"badge"));
     article.append(q,heading);
     if (approved) {
-      const answer=el("div","","answer");
-      for (const text of r.answer.split(/(〔[^〔〕\n]+〕)/u)) {
-        const ref=text.startsWith("〔") && r.citations?.find(c=>"〔"+c.label+"〕"===text);
-        if (!ref) { answer.append(text); continue; }
-        const b=action(ref.label,()=>openSource(locateV3(ref,t,session)),"cite");
-        b.title="核对第 "+ref.turn+" 轮依据"; answer.append(b);
-      }
-      article.append(answer);
+      article.append(renderAnswer(t,session));
       if (r.calculations?.length) {
         const math=group((trial ? "试用服务器计算" : "本机计算")+" · "+r.calculations.length+" 个算式");
         for (const item of r.calculations) math.append(el("p",item.expression+" = "+item.value));
@@ -249,7 +278,7 @@ export function renderV3(session,trial=false) {
     const pages=t.sources.filter(s=>s.kind==="web");
     if (pages.length) {
       const links=group("已读取网页 · "+pages.length);
-      for (const page of pages) links.append(action(page.label,()=>openSource(page),"cite"));
+      for (const page of pages) links.append(action(page.label+(page.retrieval==="exa"?" · 网页副本":""),()=>openSource(page),"cite"));
       article.append(links);
     }
     const edits=session.events.filter(e=>e.task_id===t.task_id && e.action==="correct");

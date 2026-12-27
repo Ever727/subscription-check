@@ -214,7 +214,8 @@ class WebToolsTest(unittest.TestCase):
         fetch.assert_not_called()
         self.assertEqual(urls, ["https://example.org/terms"])
         arguments = rpc.call_args.args[1]["arguments"]
-        self.assertEqual(arguments, {"query": "Example 官网", "numResults": web.MAX_CANDIDATES})
+        self.assertEqual(arguments, {"query": "Example 官网", "numResults": web.MAX_CANDIDATES,
+                                     "objective": web.SEARCH_OBJECTIVE})
 
     def test_mcp_sessions_are_bound_to_fixed_endpoint_and_redirects_fail(self):
         body = json.dumps({"id": 1, "result": {}}).encode()

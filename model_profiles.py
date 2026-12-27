@@ -36,6 +36,7 @@ class Profile:
     pdf: bool = True
     # Retained with web_model_id so editing a profile preserves earlier preferences.
     web: bool = False
+    review_reasoning: str = "auto"
 
     @property
     def endpoint(self):
@@ -123,6 +124,7 @@ def read_profile(data, identifier, *, require_model=True):
         auth=auth, key_env=key_env, max_tokens=max_tokens, temperature=temperature,
         reasoning=choice(data, "reasoning", ("", "none", "low", "medium", "high", "xhigh"), ""),
         json_mode=choice(data, "json_mode", ("auto", "schema", "object", "prompt"), "auto"),
+        review_reasoning=choice(data, "review_reasoning", ("auto", "follow"), "auto"),
         token_parameter=choice(data, "token_parameter", ("max_tokens", "max_completion_tokens"), "max_tokens"),
         images=flag(data, "images", native), pdf=flag(data, "pdf", native), web=native and flag(data, "web", False),
     )

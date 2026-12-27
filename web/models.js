@@ -60,6 +60,12 @@ const TEMPLATE = `<dialog id="model-settings" aria-labelledby="model-settings-ti
                   <option value="medium">中</option><option value="high">高</option><option value="xhigh">很高</option>
                 </select>
               </label>
+              <label id="review-effort" hidden>复核推理
+                <select name="review_reasoning">
+                  <option value="auto">自动</option><option value="follow">跟随主答</option>
+                </select>
+                <small>自动模式仅在并行科技 DeepSeek V4 低推理配置下关闭复核的深度思考。</small>
+              </label>
               <label>JSON 输出
                 <select name="json_mode">
                   <option value="auto">按协议自动选择</option><option value="schema">JSON Schema</option>
@@ -89,7 +95,7 @@ const TEMPLATE = `<dialog id="model-settings" aria-labelledby="model-settings-ti
 const DEFAULTS = {
   label: "", protocol: "responses", base_url: "https://api.openai.com/v1", auth: "key", key_env: "",
   model: "", max_tokens: 6000, temperature: "", reasoning: "", json_mode: "auto",
-  token_parameter: "max_tokens", images: true,
+  token_parameter: "max_tokens", images: true, review_reasoning: "auto",
 };
 
 function element(tag, text = "") {
@@ -187,6 +193,7 @@ export function setupModels(config, post, onChange) {
     document.querySelector("#key-env-field").hidden = auth !== "env";
     document.querySelector("#key-hint").hidden = auth !== "key";
     document.querySelector("#token-field").hidden = native;
+    document.querySelector("#review-effort").hidden = native;
   }
 
   function lockControls(locked) {

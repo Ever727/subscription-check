@@ -181,6 +181,7 @@ class V3Service(ModelManager, LocalSessions):
                      "model": model, "recipient": recipient, "profile_id": profile_id,
                      "materials": [{k: v for k, v in item.items() if k != "content"} for item in materials],
                      "review_model": model, "review_recipient": recipient,
+                     "fast_review": not demo and bool(config.get("fast_review")),
                      "search_recipient": SEARCH_URL if scope["web"] else "",
                      "skill_version": config["skill_version"], "budget": config["budget"]}
             if (not demo and self.custom_id and not config.get("images") and

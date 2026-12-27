@@ -17,7 +17,7 @@ DIRECT_IMAGES = 3
 # Local capture timestamps track storage events and stay in the session.
 FIELDS = ("id", "kind", "turn", "version", "label", "mode", "same_subscription",
           "later_observation", "page", "basis", "corrects", "url", "corrected",
-          "region", "offset", "retrieved_at", "observed_at", "truncated")
+          "region", "offset", "retrieved_at", "observed_at", "truncated", "retrieval")
 MARK = re.compile(r"〔([^〔〕\n]*)〕")
 
 
@@ -187,6 +187,8 @@ class Catalog:
                "url": page["url"], "original_url": page["original_url"],
                "truncated": bool(page.get("truncated")), "content": page["text"],
                "retrieved_at": datetime.now(timezone.utc).isoformat()}
+        if page.get("retrieval") == "exa":
+            doc["retrieval"] = "exa"
         self.web.append(doc)
         self.docs[doc["id"]] = doc
         self.seen[doc["id"]] = set(range(1, self.parts(doc)+1))

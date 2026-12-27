@@ -237,6 +237,33 @@ test("V3 图片本机遮盖后加入预览，操作后页面需逐轮选择和�
   assert.equal(log("start").length,1);
 });
 
+test("V3 答复加粗和列表保留可点击引用，HTML 与链接只显示为文字",async t=>{
+  const {page}=await open(t,375);
+  await page.route("**/api/jobs/*",async route=>{
+    const response=await route.fetch();
+    const data=await response.json();
+    if (data.status==="complete") {
+      data.result.turns.at(-1).result.answer=[
+        "**3 × 16 = 48 元〔E1〕**，仅为前三个月。", "标准价待补。", "",
+        "- **已知单价** 每月16元〔E1〕", "* 未知编号〔W7〕", "• 计算 3*16", "",
+        "**<img src=x>** 和 [详情](https://example.invalid/)，保留 **未闭合"
+      ].join("\r\n");
+    }
+    await route.fulfill({json:data});
+  });
+  await first(page);
+  const answer=page.locator("#turns .answer");
+  assert.deepEqual(await answer.locator("strong").allTextContents(),["3 × 16 = 48 元E1","已知单价","<img src=x>"]);
+  assert.match(await answer.locator("p").first().innerText(),/前三个月。\n标准价待补。/);
+  assert.deepEqual(await answer.locator("ul > li").allTextContents(),["已知单价 每月16元E1","未知编号〔W7〕","计算 3*16"]);
+  assert.equal(await answer.locator("a,img").count(),0);
+  assert.match(await answer.innerText(),/\[详情\]\(https:\/\/example.invalid\/\)，保留 \*\*未闭合/);
+  assert.equal(await answer.getByRole("button").count(),2);
+  assert.ok(await page.evaluate(()=>document.body.scrollWidth<=innerWidth));
+  await answer.locator("strong").getByRole("button",{name:"E1"}).click();
+  assert.match(await page.innerText("#detail"),/前3个月每月16元/);
+});
+
 test("V3 旧版摘录仍标识为部分信息，并列出未读材料",async t=>{
   const {page}=await open(t);
   await page.route("**/api/jobs/*",async route=>{
@@ -351,4 +378,24 @@ test("空白标签页在服务清理后仍可预览草稿，确认前不发送",
   assert.equal(log("start").length,0);
   await approve(page,/3 × 16 = 48 元/);
   assert.equal(log("start").length,1);
+});
+
+test("检索服务的正文副本在行内引用和详情中均标明来源",async t=>{
+  const {page}=await open(t);
+  await page.route("**/api/jobs/*",async route=>{
+    const response=await route.fetch();
+    const data=await response.json();
+    if (data.status==="complete") {
+      const turn=data.result.turns.at(-1);
+      turn.sources.push({id:"W1_1",kind:"web",turn:1,version:1,label:"测试服务协议",
+        url:"https://help.example.org/terms",content:"模拟协议正文",retrieval:"exa"});
+      turn.result.answer+="〔W1_1〕";
+      turn.result.citations.push({label:"W1_1",source_id:"W1_1",turn:1,kind:"web",source_version:1});
+    }
+    await route.fulfill({json:data});
+  });
+  await first(page);
+  await page.locator(".answer").getByRole("button",{name:"W1_1 · 网页副本"}).click();
+  assert.match(await page.innerText("#detail"),/Exa 提供的网页副本/);
+  assert.match(await page.innerText("#detail"),/模拟协议正文/);
 });

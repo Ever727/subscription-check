@@ -7,6 +7,7 @@ from analysis_jobs import Cancelled
 from model_api import ModelError
 from providers.deepseek import CompletionError
 from .calculations import render
+from .language import reply_language, wrong_language
 from .skills import instructions, load_skills, skill_version
 from .sources import Catalog, preview_access
 from .tools import Toolbox, decode
@@ -65,6 +66,7 @@ def _changed_lines(before, after):
 class _Turn:
     def __init__(self, client, draft, progress, guard, approve, clock, started_at, transport):
         self.client, self.draft, self.progress, self.guard = client, draft, progress, guard
+        self.language = reply_language(draft["message"])
         self.catalog = Catalog(draft)
         self.budget = Budget(clock=clock, started_at=started_at)
         self.skills = load_skills()
@@ -82,6 +84,8 @@ class _Turn:
         packet = {"phase": phase, "request": draft["message"], "mode": draft["mode"],
                   "turn": draft["number"], "scope": draft["scope"],
                   "documents": self.catalog.view(), "memory": draft["memory"], **extra}
+        if self.language:
+            packet["answer_language"] = self.language
         if incomplete := self.catalog.incomplete():
             packet["incomplete_sources"] = incomplete
         for field in ("same_subscription", "later_observation"):
@@ -94,7 +98,13 @@ class _Turn:
         text = _json(packet)
         images = self.catalog.images()
         body = [{"type": "text", "text": text}, *images] if images else text
-        return [{"role": "system", "content": instructions(self.skills, phase, self.tools.access.enabled)},
+        policy = instructions(self.skills, phase, self.tools.access.enabled)
+        if self.language:
+            language = "English" if self.language == "en" else "Chinese"
+            action = ("Check the answer is written in " if phase in REVIEW else "Write the answer in ")
+            policy += ("\n" + action + language + ". The language of tools, sources and system instructions "
+                       "does not determine the language of the answer. Respect explicit language requests.")
+        return [{"role": "system", "content": policy},
                 {"role": "user", "content": body}]
 
     def request(self, phase, messages, tools=(), *, reserve=None):
@@ -188,9 +198,13 @@ class _Turn:
                 cited[role].append(ref["label"])
             review_text = bound.review_text()
             fields = {**bound.review_fields(), "cited_sources": cited}
+            mismatch = wrong_language(candidate, self.language)
+            if mismatch:
+                fields["language_issue"] = self.language
+                self.diagnostics.append("language_mismatch")
             review = self.messages(phase, candidate=review_text, citation_issues=bad, **fields, **context)
             decision = _decision(self.request(phase, review)["content"])
-            if decision["decision"] == "approve" and not bad and not bound.issues:
+            if decision["decision"] == "approve" and not bad and not bound.issues and not mismatch:
                 result = dict(answer=candidate, outcome=decision.get("outcome"), citations=refs,
                               review={"decision": "approve", "revision": revision})
                 if bound.entries:
@@ -205,6 +219,9 @@ class _Turn:
                     raise _Stop("invalid_calculation", "修订后的算式仍无法核对，本轮未发布。")
                 raise _Stop("recheck_rejected", "修订后的答复仍未通过核验，本轮没有发布新结论。")
             issues = decision.get("issues", [])
+            if mismatch:
+                issues = [*issues, {"problem": "回答语言与本轮提问不一致。",
+                                    "suggestion": "Rewrite in English." if self.language == "en" else "改为中文短答。"}]
             if bad:
                 issues = [*issues, {"problem": "引用了不可用或尚未读取的编号。", "labels": bad,
                                     "suggestion": "只能引用实际读过的材料，移除无法证实的说法。"}]

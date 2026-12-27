@@ -83,6 +83,7 @@ test("custom model selection, search preview and return to built-in", async t=>{
   assert.equal(data.scope.web,true);
   assert.match(await page.innerText("#preview"),/fixture-model/);
   assert.match(await page.innerText("#preview"),/发给搜索服务/);
+  assert.match(await page.innerText("#preview"),/Exa 请求它返回的同一公开网址的正文副本/);
   await page.locator("#preview").getByText("返回修改").click();
   await page.setViewportSize({width:375,height:760});
   assert.ok(await page.locator("#composer").evaluate(e=>e.scrollWidth<=e.clientWidth));

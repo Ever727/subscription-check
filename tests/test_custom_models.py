@@ -52,6 +52,33 @@ class ProfileTests(unittest.TestCase):
         self.assertEqual(V3Service(self.root, provider="paratera").config()["provider"], "paratera")
         self.assertEqual(self.service.config()["custom_id"], "")
 
+    def test_fast_review_only_for_known_low_effort_profile_and_never_bypasses_review(self):
+        profile = {**CHAT, "model":"DeepSeek-V4.1-Flash-1017-EV",
+                   "base_url":"https://llmapi.paratera.com/v1", "reasoning":"low"}
+        s = self.service
+        config = self.action("save", profile)
+        self.assertTrue(config["fast_review"])
+        draft = s.preview({**fixture(s.new()), "demo":False})
+        self.assertTrue(draft["fast_review"])
+        self.assertEqual(draft["review_recipient"], draft["recipient"])
+        with patch("model_api.ModelClient.request", side_effect=[
+                response("前三个月每月16元。〔E1〕"), response({"decision":"approve"})]) as client:
+            saved = send(s, draft)
+        self.assertEqual(saved["turns"][0]["result"]["review"]["decision"], "approve")
+        writer, reviewer = [row.args[1] for row in client.call_args_list]
+        self.assertNotIn("thinking", writer)
+        self.assertEqual(writer["reasoning_effort"], "low")
+        self.assertEqual(reviewer["thinking"], {"type":"disabled"})
+        self.assertEqual(reviewer["response_format"], {"type":"json_object"})
+        self.assertNotIn("reasoning_effort", reviewer)
+        for change in ({"review_reasoning":"follow"}, {"base_url":"https://model.example/v1"},
+                       {"model":"fixture-other"}, {"reasoning":"high"}):
+            cfg = self.action("save", {**profile, **change})
+            self.assertFalse(cfg["fast_review"])
+            data = s.custom_client().payload(PROMPT, [], 1000, True)
+            self.assertNotIn("thinking", data)
+            self.assertEqual(data["reasoning_effort"], change.get("reasoning","low"))
+
     def test_guest_and_demo_do_not_load_or_modify_local_settings(self):
         self.path.write_text("not profiles")
         for options in ({"demo_only": True}, {"allow_models": False}, {"client_factory": Mock()}):

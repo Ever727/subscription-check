@@ -46,10 +46,79 @@ class Planning(unittest.TestCase):
                 self.assertEqual((proposal["service"], proposal["channel"], proposal["region"]),
                                  (service, channel, region))
 
+    def test_search_requests_isolate_service_from_billing_questions(self):
+        for message, service, topics in (
+            ("请联网帮我查一下 B 站大会员可以退款吗？", "B 站大会员", ["退款"]),
+            ("B站大会员怎么取消自动续费？请帮我查一下。", "B站大会员", ["取消", "自动续费"]),
+            ("帮我查一下 ChatGPT Plus 的付款周期、订阅价格和取消政策", "ChatGPT Plus", ["计费", "价格", "取消"]),
+            ("帮我查 ChatGPT Plus 每个月多少钱？", "ChatGPT Plus", ["价格"]),
+            ("能不能联网查一下开通“ChatGPT Plus”需要多少钱？", "ChatGPT Plus", ["价格"]),
+            ("现在 ChatGPT Plus 多少钱，帮我查一下。", "ChatGPT Plus", ["价格"]),
+            ("我想知道 ChatGPT Plus 月费，请帮我查一下。", "ChatGPT Plus", ["价格"]),
+            ("ChatGPT Plus官网订阅每月价格是多少？请联网搜索。", "ChatGPT Plus", ["价格"]),
+            ("Can you search the web for Example Music monthly pricing?", "Example Music", ["价格"]),
+            ("Please look up the price of Example Music.", "Example Music", ["价格"]),
+            ("How much does Example Music cost? Please check online.", "Example Music", ["价格"]),
+            ("How much is Example Music per month? Please look it up.", "Example Music", ["价格"]),
+        ):
+            with self.subTest(message=message):
+                proposal = plan(message)
+                self.assertTrue(proposal["web"])
+                self.assertEqual(proposal["service"], service)
+                self.assertCountEqual(proposal["topics"], topics)
+
+    def test_region_and_channel_are_separate_from_model_or_plan_name(self):
+        for message, channel in (
+            ("查一下 ChatGPT Plus 美国官网每个月多少钱？", "官网"),
+            ("Can you look up the monthly price of ChatGPT Plus in the US?", ""),
+            ("Search online for the annual price of ChatGPT Plus in the United States.", ""),
+            ("Please look up the US price of ChatGPT Plus on the official website.", "官网"),
+        ):
+            with self.subTest(message=message):
+                proposal = plan(message)
+                self.assertTrue(proposal["web"])
+                self.assertEqual((proposal["service"], proposal["region"], proposal["channel"]),
+                                 ("ChatGPT Plus", "美国", channel))
+                self.assertEqual(proposal["topics"], ["价格"])
+
+    def test_trailing_instruction_requires_a_single_public_question_and_no_opt_out(self):
+        for message in (
+            "ChatGPT Plus 多少钱？", "请帮我算一下总价，帮我查一下。",
+            "示例：B站大会员怎么退款？请联网搜索。",
+            "订单123456怎么退款？请联网搜索。",
+            "我朋友小林想了解 B 站大会员的价格，帮我查一下。",
+            "ChatGPT Plus 多少钱？请联网搜索。\n不要联网。",
+            "ChatGPT Plus 多少钱？\n请联网搜索。",
+            "What is the price of my plan? Please search online.",
+            "What does Music cost? Please check online.\nDo not look up anything.",
+        ):
+            with self.subTest(message=message):
+                self.assertFalse(plan(message)["web"])
+
+    def test_url_first_and_short_question_only_narrows_public_topics(self):
+        for question, topics in (
+            ("请看这个页面，说明 Plus 每月多少钱，API 费用是否包含在内，能不能一次买一年？", ["价格"]),
+            ("每月多少钱", ["价格"]),
+            ("How much does Example Plus cost on the US App Store?", ["价格"]),
+            ("请问该会员如何取消，是否可以退款？", ["退款", "取消"]),
+        ):
+            with self.subTest(question=question):
+                proposal = plan(PAGE + "\n" + question)
+                self.assertEqual(proposal["service"], "help.example.org")
+                self.assertEqual((proposal["region"], proposal["channel"]), ("", ""))
+                self.assertCountEqual(proposal["topics"], topics)
+                self.assertEqual(proposal["seed_links"], [PAGE])
+        for other in ("这是一个网页？", "条款价格为 10 元", "第一段\n请问如何退款？", "我的订单123456价格是多少？",
+                      "材料" * 100 + "如何退款？", "查一下这个链接 " + OTHER):
+            with self.subTest(other=other):
+                self.assertEqual(plan(PAGE + "\n" + other)["topics"], plan(PAGE)["topics"])
+        self.assertFalse(plan(PAGE + "\n只看已有材料，不联网查价格。")["web"])
+
     def test_opt_out_always_wins_and_manual_domains_do_not_expand(self):
         manual = {"web": True, "service": "示例服务", "domains": ["help.example.org"]}
         for text in ("不要联网", "请勿联网", "不用去网上查", "不需要上网", "不要再去搜索", "仅根据提供的材料", "只看附件",
-                     "全部依据我贴的内容", "不要浏览", "don't browse", "do not search"):
+                     "全部依据我贴的内容", "不要浏览", "不能联网", "不可以联网", "don't browse", "do not search",
+                     "please don't look it up", "no searching"):
             for scope in (None, manual):
                 with self.subTest(text=text):
                     self.assertFalse(plan(REQUEST + "，" + text + "\n" + PAGE, scope)["web"])
@@ -150,6 +219,13 @@ class AutomaticResearch(unittest.TestCase):
         other = self.preview("帮我查 Spotify 的订阅价格", history_selection=[1])
         self.assertEqual((other["mode"], other["history_selection"]), ("switch", []))
         self.assertEqual([d["id"] for d in other["documents"]], ["U2"])
+
+    def test_english_search_uses_approved_aliases_and_keeps_original_service(self):
+        self.wire.replies[0] = "Cancellation is possible.〔W1_1〕"
+        turn = send(self.service, self.preview("Can you look up the monthly price of Example Plus in the US?"))
+        self.assertEqual(self.web.queries, ["Example Plus United States price"])
+        self.assertEqual(packet(self.wire.calls[0])["answer_language"], "en")
+        self.assertEqual(turn["turns"][0]["result"]["review"]["decision"], "approve")
 
     def test_pasted_seed_discloses_only_clean_path_and_can_follow_buried_terms(self):
         self.web.links[:0] = [{"url": f"{PAGE}/{n}", "label": "其他"} for n in range(35)]

@@ -3,7 +3,7 @@
 from conversations import HistoryError
 from model_api import connect, test_connection
 from model_profiles import ENV_ID, ProfileStore
-from providers.custom import CustomClient
+from providers.custom import CustomClient, uses_fast_review
 
 
 class ModelManager:
@@ -36,7 +36,7 @@ class ModelManager:
                 profile = connection.profile
                 current.update(provider="custom", provider_label=profile.label, model=profile.model,
                                recipient=profile.endpoint, has_key=profile.auth == "none" or bool(connection.key),
-                               images=profile.images)
+                               images=profile.images, fast_review=uses_fast_review(profile))
                 current["budget"]["output_tokens"] = min(current["budget"]["output_tokens"], profile.max_tokens)
             return current
 

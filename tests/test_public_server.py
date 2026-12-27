@@ -1,0 +1,280 @@
+"""End-to-end WSGI requests. Synthetic model replies, no external traffic."""
+from http.cookies import SimpleCookie
+from io import BytesIO
+import json
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from threading import Event
+from time import monotonic, sleep
+import unittest
+from unittest.mock import patch
+
+from agent.v3.demo import DemoClient
+from model_api import PROBE_IMAGE
+from public_trial.server import IDLE, MAX_REQUEST, PublicApp, origin_for
+from tests.test_auto_web import PAGE, REQUEST, PublicWeb
+from tests.test_public_models import HOSTED, PERSONAL, SAVE
+from tests.test_v3_service import fixture, ident, response
+
+DOMAIN = "trial.example.org"
+ORIGIN = "https://" + DOMAIN
+
+
+class Browser:
+    def __init__(self, app):
+        self.app = app
+        self.cookies = SimpleCookie()
+
+    def call(self, path="/api/config", data=None, expected=200, **extra):
+        body = json.dumps(data).encode() if data is not None else b""
+        env = {"REQUEST_METHOD": "GET" if data is None else "POST", "PATH_INFO": path,
+               "HTTP_HOST": DOMAIN, "HTTP_ORIGIN": ORIGIN, "REMOTE_ADDR": "127.0.0.1",
+               "HTTP_COOKIE": "; ".join(c.key + "=" + c.value for c in self.cookies.values()),
+               "CONTENT_TYPE": "application/json", "wsgi.input": BytesIO(body),
+               "CONTENT_LENGTH": str(len(body)), **extra}
+        result = []
+        raw = b"".join(self.app(env, lambda status, headers: result.extend([int(status.split()[0]), headers])))
+        status, self.headers = result
+        if status != expected:
+            raise AssertionError((status, expected, raw[:250]))
+        for name, value in self.headers:
+            if name == "Set-Cookie":
+                self.cookies.load(value)
+        return json.loads(raw)
+
+    def draft(self):
+        return {**fixture(self.call("/api/new", {})), "demo": False}
+
+    def grant(self, data):
+        preview = self.call("/api/preview", data)
+        return {**ident(preview), "preview_id": preview["preview_id"], "consent": True}
+
+    def finish(self, job):
+        deadline = monotonic() + 3
+        while monotonic() < deadline:
+            state = self.call("/api/jobs/" + job["job_id"])
+            if state["status"] == "complete":
+                return state["result"]
+            if state["status"] != "running":
+                raise AssertionError(state)
+            sleep(.01)
+        raise AssertionError("job timeout")
+
+
+class PublicServiceTests(unittest.TestCase):
+    def setUp(self):
+        self.now = 10
+        self.mock = patch("public_trial.models.VisitorModels.client", side_effect=DemoClient)
+        self.client = self.mock.start()
+        self.addCleanup(self.mock.stop)
+
+    def app(self, env=HOSTED, origin=ORIGIN, **more):
+        app = PublicApp({**env, **more}, origin=origin, clock=lambda: self.now)
+        self.addCleanup(app.close)
+        return app
+
+    def test_public_domain_bootstrap_health_and_host_only_session(self):
+        railway = {"RAILWAY_ENVIRONMENT_ID": "test"}
+        self.assertEqual(origin_for({}, 8772), "http://127.0.0.1:8772")
+        self.assertIsNone(origin_for(railway, 8080))
+        self.assertEqual(origin_for({**railway, "RAILWAY_PUBLIC_DOMAIN": DOMAIN}, 8080), ORIGIN)
+        for value in ("http://example.org", ORIGIN + "/x", "https://user@example.org"):
+            with self.assertRaises(ValueError):
+                origin_for({"PUBLIC_ORIGIN": value}, 8080)
+        first = Browser(self.app(origin=None))
+        self.assertTrue(first.call("/healthz", HTTP_HOST="healthcheck.railway.app")["ok"])
+        first.call(expected=403)
+        b = Browser(self.app())
+        b.call("/api/new", {}, 401)
+        b.call(expected=403, HTTP_HOST="elsewhere.example.org")
+        cfg = b.call()
+        self.assertTrue(cfg["public_trial"] and cfg["allow_web"])
+        self.assertNotIn(HOSTED["SUBSCRIPTION_TRIAL_API_KEY"], str(cfg))
+        sid = b.cookies["__Host-sub-sid"]
+        self.assertTrue(sid["httponly"] and sid["secure"] and sid["samesite"] == "Strict")
+        self.assertEqual(sid["max-age"], str(IDLE))
+        self.assertFalse(sid["domain"])
+        for name in ("models", "key", "demo", "reports", "stats"):
+            b.call("/api/" + name, {}, 404)
+        b.call("/api/new", {}, 403, HTTP_ORIGIN="")
+        b.call("/api/new", {}, 403, HTTP_SEC_FETCH_SITE="cross-site")
+        b.call("/api/new", {}, 415, CONTENT_TYPE="text/plain")
+        b.call("/api/preview", {}, 413, CONTENT_LENGTH=str(MAX_REQUEST + 1))
+        b.call("/api/preview", {**b.draft(), "demo": True}, 403)
+
+    def test_private_preview_change_model_and_refund_before_start(self):
+        app = self.app()
+        b = Browser(app)
+        b.call()
+        data = b.draft()
+        grant = b.grant(data)
+        self.assertGreater(app.capacity.used, 0)
+        personal = b.call(SAVE, PERSONAL)
+        self.assertNotIn(PERSONAL["api_key"], str(personal))
+        self.assertEqual(app.capacity.used, 0)
+        b.call("/api/start", grant, 409)
+        b.call("/api/start", {**b.grant(data), "consent": False}, 400)
+        self.assertEqual(app.usage.report()["starts"], 0)
+        self.client.assert_not_called()
+        grant = b.grant(data)
+        job = b.call("/api/start", grant)
+        b.call("/api/start", grant, 409)
+        self.assertEqual(job["quota"], {"hosted_left": 5, "personal_left": 19})
+        session = b.finish(job)
+        b.call("/api/delete", ident(session))
+        self.assertEqual(app.capacity.used, 0)
+        self.assertEqual(app.usage.report()["personal"], 1)
+
+    def test_visitor_isolation_feedback_clear_and_quota_survives_restart(self):
+        tmp = TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = str(Path(tmp.name) / "trial.db")
+        settings = dict(PUBLIC_USAGE_DB=path, PUBLIC_HOSTED_DAILY=1, PUBLIC_IP_DAILY=2)
+        app = self.app(**settings)
+        a, b = Browser(app), Browser(app)
+        a.call()
+        b.call()
+        data = a.draft()
+        sid = data["id"]
+        job = a.call("/api/start", a.grant(data))
+        session = a.finish(job)
+        self.assertIn("48", session["turns"][0]["result"]["answer"])
+        self.assertEqual(b.call("/api/conversations")["conversations"], [])
+        b.call("/api/conversations/" + sid, expected=404)
+        b.call("/api/jobs/" + job["job_id"], expected=404)
+        feedback = {"id": sid, "turn": 1, "solved": True, "comment": "例子清晰"}
+        b.call("/api/cloud/feedback", feedback, 404)
+        a.call("/api/cloud/feedback", feedback)
+        self.assertEqual(app.usage.report()["solved"], 1)
+        a.call("/api/preview", a.draft(), 429)
+        a.call(SAVE, PERSONAL)
+        self.assertFalse(b.call()["cloud_model"]["personal"])
+        a.call("/api/cloud/clear", {})
+        self.assertEqual(len([1 for k, _ in a.headers if k == "Set-Cookie"]), 1)
+        a.call("/api/conversations", expected=401)
+        self.assertEqual(a.call()["quota"]["hosted_left"], 0)
+        self.assertEqual(a.call("/api/conversations")["conversations"], [])
+        self.assertFalse(a.call()["cloud_model"]["personal"])
+        self.assertEqual(app.capacity.used, 0)
+        a.app = self.app(**settings)
+        self.assertEqual(a.call()["quota"]["hosted_left"], 0)
+        self.assertEqual(a.app.usage.report()["feedback"], 1)
+        for secret in (data["message"], sid, "127.0.0.1", PERSONAL["api_key"], HOSTED["SUBSCRIPTION_TRIAL_API_KEY"]):
+            self.assertNotIn(secret.encode(), Path(path).read_bytes())
+
+    def test_sliding_expiry_overrides_desktop_idle_timeout(self):
+        app = self.app(PUBLIC_MAX_VISITORS=1)
+        b = Browser(app)
+        b.call()
+        b.call(SAVE, PERSONAL)
+        data = b.draft()
+        b.grant(data)
+        self.now += 65 * 60
+        app.reap()
+        self.assertEqual(app.capacity.used, 0)
+        b.call("/api/conversations/" + data["id"])
+        self.now += 65 * 60
+        self.assertEqual(b.call()["cloud_model"]["mode"], "personal")
+        Browser(app).call(expected=503)
+        self.now += IDLE
+        b.call("/api/conversations", expected=401)
+        self.assertFalse(app.visitors)
+        self.assertIsNone(b.call()["cloud_model"]["personal"])
+
+    def test_public_search_and_images_are_bound_to_consent(self):
+        b = Browser(self.app())
+        b.call()
+        data = {**b.draft(), "message": REQUEST, "auto_web": True,
+                "attachments": [{"name": "page.png", "data": PROBE_IMAGE}]}
+        p = b.call("/api/preview", data)
+        self.assertTrue(p["scope"]["web"] and p["search_recipient"])
+        self.assertIn("image", [doc["kind"] for doc in p["documents"]])
+        b.call("/api/discard", {"id": data["id"], "preview_id": p["preview_id"]})
+        self.assertEqual(b.app.capacity.used, 0)
+        b.call(SAVE, PERSONAL)
+        b.call("/api/preview", data, 400)
+        b.call("/api/preview", {**data, "attachments": [{"name": "huge.png", "data": "A"*11184816}]}, 413)
+        self.client.assert_not_called()
+        other = Browser(self.app(PUBLIC_WEB="false"))
+        self.assertFalse(other.call()["allow_web"])
+        p = other.call("/api/preview", {**other.draft(), "auto_web": True, "message": REQUEST})
+        self.assertFalse(p["scope"]["web"])
+
+    def test_both_protocols_run_research_and_review_with_selected_key(self):
+        self.mock.stop()
+        for mode in ("hosted", "personal"):
+            with self.subTest(mode=mode):
+                web = PublicWeb()
+                app = self.app()
+                app.transport = web
+                b = Browser(app)
+                config = b.call()
+                replies = ["可以取消。〔W1_1〕", '{"decision":"approve"}']
+                if mode == "personal":
+                    config = b.call(SAVE, PERSONAL)
+                    wire = [{"status": "completed", "usage": {"total_tokens": 180}, "output": [
+                        {"type": "message", "content": [{"type": "output_text", "text": text}]}]}
+                        for text in replies]
+                else:
+                    wire = list(map(response, replies))
+                with patch("model_api.ModelClient.request", autospec=True, side_effect=wire) as send:
+                    grant = b.grant({**ident(b.call("/api/new", {})), "message": REQUEST + "，我的订单号是987654321",
+                                     "auto_web": True})
+                    self.assertFalse(web.queries or web.pages or send.called)
+                    session = b.finish(b.call("/api/start", grant))
+                self.assertEqual(web.queries, ["B 站大会员 退款 取消"])
+                self.assertEqual(web.pages, [PAGE])
+                result = session["turns"][0]["result"]
+                self.assertEqual(result["review"]["decision"], "approve")
+                self.assertEqual(result["citations"][0]["kind"], "web")
+                self.assertEqual(send.call_count, 2)
+                for call in send.call_args_list:
+                    client, url, body = call.args
+                    self.assertEqual(client.key, PERSONAL["api_key"] if mode == "personal"
+                                     else HOSTED["SUBSCRIPTION_TRIAL_API_KEY"])
+                    self.assertEqual(url, config["recipient"])
+                    self.assertLessEqual(body.get("max_tokens", body.get("max_output_tokens")), 6000)
+                    self.assertNotIn(client.key, str(body))
+
+    def test_only_personal_requires_setup_and_railway_ip_limit(self):
+        app = self.app({}, RAILWAY_ENVIRONMENT_ID="cloud", PUBLIC_IP_DAILY=1)
+        b = Browser(app)
+        self.assertFalse(b.call()["has_key"])
+        data = b.draft()
+        b.call("/api/preview", data, 403)
+        b.call(SAVE, PERSONAL)
+        b.finish(b.call("/api/start", b.grant(data), HTTP_X_REAL_IP="192.0.2.1"))
+        other = Browser(app)
+        self.assertEqual(other.call(HTTP_X_REAL_IP="192.0.2.1",
+                                    HTTP_X_FORWARDED_FOR="192.0.2.2")["quota"]["personal_left"], 0)
+        self.assertEqual(other.call(HTTP_X_REAL_IP="192.0.2.2")["quota"]["personal_left"], 1)
+
+    def test_concurrency_survives_clear_until_upstream_exits(self):
+        app = self.app(PUBLIC_CONCURRENCY=1)
+        a, b = Browser(app), Browser(app)
+        a.call()
+        b.call()
+        entered, release = Event(), Event()
+
+        class Delayed(DemoClient):
+            def complete(self, *args, **kwargs):
+                entered.set()
+                release.wait(3)
+                return super().complete(*args, **kwargs)
+
+        self.client.side_effect = Delayed
+        try:
+            a.call("/api/start", a.grant(a.draft()))
+            self.assertTrue(entered.wait(2))
+            a.call(SAVE, PERSONAL, 409)
+            a.call("/api/cloud/clear", {})
+            b.call("/api/start", b.grant(b.draft()), 429)
+            self.assertEqual(app.usage.report()["starts"], 1)
+            self.assertEqual(b.call()["quota"]["hosted_left"], 5)
+        finally:
+            release.set()
+        self.assertTrue(app.capacity.slots.acquire(timeout=3))
+        app.capacity.slots.release()
+        self.assertEqual(app.capacity.used, 0)
+        b.finish(b.call("/api/start", b.grant(b.draft())))
+        self.assertEqual(app.usage.report()["starts"], 2)

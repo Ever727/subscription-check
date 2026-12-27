@@ -9,10 +9,11 @@ import { currentTurns, memoryDialog, pickTask, renderV3, showChanges, taskLabel,
 
 const form = $("composer");
 const field = name => form.elements.namedItem(name);
-let config, session, job = null, busy = false, demo = true;
+let config, cloud, session, job = null, busy = false, demo = true;
 let drafts = [], urls = [], scope = {...EMPTY_SCOPE}, generation = new AbortController();
 let idleTimer, autoWeb = true;
 const canSearch = () => !demo && !config?.trial && config?.allow_web !== false;
+const onServer = () => config?.trial || config?.public_trial;
 const hasInput = () => !!($("message").value.trim() || drafts.length);
 const autoSaved = () => session?.saved || config?.autosave && !session?.temporary;
 const activeTurns = () => session && !session.legacy ?
@@ -21,6 +22,7 @@ for (const node of document.querySelectorAll("[data-icon]")) node.prepend(icon(n
 for (const button of document.querySelectorAll("[data-close]")) button.onclick = () => button.closest("dialog").close();
 
 async function api(path, body) {
+  if (cloud?.ended) throw new DOMException("试用已结束","AbortError");
   let response;
   try {
     response = await fetch("/api/" + path, body === undefined ? {cache:"no-store"} :
@@ -29,7 +31,9 @@ async function api(path, body) {
     throw Error("无法连接服务，请检查连接。不会自动重新提交。");
   }
   const value = await response.json();
+  if (cloud?.ended) throw new DOMException("试用已结束","AbortError");
   guestResponse(path,response.status,value);
+  cloud?.response(path,response.status,value);
   if (!response.ok) throw Object.assign(Error(value.error || "操作未完成。"),{status:response.status});
   return value;
 }
@@ -59,13 +63,14 @@ async function locked(fn) {
 }
 
 function controls() {
+  if (cloud?.ended) return;
   const disabled = busy || !!job || !session;
   const saved = !!session?.saved, old = !!session?.legacy, hasTurns = !!activeTurns().length;
   for (const input of form.elements) input.disabled = disabled || old;
   $("send").disabled = disabled || old || !hasInput();
   $("engine").disabled = $("settings").disabled = disabled;
   $("new").disabled = $("new-private").disabled = busy || !!job || !config;
-  $("new-private").hidden = !!config?.trial || !config?.autosave;
+  $("new-private").hidden = onServer() || !config?.autosave;
   const engine = "V3 · " + (demo ? "本机演练" : config.provider_label);
   $("engine").replaceChildren(icon(demo ? "monitor" : "globe"), engine, icon("down"));
   $("engine").classList.toggle("live",!demo);
@@ -105,6 +110,7 @@ function controls() {
   $("scope-summary").textContent = [scopeLabel(scope),...(scope.web ? scope.topics : [])].filter(Boolean).join(" · ");
   $("scope-summary").hidden = demo || !$("scope-summary").textContent;
   guestControls(config);
+  cloud?.controls(disabled);
 }
 
 function refreshSelection() {
@@ -141,6 +147,7 @@ $("history-list").onchange = refreshSelection;
 $("message").oninput = ()=>{
   $("send").disabled = !!job || busy || !hasInput();
   guestControls(config);
+  cloud?.checkSend();
 };
 $("message").onkeydown = e => {
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) {
@@ -193,7 +200,9 @@ function addFiles(list) {
   locked(async()=>{
     guestFiles(config,chosen,drafts);
     status("正在浏览器中处理材料…",$("local-state"));
-    files(await processFiles(chosen,drafts,generation.signal));
+    const next=await processFiles(chosen,drafts,generation.signal);
+    cloud?.validateFiles(next);
+    files(next);
   });
 }
 $("upload").onchange = e=>{ addFiles(e.target.files); e.target.value = ""; };
@@ -253,17 +262,21 @@ function scheduleExpiry() {
 function display(next, preserve=false) {
   session = next;
   const url = new URL(location.href);
-  if (session.saved && !config.trial) url.searchParams.set("chat",session.id);
+  if (session.saved && !onServer()) url.searchParams.set("chat",session.id);
   else url.searchParams.delete("chat");
   history.replaceState(null,"",url);
   scheduleExpiry();
   if (next.legacy) renderLegacy(next.turns);
-  else renderV3(session,config.trial);
+  else renderV3(session,onServer(),cloud?.feedback);
   renderSelection(preserve);
   controls();
   const feed = $("feed"), latest = $("turns").lastElementChild;
   // Read the beginning of a long reply, without jumping past its first claim.
   if (latest) feed.scrollTop += latest.getBoundingClientRect().top - feed.getBoundingClientRect().top - 12;
+}
+function restoredScope(source) {
+  if (cloud && source.profile_id !== config.custom_id) return {...EMPTY_SCOPE};
+  return withoutWeb(source.scope);
 }
 function openSession(id,temporary=false) {
   menu(false);
@@ -286,8 +299,8 @@ function openSession(id,temporary=false) {
     if (next.turns.length && !next.legacy) {
       const last=next.turns.findLast(t=>t.task_id===next.active_task);
       if (last) {
-        demo = last.demo || config.demo_only || !config.has_key;
-        scope = demo ? {...EMPTY_SCOPE} : withoutWeb(last.scope);
+        demo = !onServer() && (last.demo || config.demo_only || !config.has_key);
+        scope = demo ? {...EMPTY_SCOPE} : restoredScope(last);
       }
     }
     display(next); await listSessions();
@@ -306,20 +319,20 @@ $("task-picker").onclick = ()=>locked(async()=>{
   signal.throwIfAborted();
   clearDraft();
   const task=taskOf(next);
-  if (task.demo!==undefined) demo = task.demo || config.demo_only || !config.has_key;
-  scope = withoutWeb(task.scope);
+  if (task.demo!==undefined) demo = !onServer() && (task.demo || config.demo_only || !config.has_key);
+  scope = restoredScope(task);
   display(next);
 });
 $("memory").onclick = ()=>locked(async()=>{
   const signal=generation.signal;
-  const proposal=await memoryDialog(session,signal,config.trial);
+  const proposal=await memoryDialog(session,signal,onServer());
   if (!proposal) return;
   const {action,old,new:value,basis,source_id}=proposal;
   const task=taskOf(session);
   const description=action==="correct" ?
     ["原件 "+source_id+(proposal.region ? " · "+proposal.region : " · 第 "+(proposal.offset+1)+" 字"),
       "原值 · "+old,"新值 · "+value,"依据 · "+basis,
-      "确认后写入"+(config.trial ? "试用服务器内存" : "本机")+"，旧值将不再随原件发出。"].join("\n") :
+      "确认后写入"+(onServer() ? "试用服务器内存" : "本机")+"，旧值将不再随原件发出。"].join("\n") :
     action==="dismiss_questions" ? "移除这一轮列出的待核事项，保留历史答复与原件。原任务摘要将失效。" :
     action==="revoke" ? "撤回后，原件中的旧值可以再次用于核对。" :
       "此条记忆不再自动带入。历史答复与原件保留，仍可手动选择原件。";
@@ -337,8 +350,8 @@ $("save").onclick = ()=>locked(async()=>{
 });
 $("end").onclick = async()=>{
   const saved = session.saved, id=session.id;
-  const ok = await confirm(saved?"删除已保存的会话？":config.trial?"结束并清除试用会话？":"结束并清除临时会话？",
-    config.trial ? "试用服务器内存中的材料和分析记录将清除，进行中的任务会停止。此操作无法撤回已发送的内容。" :
+  const ok = await confirm(saved?"删除已保存的会话？":onServer()?"结束并清除试用会话？":"结束并清除临时会话？",
+    onServer() ? "试用服务器内存中的材料和分析记录将清除，进行中的任务会停止。此操作无法撤回已发送的内容。" :
       "本机材料、附件和分析记录将清除，进行中的任务会停止。此操作无法撤回已发送的内容。",saved?"删除会话":"结束并清除",true);
   if (!ok || session?.id !== id) return;
   busy = true; controls();
@@ -463,7 +476,7 @@ async function poll(jobId) {
       data = await api("jobs/"+encodeURIComponent(jobId));
     } catch(e) {
       if (job !== jobId) return;
-      if (e.status === 404) {
+      if (e.status === 404 || e.status === 401) {
         job = null; controls(); report(e);
       } else {
         $("stage").textContent = "暂时无法读取进度";
@@ -502,6 +515,7 @@ form.onsubmit = e=>{
   if (!hasInput()) return;
   const data = new FormData(form);
   locked(async()=>{
+    cloud?.validateFiles(drafts);
     const body = draftBody(session,data,scope,demo,drafts.length > 0);
     body.auto_web = canSearch() && autoWeb && !scope.web;
     const signal = generation.signal;
@@ -509,14 +523,14 @@ form.onsubmit = e=>{
     signal.throwIfAborted();
     let renewed = false;
     while (true) {
-      status(config.trial ? "正在将本轮材料提交到试用服务器生成预览…" : "正在本机准备预览…",$("local-state"));
+      status(onServer() ? "正在将本轮材料提交到试用服务器生成预览…" : "正在本机准备预览…",$("local-state"));
       let p;
       try {
         p = await api("preview",body);
       } catch (error) {
         // An empty unsaved tab can outlive the service's in-memory session.
         // Never recreate a deleted conversation or repeat a model request.
-        if (error.status!==404 || renewed || config.trial || session.saved || !autoSaved() ||
+        if (error.status!==404 || renewed || onServer() || session.saved || !autoSaved() ||
             session.revision!==0 || session.turns.length || !session.id) throw error;
         signal.throwIfAborted();
         renewed = true;
@@ -529,6 +543,7 @@ form.onsubmit = e=>{
       scheduleExpiry();
       let choice;
       try {
+        cloud?.validatePreview(p);
         choice = await previewDialog(p,session.saved,signal);
       } finally {
         if (choice !== "send") await api("discard",{id:p.id,preview_id:p.preview_id});
@@ -565,7 +580,16 @@ try {
     $("key-label").textContent = config.provider_label+" API Key";
   };
   updateProvider();
-  if (config.trial) {
+  if (config.public_trial) {
+    demo = false;
+    const { initPublic } = await import("./public.js");
+    cloud = initPublic(config,api,()=>menu(false),confirm,report,reset,()=>{
+      scope = {...EMPTY_SCOPE};
+      field("same").checked = field("later").checked = false;
+      renderSelection();
+      controls();
+    });
+  } else if (config.trial) {
     demo = false;
     initGuest(config,api,report,controls);
   } else {
@@ -580,7 +604,7 @@ try {
     });
   }
   const selected = new URL(location.href).searchParams.get("chat");
-  await openSession(!config.trial && /^[a-f0-9]{32}$/.test(selected || "") ? selected : null);
+  await openSession(!onServer() && /^[a-f0-9]{32}$/.test(selected || "") ? selected : null);
   if (!config.demo_only) {
     const response = await fetch("/examples.json");
     if (response.ok) for (const example of await response.json()) {

@@ -192,6 +192,9 @@ export function previewDialog(p, saved, signal) {
     body.append(h("本机演练 · 模拟数据"),note(p.recipient),
       note("仅回放固定的会员计费示例，所有内容留在本机。"));
   } else {
+    if (p.cloud_mode) body.append(note(p.cloud_mode==="personal"
+      ? "使用个人密钥，模型调用由你的服务商账户付费。确认发送并启动分析会消耗一轮个人额度。"
+      : "使用团队提供的模型，费用由项目组承担。确认发送并启动分析会消耗一轮团队额度。"));
     body.append(h("主模型 · "+p.model),note(p.recipient),
       h("审查模型 · "+p.review_model),note(p.review_recipient));
     if (p.fast_review) body.append(note("独立复核整稿时关闭深度思考，主答仍按已选推理强度运行。"));

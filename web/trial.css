@@ -22,3 +22,42 @@
 .invite-details { border-top: 1px solid var(--line); padding-top: 18px; font-size: .88rem; }
 .invite-details h2 { font-size: .96rem; margin-bottom: 5px; }
 .invite-details p + p { margin-top: 7px; }
+
+/* Public, cookie-isolated trial. The invitation and local screens stay independent. */
+.public-trial #engine { flex-shrink: 0; }
+.public-trial .badge { overflow-wrap: anywhere; min-width: 0; }
+#cloud-quota { margin-left: 6px; color: var(--muted); font-size: .87rem; }
+#cloud-clear, #cloud-forget { color: var(--warn); }
+#cloud-model, #cloud-feedback { width: min(550px,95%); }
+#cloud-options button {
+  display: flex; justify-content: space-between; width: 100%; align-items: center;
+  padding: 10px 13px; text-align: left; border: 1px solid var(--line);
+  white-space: normal; margin-bottom: 8px;
+}
+#cloud-options [aria-pressed=true] { background: var(--soft); border-color: #afc0f2; }
+#cloud-options .badge { flex: none; }
+#cloud-options small { font-size: .8rem; margin: 2px 0 0; }
+:is(#cloud-form,#cloud-feedback) label { display: block; font-size: .91rem; margin-block: 9px; }
+#cloud-form .tick { display: flex; }
+#cloud-form .pair label { min-width: 0; margin-block: 0; font-weight: 400; }
+:is(#cloud-form,#cloud-feedback) :is(select,textarea) {
+  display: block; width: 100%; min-width: 0; max-width: 100%; margin-top: 4px;
+  border: 1px solid #cfd9e8; padding: 9px; border-radius: 8px; background: white;
+  font-size: .97rem; text-overflow: ellipsis; resize: vertical;
+}
+#cloud-model .actions { margin-top: 12px; }
+#cloud-model #cloud-forget { padding-left: 0; background: transparent; }
+#cloud-status:not(.notice) { color: #166552; text-align: right; }
+.public-trial #helper button { margin-left: 6px; color: var(--blue); }
+.feedback { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; margin: 8px 0; font-size: .86rem; color: var(--muted); }
+@media (max-width: 550px) {
+  .public-trial :is(#storage,#end) { font-size: 0; padding: 6px; }
+  .public-trial header { gap: 0; }
+  #cloud-quota { font-size: .78rem; }
+  #cloud-form .pair { grid-template-columns: minmax(0,1fr); }
+  :is(#cloud-form,#cloud-feedback) :is(input:not([type=checkbox]),select,textarea) { font-size: 16px; }
+}
+@media (max-width: 365px) {
+  .public-trial :is(#scope,#send) .icon { display: none; }
+  .public-trial #mode { max-width: 82px; }
+}

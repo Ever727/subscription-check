@@ -286,7 +286,7 @@ function renderLines(section,lines,refs,turn,session) {
 }
 
 const outcomes={answered:"已审查",partial:"已审查 · 部分信息",clarification:"已审查 · 需要补充",unavailable:"本轮未完成"};
-export function renderV3(session,trial=false) {
+export function renderV3(session,trial=false,feedback=null) {
   const fragment=document.createDocumentFragment();
   for (const t of session.turns.filter(t=>t.task_id===session.active_task)) {
     const r=t.result;
@@ -341,6 +341,7 @@ export function renderV3(session,trial=false) {
       "网页请求 "+(u.web?.http??u.web_requests??0)+" 次",
       u.elapsed_seconds!=null?u.elapsed_seconds+" 秒":null
     ].filter(Boolean).join(" · "),"meta"));
+    if (feedback) article.append(feedback(session.id,t.number,approved));
     fragment.append(article);
   }
   $("turns").replaceChildren(fragment);

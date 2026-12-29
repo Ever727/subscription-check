@@ -37,6 +37,26 @@ class ReuseTests(unittest.TestCase):
         self.assertNotIn("calculation_layout", result)
         self.assertNotIn("@fee", str(result))
 
+    def test_review_can_correct_a_true_equation_with_the_wrong_savings_direction(self):
+        # A verified equation cannot certify the meaning of the sentence around it.
+        request = "使用八个月，选哪个？差多少？"
+        terms = "按月45元，年付460元可抵100元并另付15元。"
+        draft = preview(message=request, documents=[
+            doc("U1", request, "user"), doc("E1", terms)])
+        negative = "按月少花 {{calc:8*45-(460-100+15)}} 元。〔U1〕〔E1〕"
+        positive = "按月少花 {{calc:(460-100+15)-8*45}} 元。〔U1〕〔E1〕"
+        correction = json.dumps({"decision": "revise", "issues": [{
+            "kind": "error", "problem": "节省额方向相反", "suggestion": "从较高的总额中减去较低的总额。"}]})
+        turn = harness.TurnTests()
+        result = turn.execute(negative, correction, positive, YES, draft=draft)
+        _, review, repair, recheck = [packet(call) for call in turn.wire.calls]
+        self.assertIn("= -15", review["candidate"])
+        self.assertTrue(review["calculations"][0]["arithmetic_verified"])
+        self.assertIn("节省额方向相反", str(repair["issues"]))
+        self.assertEqual(recheck["candidate"], result["answer"])
+        self.assertEqual(result["calculations"][0]["value"], "15.00")
+        self.assertNotIn("= -15", result["answer"])
+
     def test_layout_distinguishes_handwritten_and_equal_but_distinct_subtotals(self):
         text = '手写 42 元 {"index":1}。{{calc:fee=3*14}} 元，{{calc:@fee}} 元，'
         bound = render(text + "{{calc:6*7}} 元，{{calc:3 * 14}} 元。")

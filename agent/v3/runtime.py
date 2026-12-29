@@ -139,15 +139,15 @@ class _Turn:
         if phase not in REVIEW:
             packet["answer_format"] = {
                 "lead": "按写作指引直接回答。核心信息、价格对比、风险及引用须在折叠区之前完整可见。",
-                "optional_details": "简单问题、单项追问只写短答。多项规则再按以下标题各补一行，勿重复。",
+                "optional_details": "答清原问就停。以下标题可全部省略。只有用户要看规则或步骤且另有原文依据时才展开。",
                 "## 条款细节": "只列具体例外或时限，带引用。",
-                "## 操作步骤": "一个适用渠道 → 最短路径，带引用。",
+                "## 操作步骤": "只有原件给出具体路径时才写，带引用。",
             } if self.language == "zh" else {
                 "lead": "Direct answer first. Cite the actual visible source ID using 〔…〕 even in English. "
                         "Include key risks such as pending charges. "
                         "Keep all requested comparisons visible above any optional details.",
-                "optional_details": "For multiple rules only, add specific exceptions and one short path "
-                                    "under the headings in the answer language. Avoid repeating facts.",
+                "optional_details": "Stop after answering. Use optional headings only for requested "
+                                    "exceptions or steps explicitly documented by the sources.",
             }
         text = _json(packet)
         images = self.catalog.images()

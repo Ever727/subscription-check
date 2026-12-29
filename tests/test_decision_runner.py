@@ -29,11 +29,33 @@ class DecisionRunnerTests(unittest.TestCase):
                 redirect_stdout(StringIO()) as output, redirect_stderr(StringIO()):
             self.assertEqual(decisions.main([]), 0)
             self.assertIn("B1", output.getvalue())
-            for args in (["--live"], ["--live", "B1", "unknown"], ["--live", "B1", "B1"], ["--li", "B1"]):
+            for args in (["--live"], ["--live", "B1", "unknown"], ["--live", "B1", "B1"], ["--li", "B1"],
+                         ["--live", "--extended"], ["--live", "--extended", "B1"], ["--live", "N01"]):
                 with self.assertRaises(SystemExit):
                     decisions.main(args)
             service.assert_not_called()
             self.assertFalse(self.output.exists())
+
+    def test_extended_cases_are_separate_and_only_question_and_material_reach_model(self):
+        from hashlib import sha256
+        raw = decisions.EXTENDED.read_bytes()
+        records = json.loads(raw)
+        self.assertEqual([row[0] for row in records], [f"N{n:02}" for n in range(1, 25)])
+        with patch.object(decisions, "DecisionService") as service, redirect_stdout(StringIO()) as out:
+            self.assertEqual(decisions.main(["--extended"]), 0)
+            self.assertIn("N24", out.getvalue())
+            self.assertNotIn("B1 账单", out.getvalue())
+            service.assert_not_called()
+        wire = Wire(["测试回答。〔E1〕", YES])
+        with patch("model_api.ModelClient.request", side_effect=wire), redirect_stdout(StringIO()):
+            self.assertEqual(decisions.main(["--extended", "--live", "N02"]), 0)
+        report, = self.output.glob("decisions-*.jsonl")
+        entry = json.loads(report.read_text(encoding="utf-8"))
+        self.assertEqual(entry["case"], "N02")
+        self.assertEqual(entry["cases_sha256"], sha256(raw).hexdigest())
+        self.assertNotIn(entry["check"], str(wire.calls))
+        self.assertEqual({d["id"]: d["text"] for d in packet(wire.calls[0])["documents"]},
+                         {"U1": entry["question"], "E1": entry["material"]})
 
     def run_script(self, wire, expected_exit):
         with patch("model_api.ModelClient.request", side_effect=wire), redirect_stdout(StringIO()):

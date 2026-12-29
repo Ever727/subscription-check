@@ -17,6 +17,7 @@ from storage.v3 import V3Service
 from trial_server import MemoryHistory
 
 CASES = Path(__file__).with_name("decision_cases.json")
+EXTENDED = CASES.with_name("decision_extended.json")
 OUTPUT = Path(__file__).resolve().parents[2] / "myworkspace"
 KEY_ENV = "SUBSCRIPTION_MODEL_PARATERA_API_KEY"
 MODEL = "DeepSeek-V4.1-Flash-1017-EV"
@@ -69,10 +70,15 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="默认仅列题。真实运行每题独立会话，关闭网页工具，无自动重试。",
                                      allow_abbrev=False)
     parser.add_argument("--live", action="store_true", help=f"付费调用并行科技 {MODEL}，从 {KEY_ENV} 或终端读密钥")
-    parser.add_argument("ids", nargs="*", metavar="ID", help="指定题号，如 B1 P2")
+    parser.add_argument("--extended", action="store_true", help="仅选择扩展场景组 N01–N24，默认选择原回归组")
+    parser.add_argument("ids", nargs="*", metavar="ID", help="指定题号，如 B1 P2，或 --extended N04 N07")
     args = parser.parse_args(argv)
-    raw = CASES.read_bytes()
-    cases = {code: fields for code, *fields in json.loads(raw)}
+    raw = (EXTENDED if args.extended else CASES).read_bytes()
+    records = json.loads(raw)
+    cases = {code: fields for code, *fields in records}
+    if len(cases) != len(records) or any(len(fields) != 4 or not all(
+            isinstance(field, str) and field.strip() for field in fields) for fields in cases.values()):
+        parser.error("核对题库。题号须唯一，场景、材料、问题与评分要点均不可为空。")
     if len(set(args.ids)) != len(args.ids) or set(args.ids) - cases.keys():
         parser.error("题号重复或不存在。")
     if not args.live:

@@ -18,6 +18,7 @@ from trial_server import MemoryHistory
 
 CASES = Path(__file__).with_name("decision_cases.json")
 EXTENDED = CASES.with_name("decision_extended.json")
+FRESH = CASES.with_name("decision_fresh.json")
 OUTPUT = Path(__file__).resolve().parents[2] / "myworkspace"
 KEY_ENV = "SUBSCRIPTION_MODEL_PARATERA_API_KEY"
 MODEL = "DeepSeek-V4.1-Flash-1017-EV"
@@ -70,10 +71,13 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description="默认仅列题。真实运行每题独立会话，关闭网页工具，无自动重试。",
                                      allow_abbrev=False)
     parser.add_argument("--live", action="store_true", help=f"付费调用并行科技 {MODEL}，从 {KEY_ENV} 或终端读密钥")
-    parser.add_argument("--extended", action="store_true", help="仅选择扩展场景组 N01–N24，默认选择原回归组")
+    suite = parser.add_mutually_exclusive_group()
+    suite.add_argument("--extended", action="store_true", help="仅选择扩展场景组 N01–N24，默认选择原回归组")
+    suite.add_argument("--fresh", action="store_true", help="冻结指引后命制的 12 道补充题 V01–V12")
     parser.add_argument("ids", nargs="*", metavar="ID", help="指定题号，如 B1 P2，或 --extended N04 N07")
     args = parser.parse_args(argv)
-    raw = (EXTENDED if args.extended else CASES).read_bytes()
+    path = FRESH if args.fresh else EXTENDED if args.extended else CASES
+    raw = path.read_bytes()
     records = json.loads(raw)
     cases = {code: fields for code, *fields in records}
     if len(cases) != len(records) or any(len(fields) != 4 or not all(

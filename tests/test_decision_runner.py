@@ -30,7 +30,8 @@ class DecisionRunnerTests(unittest.TestCase):
             self.assertEqual(decisions.main([]), 0)
             self.assertIn("B1", output.getvalue())
             for args in (["--live"], ["--live", "B1", "unknown"], ["--live", "B1", "B1"], ["--li", "B1"],
-                         ["--live", "--extended"], ["--live", "--extended", "B1"], ["--live", "N01"]):
+                         ["--live", "--extended"], ["--live", "--extended", "B1"], ["--live", "N01"], ["--live", "--fresh"], ["--extended", "--fresh"],
+                         ["--live", "--fresh", "N01"]):
                 with self.assertRaises(SystemExit):
                     decisions.main(args)
             service.assert_not_called()
